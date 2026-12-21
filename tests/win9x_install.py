@@ -50,6 +50,18 @@ def mtool(cmd, *args, check=True):
     return r
 
 
+def write_mbr_code(disk):
+    """A partition table without boot code is not a bootable disk (FDISK would
+    have written the loader): assemble tools/mbr.asm and drop it in."""
+    src = os.path.join(ROOT, "tools", "mbr.asm")
+    out = os.path.join(BUILD, "mbr.bin")
+    subprocess.run(["nasm", "-f", "bin", "-o", out, src], check=True)
+    code = open(out, "rb").read()
+    with open(disk, "r+b") as f:
+        f.seek(0)
+        f.write(code[:446])
+
+
 def build_disk():
     """MBR with one active FAT16 partition, formatted on the host."""
     if os.path.exists(DISK):
@@ -66,6 +78,7 @@ def build_disk():
                 struct.pack("<II", start, count))
         f.seek(510)
         f.write(b"\x55\xaa")
+    write_mbr_code(DISK)
     mtool("mformat", "-i", f"{DISK}@@{PART_LBA*512}",
           "-T", str(size // 512 - PART_LBA), "-h", "255", "-s", "63", "::")
     return DISK
@@ -137,14 +150,15 @@ def start(args):
             os.unlink(p)
     iso = ISO
     cmd = ["qemu-system-i386", "-M", "pc", "-m", "128", "-cpu", "pentium",
-           "-display", "none", "-no-reboot",
+           "-display", "none",
            "-serial", "file:" + os.path.join(BUILD, "win9x-serial.log"),
            "-qmp", "unix:" + QMP + ",server,nowait",
            "-monitor", "unix:" + MON + ",server,nowait",
            "-drive", f"file={DISK},format=raw,if=ide,index=0,media=disk",
-           "-fda", FLOPPY,
            "-cdrom", iso,
-           "-boot", "a"]
+           "-boot", "c" if args.resume else "a"]
+    if not args.resume:
+        cmd[cmd.index("-cdrom"):cmd.index("-cdrom")] = ["-fda", FLOPPY]
     log = open(os.path.join(BUILD, "win9x-qemu.log"), "w")
     p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True)
@@ -157,6 +171,8 @@ def start(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--start", action="store_true")
+    ap.add_argument("--resume", action="store_true",
+                    help="boot the installed disk (setup's GUI phase) instead of the installer floppy")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--shot")
     ap.add_argument("--key")
@@ -164,7 +180,7 @@ def main():
                     help="send the keys setup waits for (EULA: tab, space, alt-n)")
     args = ap.parse_args()
     os.makedirs(BUILD, exist_ok=True)
-    if args.start:
+    if args.start or args.resume:
         return start(args)
     if args.stop:
         try:
