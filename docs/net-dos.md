@@ -33,7 +33,47 @@ Two things had to change in the shared code for this:
 Note for the next person: `64 * 1024` is 0 in a 16-bit `int`. That cost one
 debug cycle.
 
-## The packet driver (VNET.SYS), still to write
+## VNET.SYS (packet driver) - state
+
+Built and tested; `dos/net/vnet_drv.c` + `dos/net/vnet_hdr.asm`, 64K image,
+`DEVICE=A:\VNET.SYS [DEBUG [DEBUG2]]`.  Verified under FreeDOS in QEMU with
+virtio-net on slirp, using `dos/tools/pkttest.c` as the client:
+
+    VNET: virtio-net packet driver for DOS
+    VNET: resident, packet driver at INT 0x60
+    VNET: arena 3300 bytes 68K            <- two queues, from DOS, at first use
+    VNET: mac 52:54:00:12:34:56 link 1 int 0x60
+    PKT: driver at int 0x60 = 0290:C8EC   <- client found the signature
+    PKT: version 1.9 class 1 type 00FF func 2
+    PKT: handle 1
+    PKT: mac 52:54:00:12:34:56
+    PKT: sent 42 byte ARP request for 10.0.2.2
+      rx 64                               <- the ARP reply arrived
+      type 0806 h1=0806/2                 <- and matched the ARP handle
+
+So driver_info / access_type / get_address / send_pkt / the ethertype
+demultiplexing and the INT 0x1C receive poll all work.
+
+**Remaining bug:** the client upcall (the two receiver() calls, AX=0 then
+AX=1) kills the machine.  It is the far call from `pkt_upcall` in
+`dos/net/vnet_hdr.asm`; a marker written at the receiver's first instruction
+never appears, so the transfer itself goes wrong (the target is a valid
+segment:offset - the client's code segment and the offset of its receiver -
+so the next thing to look at is the far call itself and the `int 20h`
+style of indirect call, or running the upcall on the client's stack instead
+of the timer's).
+
+Lessons already paid for (they cost most of the debugging time):
+* an INT handler must preserve the caller's DS - ours did not, and the
+  client's own stores silently went into the driver's segment;
+* the "PKT DRVR" signature has to sit at offset 3, so the prologue must be
+  three bytes (`jmp short` + an explicit NOP), not two;
+* DOS memory taken during CONFIG.SYS processing is not safe to write rings
+  into (see vq.c) - the card is brought up on the first API call instead;
+* a client's receiver lives in its *code* segment, so a .EXE has to pass
+  `seg_cs()`, not `seg_ds()`, when it registers the receiver.
+
+## The packet driver, original design notes (kept for reference)
 
 Design, so it can be picked up without re-deriving it:
 

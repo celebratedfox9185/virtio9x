@@ -116,6 +116,45 @@ build_nettest() {
     ls -l "$BUILD/vnettest.exe"
 }
 
+# VNET.SYS - virtio-net packet driver: the front end (dos/common/vnet.c)
+# plus the DOS wrapper (dos/net/vnet_drv.c + vnet_hdr.asm)
+build_vnet() {
+    echo "  CC   dos/net/vnet_drv.c"
+    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} \
+        -fo="$BUILD/d_vnet_drv.obj" "$ROOT/dos/net/vnet_drv.c"
+    echo "  ASM  dos/net/vnet_hdr.asm"
+    nasm -f obj -o "$BUILD/d_vnet_hdr.obj" "$ROOT/dos/net/vnet_hdr.asm"
+    echo "  LINK vnet.sys"
+    local objs=""
+    for f in $sources_common; do
+        [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
+    done
+    wlink format raw bin \
+        order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
+        name "$BUILD/vnet.sys" \
+        option map="$BUILD/vnet.map", nodefaultlibs \
+        file "$BUILD/d_vnet_hdr.obj" \
+        file "$BUILD/d_asm16.obj" \
+        $objs \
+        file "$BUILD/d_vnet_drv.obj" \
+        > "$BUILD/vnet.link.log" 2>&1 || { cat "$BUILD/vnet.link.log"; return 1; }
+    ls -l "$BUILD/vnet.sys"
+}
+
+# the packet driver client test (talks to VNET.SYS through INT 0x60)
+build_pkttest() {
+    echo "  CC   dos/tools/pkttest.c"
+    $CC $CFLAGS -fo="$BUILD/pkttest.obj" "$ROOT/dos/tools/pkttest.c"
+    echo "  ASM  dos/tools/pkttest.asm"
+    nasm -f obj -o "$BUILD/pkttest_asm.obj" "$ROOT/dos/tools/pkttest.asm"
+    echo "  LINK pkttest.exe"
+    wlink system dos name "$BUILD/pkttest.exe" option map="$BUILD/pkttest.map" \
+        file "$BUILD/pkttest.obj" file "$BUILD/pkttest_asm.obj" \
+        file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/pkttest.link.log" 2>&1 || { cat "$BUILD/pkttest.link.log"; return 1; }
+    ls -l "$BUILD/pkttest.exe"
+}
+
 build_i13test() {
     echo "  CC   dos/tools/i13tst.c"
     $CC $CFLAGS_DRV -fo="$BUILD/d_i13tst.obj" "$ROOT/dos/tools/i13tst.c"
@@ -176,6 +215,12 @@ vblk)
 vscsi)
     build_resident_objs
     build_driver vscsi -DVSCSI_ONLY
+    ;;
+vnet)
+    build_resident_objs
+    build_vnet
+    build_common
+    build_pkttest
     ;;
 i13test)
     build_resident_objs
