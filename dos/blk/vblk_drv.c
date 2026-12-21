@@ -20,6 +20,33 @@
  */
 #include "v9x.h"
 #include "virtio.h"
+
+/* ------------------------------------------------------------------ *
+ * The same source builds both DOS block drivers: VBLK.SYS (virtio-blk)
+ * and VSCSI.SYS (virtio-scsi).  Only the device scan differs, and the log
+ * tag so two drivers on one floppy are told apart.
+ * ------------------------------------------------------------------ */
+#ifndef V9X_TAG
+# ifdef VSCSI_ONLY
+#  define V9X_TAG  "VSCSI: "
+#  define V9X_WHAT "scsi"
+# else
+#  define V9X_TAG  "VBLK: "
+#  define V9X_WHAT "block"
+# endif
+#endif
+
+#ifdef VSCSI_ONLY
+# define WANT_BLK(t)   0
+#else
+# define WANT_BLK(t)   ((t) == VTYPE_BLK)
+#endif
+#ifdef VBLK_ONLY
+# define WANT_SCSI(t)  0
+#else
+# define WANT_SCSI(t)  ((t) == VTYPE_SCSI)
+#endif
+
 #include "dosdev.h"
 
 /* from drvhdr.asm */
@@ -109,6 +136,14 @@ static u32 rd32(const u8 *p)
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
+static void wr32be(u8 *p, u32 v)
+{
+    p[0] = (u8)(v >> 24);
+    p[1] = (u8)(v >> 16);
+    p[2] = (u8)(v >> 8);
+    p[3] = (u8)v;
+}
+
 static void wr32(u8 *p, u32 v)
 {
     p[0] = (u8)v;
@@ -133,6 +168,32 @@ static void rh_setptr(rmaddr h, u16 off, u16 seg, u16 o)
 }
 static void rh_done(rmaddr h, u16 status)      { rm_put16(h, RH_STATUS, status); }
 static void rh_fail(rmaddr h, u8 err)          { rh_done(h, (u16)(ST_ERROR | ST_DONE | err)); }
+
+static void dbg_scsi_err(u8 target, u16 lun, int rc, scsi_result *res,
+                         u32 lba, u16 n)
+{
+    dbg_puts(V9X_TAG "scsi error t");
+    dbg_dec(target);
+    dbg_putc(':');
+    dbg_dec(lun);
+    dbg_puts(" rc=");
+    dbg_dec((u16)rc);
+    dbg_puts(" st=");
+    dbg_hex8(res->status);
+    dbg_puts(" vst=");
+    dbg_hex8(res->response);
+    dbg_puts(" sense=");
+    dbg_hex8(res->sense_len);
+    dbg_putc(':');
+    dbg_hex8(res->sense[2] & 0x0F);      /* sense key */
+    dbg_putc('/');
+    dbg_hex8(res->sense[12]);            /* ASC */
+    dbg_puts(" lba=");
+    dbg_dec(lba);
+    dbg_puts(" n=");
+    dbg_dec(n);
+    dbg_nl();
+}
 
 /* ------------------------------------------------------------------ *
  * disk I/O
@@ -160,13 +221,17 @@ static int disk_io(disk_t *d, int write, u32 lba, rmaddr buf, u16 count)
 
             zero_bytes(cdb, sizeof(cdb));
             cdb[0] = write ? 0x2A : 0x28;
-            wr32(&cdb[2], lba + done);
+            /* the CDB's LBA field is big-endian (the wire format of the
+             * request header is little-endian - do not mix the two up) */
+            wr32be(&cdb[2], lba + done);
             cdb[7] = (u8)(n >> 8);
             cdb[8] = (u8)n;
             rc = scsi_cmd(v, d->target, d->lun, cdb, 10, buf, bytes,
                           write ? SCSI_DIR_OUT : SCSI_DIR_IN, &res);
             if (rc == 0 && res.status != 0)
                 rc = 0x400 | res.status;
+            if (rc && dbg_level)
+                dbg_scsi_err(d->target, d->lun, rc, &res, lba, n);
         }
         if (rc)
             return rc;
@@ -481,7 +546,7 @@ static void drv_init(rmaddr h)
     }
 
     ver = dos_version();
-    dbg_puts("\nVBLK: virtio block driver for DOS\nVBLK: dos ");
+    dbg_puts("\n" V9X_TAG "virtio " V9X_WHAT " driver for DOS\n" V9X_TAG "dos ");
     dbg_dec((ver >> 8) & 0xFF);
     dbg_putc('.');
     dbg_dec(ver & 0xFF);
@@ -498,22 +563,22 @@ static void drv_init(rmaddr h)
             i13_drive_disk[k] = 0xFF;   /* no drive is ours until claimed */
     }
     bios_probe();
-    dbg_puts("VBLK: scanning PCI...\n");
+    dbg_puts(V9X_TAG "scanning PCI...\n");
     vdev_scan();
-    dbg_puts("VBLK: ");
+    dbg_puts(V9X_TAG "");
     dbg_dec(vdev_count());
     dbg_puts(" virtio function(s)\n");
     for (i = 0; i < vdev_count() && n_disks < MAX_DISKS; i++) {
         vdev_t *v = vdev_get(i);
 
-        dbg_puts("VBLK: device ");
+        dbg_puts(V9X_TAG "device ");
         dbg_dec(i);
         dbg_puts(" type ");
         dbg_dec(v->type);
         dbg_puts(" io=");
         dbg_hex16(v->iobase);
         dbg_nl();
-        if (v->type == VTYPE_BLK) {
+        if (WANT_BLK(v->type)) {
             disk_t *d;
 
             if (vdev_setup(v, (1UL << VBLK_F_FLUSH)) != 0)
@@ -528,7 +593,7 @@ static void drv_init(rmaddr h)
             d->devidx = (u8)i;
             d->nsectors = v->capacity_lo;
             n_disks++;
-            dbg_puts("VBLK: virtio-blk ");
+            dbg_puts(V9X_TAG "virtio-blk ");
             dbg_dec(v->bus); dbg_putc(':'); dbg_dec(v->dev); dbg_putc('.');
             dbg_dec(v->fn);
             dbg_puts(" io=");
@@ -537,7 +602,7 @@ static void drv_init(rmaddr h)
             dbg_dec(v->capacity_lo);
             dbg_puts(" sectors\n");
             scan_disk((u8)(n_disks - 1));
-        } else if (v->type == VTYPE_SCSI) {
+        } else if (WANT_SCSI(v->type)) {
             u8 target;
 
             if (vdev_setup(v, 0) != 0)
@@ -545,7 +610,7 @@ static void drv_init(rmaddr h)
             if (scsi_attach(v))
                 continue;
             vdev_ready(v);
-            dbg_puts("VBLK: virtio-scsi ");
+            dbg_puts(V9X_TAG "virtio-scsi ");
             dbg_dec(v->bus); dbg_putc(':'); dbg_dec(v->dev); dbg_putc('.');
             dbg_dec(v->fn);
             dbg_puts(" io=");
@@ -581,13 +646,13 @@ static void drv_init(rmaddr h)
         }
     }
 
-    dbg_puts("VBLK: scan done; stack high-water ");
+    dbg_puts(V9X_TAG "scan done; stack high-water ");
     dbg_dec(stack_used());
     dbg_puts(" of ");
     dbg_dec((u16)((u16)(u32)&drv_stack_top - (u16)(u32)drv_stack));
     dbg_puts(" bytes\n");
     if (!n_vols) {
-        dbg_puts("VBLK: no volumes found, driver dropped\n");
+        dbg_puts(V9X_TAG "no volumes found, driver dropped\n");
         rh_setptr(h, RH_ENDADDR, my_ds, 0);     /* keep nothing resident */
         rh_set8(h, RH_NUNITS, 0);
         rh_done(h, ST_DONE);
@@ -604,7 +669,7 @@ static void drv_init(rmaddr h)
     rh_setptr(h, RH_BPBLIST, my_ds, (u16)(u32)&bpb_list[0]);
     rh_done(h, ST_DONE);
 
-    dbg_puts("VBLK: ");
+    dbg_puts(V9X_TAG "");
     dbg_dec(n_vols);
     dbg_puts(" volume(s), ");
     dbg_dec(n_disks);
@@ -647,7 +712,7 @@ static void do_readwrite(rmaddr h, int write)
     rc = disk_io(&disks[u->disk], write, u->start_lba + start, trans, count);
     if (rc) {
         if (dbg_level) {
-            dbg_puts("VBLK: ");
+            dbg_puts(V9X_TAG "");
             dbg_puts(write ? "write" : "read");
             dbg_puts(" failed: volume ");
             dbg_dec(unit);
@@ -980,7 +1045,7 @@ static void bios_probe(void)
             dbg_nl();
         }
     }
-    dbg_puts("VBLK: bios reports ");
+    dbg_puts(V9X_TAG "bios reports ");
     dbg_dec(bios_ndrives);
     dbg_puts(" hard disk(s)\n");
 }
@@ -1045,7 +1110,7 @@ static void i13_install(void)
     dos_setvect(0x13, seg_cs(), (u16)(u32)&i13_stub);
     i13_installed = 1;
 
-    dbg_puts("VBLK: INT 13h hooked, drives:");
+    dbg_puts(V9X_TAG "INT 13h hooked, drives:");
     for (i = 0; i < 16; i++) {
         if (i13_drive_disk[i] != 0xFF) {
             dbg_puts(" 0x");

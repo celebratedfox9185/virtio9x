@@ -10,6 +10,12 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
   (`num=1024`, one page-aligned arena), `virtio-blk` read of sector 0,
   `virtio-scsi` INQUIRY + READ CAPACITY + READ(10), `virtio-rng` bytes.
   `RESULT blk=1 scsi=1 rng=1`.
+* **VSCSI.SYS** (virtio-scsi as a DOS block device), same test, same result:
+  finds the virtio-scsi function, scans targets 0-7, READ CAPACITY, reads the
+  partition table and the volume's BPB, and DOS then reports
+  `C: cluster 4 bytes/sector 512 total 3570 free 3569 clusters` (one file on
+  the SCSI disk).  Both drivers are built from `dos/blk/vblk_drv.c`: VBLK.SYS
+  scans virtio-blk, VSCSI.SYS (`-DVSCSI_ONLY`) scans virtio-scsi.
 * **VBLK.SYS** (the DOS block device driver), end to end under FreeDOS 1.3:
   loads from CONFIG.SYS, brings the device up (reset, feature negotiation,
   queue PFN), parses the MBR (extended partitions included) or a
@@ -26,6 +32,13 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
   554 of 4096 bytes.
 
 ## Bugs found and fixed in this round
+
+* virtio-scsi chain order: the response is the *first* device-writable
+  buffer, so a read is `request, response, data-in` (not request, data,
+  response - QEMU's legacy path takes `in_sg[0]` as the response).
+* SCSI CDBs are big-endian: the READ(10)/WRITE(10) LBA was written
+  little-endian, which works for LBA 0 and fails every other sector with
+  CHECK CONDITION / sense 05/21 ("LBA out of range").
 
 * `dos_int21()` (the register-frame INT 21h helper) read and wrote the frame
   at the wrong offsets (ES from +16, flags written past the struct) and then

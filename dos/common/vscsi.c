@@ -108,6 +108,11 @@ static int scsi_cmd_once(vdev_t *v, u8 target, u16 lun, u8 *cdb, u8 cdblen,
        device-writable buffer and the data-in comes after it - which is also
        what QEMU (whose legacy path takes the first IN buffer as the
        response) and the Linux driver do. */
+    /* Chain order (spec 5.6.6.1, and what QEMU's legacy path expects):
+     *   request (out), data-out (out), response (in), data-in (in)
+     * The response is the *first* device-writable buffer, so for a read it
+     * comes before the data.  Getting this wrong makes the device write the
+     * response into the data buffer and the payload somewhere else. */
     bufs[nb].addr = OWN_PHYS(&rs.req[0]);
     bufs[nb].len = REQ_LEN;
     bufs[nb].writable = 0;
@@ -235,7 +240,7 @@ int scsi_rw10(vdev_t *v, u8 target, u16 lun, int write, u32 lba,
 
     zero_bytes(cdb, sizeof(cdb));
     cdb[0] = write ? 0x2A : 0x28;
-    cdb[2] = (u8)(lba >> 24);
+    cdb[2] = (u8)(lba >> 24);           /* big-endian, per SCSI */
     cdb[3] = (u8)(lba >> 16);
     cdb[4] = (u8)(lba >> 8);
     cdb[5] = (u8)lba;

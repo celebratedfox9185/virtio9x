@@ -1,11 +1,15 @@
 #!/bin/bash
 # build_dos.sh - build everything for the DOS (16-bit real mode) side.
 #
-#   tools/build_dos.sh            # build the probe tool and the drivers
-#   tools/build_dos.sh probe      # only the probe
+#   tools/build_dos.sh            # everything (tools + both drivers)
+#   tools/build_dos.sh probe      # the bring-up probe tool
+#   tools/build_dos.sh tools      # VDIR / VMAP / SEROUT / VNETINFO
+#   tools/build_dos.sh drv        # VBLK.SYS and VSCSI.SYS
+#   tools/build_dos.sh i13test    # the INT 13h hook test driver
 #
 # Needs OpenWatcom (WATCOM env var or ~/tools/ow) and nasm.  No C run-time
-# library is linked into the drivers: they define their own entry points.
+# library is linked into the drivers: they define their own entry points, and
+# the image is one flat 64K segment whose first bytes are the device header.
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -25,10 +29,11 @@ mkdir -p "$BUILD"
 
 what=${1:-all}
 
-sources_common="util pci16 vq vdev vblk vscsi vrng"
+sources_common="util pci16 vq vdev vblk vscsi vrng vnet"
 
 build_common() {
     for f in $sources_common; do
+        [ -f "$ROOT/dos/common/$f.c" ] || continue
         echo "  CC   dos/common/$f.c"
         $CC $CFLAGS -fo="$BUILD/$f.obj" "$ROOT/dos/common/$f.c"
     done
@@ -38,84 +43,65 @@ build_common() {
 
 # the resident objects: no C library, everything in one flat image
 build_resident_objs() {
-    for f in util pci16 vq vdev vblk vscsi vrng; do
-        echo "  CC   (i13test)
-    build_resident_objs
-    build_i13test
-    ;;
-drv) dos/common/$f.c"
-        $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} -fo="$BUILD/d_$f.obj" "$ROOT/dos/common/$f.c"
+    for f in $sources_common; do
+        [ -f "$ROOT/dos/common/$f.c" ] || continue
+        echo "  CC   (res) dos/common/$f.c"
+        $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} \
+            -fo="$BUILD/d_$f.obj" "$ROOT/dos/common/$f.c"
     done
-    echo "  ASM  (i13test)
-    build_resident_objs
-    build_i13test
-    ;;
-drv) dos/common/asm16.asm"
+    echo "  ASM  (res) dos/common/asm16.asm"
     nasm -f obj -o "$BUILD/d_asm16.obj" "$ROOT/dos/common/asm16.asm"
 }
 
-# A DOS device driver (.SYS): one flat image whose first bytes are the
-# device header, with the whole driver inside a single 64K segment - which
-# is what DOS loads a driver into.
+# build_driver <name> [extra CFLAGS]
+#   one driver source (dos/blk/vblk_drv.c) builds both VBLK.SYS and
+#   VSCSI.SYS; only the scan and the log tag differ.
 build_driver() {
-    echo "  CC   (i13test)
-    build_resident_objs
-    build_i13test
-    ;;
-drv) dos/blk/vblk_drv.c"
-    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} -fo="$BUILD/d_vblk_drv.obj" "$ROOT/dos/blk/vblk_drv.c"
-    echo "  ASM  (i13test)
-    build_resident_objs
-    build_i13test
-    ;;
-drv) dos/common/drvhdr.asm"
+    local name="$1"; shift
+    local extra="$*"
+
+    echo "  CC   dos/blk/vblk_drv.c -> $name.sys"
+    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} $extra \
+        -fo="$BUILD/d_vblk_drv.obj" "$ROOT/dos/blk/vblk_drv.c"
+    echo "  ASM  dos/common/drvhdr.asm"
     nasm -f obj -o "$BUILD/d_drvhdr.obj" "$ROOT/dos/common/drvhdr.asm"
-    echo "  LINK vblk.sys"
-    arena=${VQ_ARENA_BYTES:-36864}
+    echo "  LINK $name.sys"
+    local objs=""
+    for f in $sources_common; do
+        [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
+    done
     wlink format raw bin \
         order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
-        name "$BUILD/vblk.sys" \
-        option map="$BUILD/vblk.map", nodefaultlibs \
+        name "$BUILD/$name.sys" \
+        option map="$BUILD/$name.map", nodefaultlibs \
         file "$BUILD/d_drvhdr.obj" \
         file "$BUILD/d_asm16.obj" \
-        file "$BUILD/d_util.obj" \
-        file "$BUILD/d_pci16.obj" \
-        file "$BUILD/d_vq.obj" \
-        file "$BUILD/d_vdev.obj" \
-        file "$BUILD/d_vblk.obj" \
-        file "$BUILD/d_vscsi.obj" \
-        file "$BUILD/d_vrng.obj" \
+        $objs \
         file "$BUILD/d_vblk_drv.obj" \
-        > "$BUILD/vblk.link.log" 2>&1 || { cat "$BUILD/vblk.link.log"; return 1; }
-    ls -l "$BUILD/vblk.sys"
+        > "$BUILD/$name.link.log" 2>&1 || { cat "$BUILD/$name.link.log"; return 1; }
+    ls -l "$BUILD/$name.sys"
 }
 
 build_tools() {
-    echo "  CC   dos/tools/vdir.c"
-    $CC $CFLAGS -fo="$BUILD/vdir.obj" "$ROOT/dos/tools/vdir.c"
-    echo "  CC   dos/tools/serout.c"
-    $CC $CFLAGS -fo="$BUILD/serout.obj" "$ROOT/dos/tools/serout.c"
-    echo "  LINK serout.exe"
-    wlink system dos name "$BUILD/serout.exe" option map="$BUILD/serout.map" \
-        file "$BUILD/serout.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
-        > "$BUILD/serout.link.log" 2>&1 || { cat "$BUILD/serout.link.log"; return 1; }
-    ls -l "$BUILD/serout.exe"
-    echo "  CC   dos/tools/vmap.c"
-    $CC $CFLAGS -fo="$BUILD/vmap.obj" "$ROOT/dos/tools/vmap.c"
-    echo "  LINK vmap.exe"
-    wlink system dos name "$BUILD/vmap.exe" option map="$BUILD/vmap.map" \
-        file "$BUILD/vmap.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
-        > "$BUILD/vmap.link.log" 2>&1 || { cat "$BUILD/vmap.link.log"; return 1; }
-    ls -l "$BUILD/vmap.exe"
-    echo "  LINK vdir.exe"
-    wlink system dos \
-        name "$BUILD/vdir.exe" \
-        option map="$BUILD/vdir.map" \
-        file "$BUILD/vdir.obj" \
-        file "$BUILD/util.obj" \
-        file "$BUILD/asm16.obj" \
-        > "$BUILD/vdir.link.log" 2>&1 || { cat "$BUILD/vdir.link.log"; return 1; }
-    ls -l "$BUILD/vdir.exe"
+    for t in vdir vmap serout; do
+        echo "  CC   dos/tools/$t.c"
+        $CC $CFLAGS -fo="$BUILD/$t.obj" "$ROOT/dos/tools/$t.c"
+        echo "  LINK $t.exe"
+        wlink system dos name "$BUILD/$t.exe" option map="$BUILD/$t.map" \
+            file "$BUILD/$t.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+            > "$BUILD/$t.link.log" 2>&1 || { cat "$BUILD/$t.link.log"; return 1; }
+        ls -l "$BUILD/$t.exe"
+    done
+    if [ -f "$ROOT/dos/tools/vnetinfo.c" ]; then
+        echo "  CC   dos/tools/vnetinfo.c"
+        $CC $CFLAGS -fo="$BUILD/vnetinfo.obj" "$ROOT/dos/tools/vnetinfo.c"
+        echo "  LINK vnetinfo.exe"
+        wlink system dos name "$BUILD/vnetinfo.exe" option map="$BUILD/vnetinfo.map" \
+            file "$BUILD/vnetinfo.obj" file "$BUILD/net.obj" \
+            file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+            > "$BUILD/vnetinfo.link.log" 2>&1 || { cat "$BUILD/vnetinfo.link.log"; return 1; }
+        ls -l "$BUILD/vnetinfo.exe"
+    fi
 }
 
 build_i13test() {
@@ -139,7 +125,7 @@ build_i13test() {
 build_probe() {
     echo "  CC   dos/tools/vprobe.c"
     $CC $CFLAGS -fo="$BUILD/vprobe.obj" "$ROOT/dos/tools/vprobe.c"
-    echo "  LINK probe.exe"
+    echo "  LINK vprobe.exe"
     wlink system dos \
         name "$BUILD/vprobe.exe" \
         option map="$BUILD/vprobe.map" \
@@ -162,26 +148,36 @@ probe)
     build_common
     build_probe
     ;;
-i13test)
-    build_resident_objs
-    build_i13test
-    ;;
-drv)
-    build_resident_objs
-    build_driver
-    ;;
 tools)
     build_common
     build_tools
+    ;;
+drv)
+    build_resident_objs
+    build_driver vblk
+    build_driver vscsi -DVSCSI_ONLY
+    ;;
+vblk)
+    build_resident_objs
+    build_driver vblk
+    ;;
+vscsi)
+    build_resident_objs
+    build_driver vscsi -DVSCSI_ONLY
+    ;;
+i13test)
+    build_resident_objs
+    build_i13test
     ;;
 all)
     build_common
     build_probe
     build_tools
     build_resident_objs
-    build_driver
+    build_driver vblk
+    build_driver vscsi -DVSCSI_ONLY
     ;;
 *)
-    echo "usage: $0 [all|probe|drv|tools]"; exit 2;;
+    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test]"; exit 2;;
 esac
 echo "=== done ==="

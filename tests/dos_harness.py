@@ -181,6 +181,11 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
         make_disk_image(img, args.disk_sectors, copies=disk_copies,
                         partitioned=not args.superfloppy)
         cmd += ["-drive", f"id=hp0,file={img},format=raw,if=none"]
+    if args.hotplug_scsi:
+        img = os.path.join(BUILD, "hpscsi.img")
+        make_disk_image(img, args.disk_sectors, copies=disk_copies,
+                        partitioned=not args.superfloppy)
+        cmd += ["-drive", f"id=hpscsi,file={img},format=raw,if=none"]
     for role in args.role:
         name, _, path = role.partition("=")
         if name == "blk":
@@ -309,6 +314,8 @@ def main():
     ap.add_argument("--qmp", default=None, help="QMP socket (enables screendump)")
     ap.add_argument("--hotplug-blk", action="store_true",
                     help="attach a virtio-blk disk after the firmware has enumerated PCI")
+    ap.add_argument("--hotplug-scsi", action="store_true",
+                    help="attach a virtio-scsi controller + disk after firmware enumeration")
     ap.add_argument("--hotplug-delay", type=float, default=0.8)
     ap.add_argument("--screendump", default=os.path.join(BUILD, "screen.png"),
                     help="where to write the guest screen at the end")
@@ -360,6 +367,17 @@ def main():
         print("[harness] " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
+    if args.hotplug_scsi:
+        time.sleep(args.hotplug_delay)
+        try:
+            qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"virtio-scsi-pci","id":"hps"}}')
+            time.sleep(0.3)
+            qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0","channel":0,"scsi-id":0,"lun":0,"id":"hpsd"}}')
+            print(f"[harness] hotplugged virtio-scsi + disk after {args.hotplug_delay}s")
+        except Exception as e:
+            print("[harness] scsi hotplug failed:", e)
     if args.hotplug_blk:
         time.sleep(args.hotplug_delay)
         try:
