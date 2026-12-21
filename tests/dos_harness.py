@@ -181,6 +181,8 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
         make_disk_image(img, args.disk_sectors, copies=disk_copies,
                         partitioned=not args.superfloppy)
         cmd += ["-drive", f"id=hp0,file={img},format=raw,if=none"]
+    if args.hotplug_net:
+        cmd += ["-netdev", "user,id=n0"]
     if args.hotplug_scsi:
         img = os.path.join(BUILD, "hpscsi.img")
         make_disk_image(img, args.disk_sectors, copies=disk_copies,
@@ -314,6 +316,8 @@ def main():
     ap.add_argument("--qmp", default=None, help="QMP socket (enables screendump)")
     ap.add_argument("--hotplug-blk", action="store_true",
                     help="attach a virtio-blk disk after the firmware has enumerated PCI")
+    ap.add_argument("--hotplug-net", action="store_true",
+                    help="attach a virtio-net card (slirp) after firmware enumeration")
     ap.add_argument("--hotplug-scsi", action="store_true",
                     help="attach a virtio-scsi controller + disk after firmware enumeration")
     ap.add_argument("--hotplug-delay", type=float, default=0.8)
@@ -367,6 +371,16 @@ def main():
         print("[harness] " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
+    if args.hotplug_net:
+        cmd += ["-netdev", "user,id=n0"]
+    if args.hotplug_net:
+        time.sleep(args.hotplug_delay)
+        try:
+            qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"virtio-net-pci","netdev":"n0","id":"hn0"}}')
+            print(f"[harness] hotplugged virtio-net after {args.hotplug_delay}s")
+        except Exception as e:
+            print("[harness] net hotplug failed:", e)
     if args.hotplug_scsi:
         time.sleep(args.hotplug_delay)
         try:

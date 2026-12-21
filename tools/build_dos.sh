@@ -104,6 +104,18 @@ build_tools() {
     fi
 }
 
+build_nettest() {
+    echo "  CC   dos/tools/vnettest.c"
+    $CC $CFLAGS -fo="$BUILD/vnettest.obj" "$ROOT/dos/tools/vnettest.c"
+    echo "  LINK vnettest.exe"
+    wlink system dos name "$BUILD/vnettest.exe" option map="$BUILD/vnettest.map" \
+        file "$BUILD/vnettest.obj" file "$BUILD/util.obj" file "$BUILD/pci16.obj" \
+        file "$BUILD/vq.obj" file "$BUILD/vdev.obj" file "$BUILD/vnet.obj" \
+        file "$BUILD/asm16.obj" \
+        > "$BUILD/vnettest.link.log" 2>&1 || { cat "$BUILD/vnettest.link.log"; return 1; }
+    ls -l "$BUILD/vnettest.exe"
+}
+
 build_i13test() {
     echo "  CC   dos/tools/i13tst.c"
     $CC $CFLAGS_DRV -fo="$BUILD/d_i13tst.obj" "$ROOT/dos/tools/i13tst.c"
@@ -169,15 +181,20 @@ i13test)
     build_resident_objs
     build_i13test
     ;;
+nettest)
+    build_common
+    build_nettest
+    ;;
 all)
     build_common
     build_probe
+    build_nettest
     build_tools
     build_resident_objs
     build_driver vblk
     build_driver vscsi -DVSCSI_ONLY
     ;;
 *)
-    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test]"; exit 2;;
+    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test|nettest]"; exit 2;;
 esac
 echo "=== done ==="

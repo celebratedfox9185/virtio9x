@@ -95,7 +95,7 @@ void vdev_scan(void)
                     if (device < VIRTIO_PCI_ID_LEGACY_BASE ||
                         device > VIRTIO_PCI_ID_LEGACY_MAX)
                         continue;
-                    if (!t || t == VTYPE_NET || t == VTYPE_BALLOON
+                    if (!t || t == VTYPE_BALLOON
                         || t == VTYPE_CONSOLE || t == VTYPE_9P)
                         continue;       /* not a device we drive */
                     v->used = 1;

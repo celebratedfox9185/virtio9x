@@ -111,6 +111,11 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
    to consider: map only the parts of the ring the device actually touches,
    share the arena between queues, or use the modern transport.
 
+* **virtio-net (DOS core)**: `Virtual I/O Device` front end + a TX/RX test
+  that sends an ARP request to QEMU's slirp gateway and receives the reply -
+  `NETRESULT tx=1 rx=1`.  The packet driver wrapper and the 9x NDIS miniport
+  are described in `docs/net-dos.md` (design + the pieces left).
+
 ## Not started
 
 * `VSCSI.SYS` and `VRNG.SYS` (their front ends are written and verified by

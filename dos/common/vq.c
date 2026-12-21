@@ -42,6 +42,20 @@
 static u8  vq_arena[VQ_ARENA_BYTES];
 static u32 vq_arena_next;
 
+/* A caller (a .EXE tool, or a driver that would rather not spend its 64K
+ * image on ring memory) can point the allocator at any page-aligned block
+ * first; otherwise the static arena above is used, which is what keeps the
+ * .SYS drivers self contained. */
+static u32 vq_arena_base;
+static u32 vq_arena_end;
+
+void vq_set_arena(u16 seg, u32 bytes)
+{
+    vq_arena_base = phys_of(seg, 0);
+    vq_arena_end = vq_arena_base + bytes;
+    vq_arena_next = vq_arena_base;
+}
+
 #define DESC_SIZE       16
 #define AVAIL_HDR       4       /* flags + idx              */
 #define AVAIL_TAIL      2       /* used_event               */
@@ -58,10 +72,14 @@ static u32 arena_get(u32 size)
 {
     u32 start;
 
+    if (!vq_arena_base) {
+        vq_arena_base = phys_of(my_ds, (u16)(u32)&vq_arena[0]);
+        vq_arena_end = vq_arena_base + VQ_ARENA_BYTES;
+    }
     if (!vq_arena_next)
-        vq_arena_next = phys_of(my_ds, (u16)(u32)&vq_arena[0]);
+        vq_arena_next = vq_arena_base;
     start = align_up(vq_arena_next, 4096UL);
-    if (start + size > phys_of(my_ds, (u16)(u32)&vq_arena[0]) + VQ_ARENA_BYTES) {
+    if (start + size > vq_arena_end) {
         dbg_puts("virtio: queue arena exhausted\n");
         return 0;
     }
@@ -198,16 +216,16 @@ void vq_dump(vdev_t *v, vq_t *q)
  * Returns 0 on completion (with *out_len set to the number of bytes the
  * device wrote into the IN buffers), -1 for a bad chain and -2 on timeout.
  * ------------------------------------------------------------------ */
-int vq_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len)
+/* Build the chain and kick the device.  Used by both the blocking and the
+ * non-blocking submit paths.  Returns the head descriptor index or (u16)-1. */
+static u16 vq_add_chain(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs)
 {
     u32 desc_base = q->base_lin;
     u32 avail_lin = q->base_lin + q->avail_off;
-    u32 used_lin  = q->base_lin + q->used_off;
     u16 head, i, slot;
-    u32 start;
 
     if (nbufs < 1 || nbufs > 8 || !bufs)
-        return -1;
+        return (u16)-1;
 
     head = q->desc_next;
     for (i = 0; i < (u16)nbufs; i++) {
@@ -221,20 +239,60 @@ int vq_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len)
         if (bufs[i].writable)
             flags |= VDESC_F_WRITE;
         lin_putl(d + 0, bufs[i].addr);
-        lin_putl(d + 4, 0);                 /* guests stay below 4G */
+        lin_putl(d + 4, 0);
         lin_putl(d + 8, bufs[i].len);
         lin_putw(d + 12, flags);
         lin_putw(d + 14, next);
     }
     q->desc_next = (u16)((head + nbufs) & (q->num - 1));
 
-    /* publish the head in a free slot of the available ring, then bump idx */
     slot = (u16)(q->next_idx & (q->num - 1));
     lin_putw(avail_lin + AVAIL_HDR + (u32)slot * 2, head);
     q->next_idx++;
     lin_putw(avail_lin + 2, q->next_idx);
 
     io_outw(v->iobase + VQ_QUEUE_NOTIFY, q->sel);
+    return head;
+}
+
+/* Has the last chain been used?  Consumes one used ring entry when it has. */
+int vq_poll_used(vdev_t *v, vq_t *q, u32 *out_len)
+{
+    u32 used_lin = q->base_lin + q->used_off;
+    u16 used_idx = lin_getw(used_lin + 2);
+
+    (void)v;
+    if (used_idx == q->last_used)
+        return -1;
+    {
+        u16 elem = (u16)(q->last_used & (q->num - 1));
+        u32 ulen = lin_getl(used_lin + USED_HDR + (u32)elem * USED_ELEM + 4);
+
+        q->last_used++;
+        if (out_len)
+            *out_len = ulen;
+    }
+    return 0;
+}
+
+/* Post a chain and return at once (the caller polls later). */
+int vq_submit_nowait(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs)
+{
+    if (vq_add_chain(v, q, bufs, nbufs) == (u16)-1)
+        return -1;
+    return 0;
+}
+
+/* Submit a descriptor chain and wait (poll) for the device to use it. */
+int vq_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len)
+{
+    u16 head;
+    u32 used_lin = q->base_lin + q->used_off;
+    u32 start;
+
+    head = vq_add_chain(v, q, bufs, nbufs);
+    if (head == (u16)-1)
+        return -1;
 
     start = ticks();
     for (;;) {
@@ -245,18 +303,12 @@ int vq_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len)
             u32 ulen = lin_getl(used_lin + USED_HDR + (u32)elem * USED_ELEM + 4);
 
             q->last_used++;
-            /* make sure the device really did consume our chain */
             if (lin_getl(used_lin + USED_HDR + (u32)elem * USED_ELEM) != (u32)head) {
                 dbg_puts("virtio: used id mismatch\n");
                 return -3;
             }
             if (out_len)
                 *out_len = ulen;
-            /* Reading the ISR clears the device's interrupt status.  We poll
-             * instead of taking the interrupt, so this has to be done by
-             * hand - otherwise the level triggered INTx line stays asserted
-             * and the interrupt controller keeps seeing it. */
-            io_inb(v->iobase + VQ_ISR);
             return 0;
         }
         if (ms_expired(start, IO_TIMEOUT_MS)) {

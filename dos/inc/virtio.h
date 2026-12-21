@@ -73,6 +73,17 @@
 #define VBLK_T_OUT              1
 #define VBLK_T_FLUSH            4
 
+/* virtio-net: 0 = receive, 1 = transmit, 2 = control */
+#define VNET_Q_RX               0
+#define VNET_Q_TX               1
+#define VNET_F_CSUM             0
+#define VNET_F_GUEST_CSUM       1
+#define VNET_F_MAC              5
+#define VNET_F_GSO              6
+#define VNET_F_MRG_RXBUF        15
+#define VNET_F_STATUS           16
+#define VNET_Q_CTRL             2
+
 /* virtio-scsi queues: QEMU and the 86Box device both number them control 0,
  * event 1, requests 2.., which is also what a Linux guest expects */
 #define VSCSI_Q_CTRL            0
@@ -131,6 +142,8 @@ typedef struct vdev {
     u16  blk_size;
     u32  seg_max;
     u32  size_max;
+    u8   mac[6];               /* net */
+    u8   link_up;
     u16  sense_len;            /* scsi */
     u16  cdb_len;
     u16  ready;
@@ -182,6 +195,9 @@ void vdev_dump(vdev_t *v);
  * virtqueues
  * ------------------------------------------------------------------ */
 int  vq_setup(vdev_t *v, u16 sel, vq_t *q);
+void vq_set_arena(u16 seg, u32 bytes);
+int  vq_submit_nowait(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs);
+int  vq_poll_used(vdev_t *v, vq_t *q, u32 *out_len);
 int  vq_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len);
 void vq_free(vq_t *q);
 void vq_dump(vdev_t *v, vq_t *q);
@@ -207,6 +223,11 @@ int  scsi_rw10(vdev_t *v, u8 target, u16 lun, int write, u32 lba, u16 blocks,
                rmaddr buf, scsi_result *res);
 int  scsi_test_unit_ready(vdev_t *v, u8 target, u16 lun, scsi_result *res);
 int  scsi_sync_cache(vdev_t *v, u8 target, u16 lun);
+
+int  vnet_attach(vdev_t *v);
+int  vnet_tx(vdev_t *v, rmaddr frame, u16 len);
+int  vnet_rx_post(vdev_t *v, rmaddr buf);
+int  vnet_rx_poll(vdev_t *v);
 
 int  rng_read(vdev_t *v, rmaddr buf, u32 len);
 int  rng_read_near(vdev_t *v, u8 *dst, u16 len);
