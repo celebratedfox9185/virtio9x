@@ -160,6 +160,8 @@ def main():
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--shot")
     ap.add_argument("--key")
+    ap.add_argument("--drive", action="store_true",
+                    help="send the keys setup waits for (EULA: tab, space, alt-n)")
     args = ap.parse_args()
     os.makedirs(BUILD, exist_ok=True)
     if args.start:
@@ -184,6 +186,11 @@ def main():
     if args.shot:
         print(qmp('{"execute":"screendump","arguments":{"filename":"%s"}}'
                   % os.path.abspath(args.shot)))
+        return 0
+    if args.drive:
+        for k in ("tab", "spc", "alt-n"):
+            print(qmp('{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"%s"}]}}' % k))
+            time.sleep(1.5)
         return 0
     if args.key:
         print(qmp('{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"%s"}]}}'
