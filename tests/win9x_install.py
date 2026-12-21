@@ -148,6 +148,8 @@ def start(args):
     log = open(os.path.join(BUILD, "win9x-qemu.log"), "w")
     p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True)
+    with open(os.path.join(BUILD, "win9x.pid"), "w") as f:
+        f.write(str(p.pid))
     print(f"[win9x] started pid {p.pid}, disk {DISK}, iso {iso}")
     return 0
 
@@ -167,7 +169,17 @@ def main():
             qmp('{"execute":"quit"}')
         except Exception as e:
             print("quit failed:", e)
-        subprocess.run(["pkill", "-x", "qemu-system-i386"])
+        # only the VM this script started: killing every qemu would take the
+        # DOS test rig (or a second install) down with it
+        pidfile = os.path.join(BUILD, "win9x.pid")
+        if os.path.exists(pidfile):
+            pid = int(open(pidfile).read().strip() or 0)
+            if pid:
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
+            os.unlink(pidfile)
         return 0
     if args.shot:
         print(qmp('{"execute":"screendump","arguments":{"filename":"%s"}}'
