@@ -72,6 +72,8 @@ u16 my_ds;
 static int net_bring_up(void);
 
 static vdev_t *net;
+static u16 arena_seg;              /* resident memory kept for the two queues */
+static u32 arena_bytes;
 static u8  rxb[RXB_SIZE];
 static u8  rx_posted;
 
@@ -161,23 +163,18 @@ static int net_bring_up(void)
     if (vdev_setup(v, (1UL << VNET_F_MAC) | (1UL << VNET_F_STATUS)) != 0)
         return -1;
 
-    /* two queues of up to 1024 descriptors each: ~57K, so it has to come from
-     * DOS rather than from the driver image */
+    /* the two queue regions live in the extra resident memory the driver
+     * reserved for itself at INIT time (see net_dos_request): asking DOS for
+     * a block later, while a client is running, hands back memory that is
+     * inside the client's own program block - writing rings there kills the
+     * calling program */
     {
-        /* per legacy queue with 1024 descriptors:
-         *   used ring at align(18*num+6, 4096), then 4 + 8*num bytes      */
         u32 num = 1024UL;
         u32 used_off = (18UL * num + 6UL + 4095UL) & ~4095UL;
         u32 region = used_off + 4UL + 8UL * num;
-        arena_bytes = 2UL * region + 0x3000UL;   /* + page align slack */
-    }
-    {
-        u16 paras = (u16)((arena_bytes + 15UL) / 16UL);
-        arena_seg = dos_mem_alloc(paras, &alloc_seg, &alloc_paras);
-        if (!arena_seg) {
-            dbg_puts("VNET: out of memory for the queues\n");
-            return -1;
-        }
+
+        arena_bytes = 2UL * region + 0x3000UL;      /* + page align slack */
+        arena_seg = (u16)(my_ds + (u16)(((u16)(u32)&resident_end + 15) / 16));
     }
     vq_set_arena(arena_seg, arena_bytes);
     if (dbg_level) {
@@ -269,12 +266,36 @@ void __cdecl net_dos_request(void)
                 dbg_level = 2;
         }
         dbg_puts("\nVNET: virtio-net packet driver for DOS\n");
-        net_installed = 1;
-        install_handlers();
-        rh_set8(h, RH_NUNITS, 0);
-        rh_setptr(h, RH_ENDADDR, my_ds, (u16)(u32)&resident_end);
-        rh_done_(h);
-        dbg_puts("VNET: resident, packet driver at INT 0x60\n");
+
+        /* Reserve the queue memory as part of our own resident block: the
+         * INIT response's end address is what DOS shrinks us to, so pointing
+         * it past the image keeps that memory ours (and page aligned slots
+         * can be carved out of it). */
+        {
+            u32 num = 1024UL;
+            u32 used_off = (18UL * num + 6UL + 4095UL) & ~4095UL;
+            u32 region = used_off + 4UL + 8UL * num;
+            u16 img_paras = (u16)(((u16)(u32)&resident_end + 15) / 16);
+            u16 arena_paras;
+
+            arena_bytes = 2UL * region + 0x3000UL;      /* + page align slack */
+            arena_paras = (u16)((arena_bytes + 15UL) / 16UL);
+            arena_seg = (u16)(my_ds + img_paras);
+            net_installed = 1;
+            install_handlers();
+            rh_set8(h, RH_NUNITS, 0);
+            rh_setptr(h, RH_ENDADDR, (u16)(my_ds + img_paras + arena_paras), 0);
+            rh_done_(h);
+            if (dbg_level) {
+                dbg_puts("VNET: resident, image ");
+                dbg_dec(img_paras);
+                dbg_puts(" para, arena ");
+                dbg_hex16(arena_seg);
+                dbg_puts(" ");
+                dbg_dec((u16)(arena_bytes >> 10));
+                dbg_puts("K, packet driver at INT 0x60\n");
+            }
+        }
         return;
     }
     /* anything else: succeed quietly, we are not a data path */
@@ -496,7 +517,8 @@ static void deliver(handle_t *h, rmaddr fr, u16 len)
         dbg_dec(len);
         dbg_nl();
     }
-    pkt_upcall(h->r_seg, h->r_off, handle, 0, len, 0, 0, &bes, &boff);
+    pkt_upcall(h->r_seg, h->r_off, handle, 0, len, my_ds,
+               (u16)(u32)&rxb[0], &bes, &boff);
     if (dbg_level >= 2) {
         dbg_puts("  buf ");
         dbg_hex16(bes);

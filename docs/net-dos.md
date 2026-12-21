@@ -55,7 +55,14 @@ So driver_info / access_type / get_address / send_pkt / the ethertype
 demultiplexing and the INT 0x1C receive poll all work.
 
 **Remaining bug:** the client upcall (the two receiver() calls, AX=0 then
-AX=1) kills the machine.  It is the far call from `pkt_upcall` in
+AX=1) kills the machine, and it is isolated precisely: the far call
+`call far [cs:_up_target]` in `pkt_upcall` goes to the address the client
+handed over, and a QEMU memory dump (`xp/16xb` at 417E:0484) confirms the
+client's receiver bytes are there; a marker written at the receiver's very
+first instruction still never runs, so the CPU faults on the transfer
+itself.  Next step: run the guest under QEMU's gdb stub (`-s -S`) and look at
+CS:EIP when the fault happens.  (The stack is our own `_tick_stack`, 4K,
+and the same stack already services the polling path.)  It is the far call from `pkt_upcall` in
 `dos/net/vnet_hdr.asm`; a marker written at the receiver's first instruction
 never appears, so the transfer itself goes wrong (the target is a valid
 segment:offset - the client's code segment and the offset of its receiver -
@@ -69,7 +76,11 @@ Lessons already paid for (they cost most of the debugging time):
 * the "PKT DRVR" signature has to sit at offset 3, so the prologue must be
   three bytes (`jmp short` + an explicit NOP), not two;
 * DOS memory taken during CONFIG.SYS processing is not safe to write rings
-  into (see vq.c) - the card is brought up on the first API call instead;
+  into (see vq.c), and memory taken *later* (from a client's context) is
+  worse - DOS hands out a block inside the client's own program block, so the
+  rings landed on the caller.  The address of the two queue regions is now
+  part of the driver's own resident block: the INIT response's end address
+  points past the image, which is how a DOS driver keeps extra memory;
 * a client's receiver lives in its *code* segment, so a .EXE has to pass
   `seg_cs()`, not `seg_ds()`, when it registers the receiver.
 
