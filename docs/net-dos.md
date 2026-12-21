@@ -54,21 +54,16 @@ virtio-net on slirp, using `dos/tools/pkttest.c` as the client:
 So driver_info / access_type / get_address / send_pkt / the ethertype
 demultiplexing and the INT 0x1C receive poll all work.
 
-**Remaining bug:** the client upcall (the two receiver() calls, AX=0 then
-AX=1) kills the machine, and it is isolated precisely: the far call
-`call far [cs:_up_target]` in `pkt_upcall` goes to the address the client
-handed over, and a QEMU memory dump (`xp/16xb` at 417E:0484) confirms the
-client's receiver bytes are there; a marker written at the receiver's very
-first instruction still never runs, so the CPU faults on the transfer
-itself.  Next step: run the guest under QEMU's gdb stub (`-s -S`) and look at
-CS:EIP when the fault happens.  (The stack is our own `_tick_stack`, 4K,
-and the same stack already services the polling path.)  It is the far call from `pkt_upcall` in
-`dos/net/vnet_hdr.asm`; a marker written at the receiver's first instruction
-never appears, so the transfer itself goes wrong (the target is a valid
-segment:offset - the client's code segment and the offset of its receiver -
-so the next thing to look at is the far call itself and the `int 20h`
-style of indirect call, or running the upcall on the client's stack instead
-of the timer's).
+**Fixed:** the upcall crashed the machine because `pkt_upcall` read
+the receiver's *segment* from `[bp+4]` and its *offset* from `[bp+6]`, while
+the C prototype `pkt_upcall(rseg, roff, ...)` puts `rseg` first - so every
+`call far [cs:_up_target]` went to segment = offset and offset = segment, i.e.
+into nothing.  With the two swapped the client upcall works and the ARP reply
+is handed over:
+
+    PKT: received 64 bytes, ARP op=2 from 10.0.2.2
+    PKT: receiver calls 2
+    PKTRESULT info=1 mac=1 send=1 rx=1
 
 Lessons already paid for (they cost most of the debugging time):
 * an INT handler must preserve the caller's DS - ours did not, and the

@@ -111,10 +111,12 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
    to consider: map only the parts of the ring the device actually touches,
    share the arena between queues, or use the modern transport.
 
-* **virtio-net (DOS core)**: `Virtual I/O Device` front end + a TX/RX test
-  that sends an ARP request to QEMU's slirp gateway and receives the reply -
-  `NETRESULT tx=1 rx=1`.  The packet driver wrapper and the 9x NDIS miniport
-  are described in `docs/net-dos.md` (design + the pieces left).
+* **virtio-net (DOS)**: front end + `VNET.SYS`, a Crynwr packet driver on
+  INT 0x60 (`DEVICE=A:\VNET.SYS`).  Verified end to end under FreeDOS with
+  virtio-net on slirp: `PKTRESULT info=1 mac=1 send=1 rx=1` - driver_info,
+  access_type/get_address, send_pkt, receive by polling the used ring from
+  INT 0x1C, and the client upcall (AX=0 for a buffer, AX=1 with the frame).
+  The 9x NDIS miniport is still to do (design in `docs/net-dos.md`).
 
 ## Not started
 

@@ -236,9 +236,9 @@ _pkt_upcall:
         mov     ds,dx
         mov     es,dx
 
-        mov     dx,[bp+4]               ; receiver offset
+        mov     dx,[bp+6]               ; receiver offset (2nd arg)
         mov     [cs:_up_target], dx
-        mov     dx,[bp+6]               ; receiver segment
+        mov     dx,[bp+4]               ; receiver segment (1st arg)
         mov     [cs:_up_target_seg], dx
         call    far [cs:_up_target]
 
