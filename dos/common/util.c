@@ -1,0 +1,327 @@
+/*
+ * util.c - debug output, memory helpers, DOS services, timing.
+ *
+ * Everything here avoids the C library on purpose: the resident drivers link
+ * no run-time library at all, so the .SYS image stays small and self
+ * contained and starts without any start-up code.
+ */
+#include <conio.h>
+#include "v9x.h"
+
+/* ------------------------------------------------------------------ *
+ * debug output
+ * ------------------------------------------------------------------ */
+u16 dbg_port = 0x3F8;
+u8  dbg_level = 1;
+
+static void uart_init(u16 base)
+{
+    io_outb(base + 1, 0x00);        /* no interrupts                     */
+    io_outb(base + 3, 0x80);        /* DLAB on                            */
+    io_outb(base + 0, 0x01);        /* divisor 1 = 115200 baud            */
+    io_outb(base + 1, 0x00);
+    io_outb(base + 3, 0x03);        /* 8 bits, no parity, 1 stop          */
+    io_outb(base + 2, 0x07);        /* FIFO on, clear, trigger 1          */
+    io_outb(base + 4, 0x03);        /* DTR + RTS                          */
+}
+
+void dbg_setup(u16 base)
+{
+    dbg_port = base;
+    if (base)
+        uart_init(base);
+}
+
+void dbg_putc(char c)
+{
+    u16 base = dbg_port;
+    u16 guard;
+
+    if (!base)
+        return;
+    if (c == '\n') {
+        dbg_putc('\r');
+    }
+    guard = 0x8000;
+    while (!(io_inb(base + 5) & 0x20) && guard--)
+        ;
+    io_outb(base + 0, (unsigned)c);
+}
+
+void dbg_puts(const char *s)
+{
+    if (!dbg_port)
+        return;
+    while (*s)
+        dbg_putc(*s++);
+}
+
+void dbg_str(const char __far *s)
+{
+    if (!dbg_port)
+        return;
+    while (*s)
+        dbg_putc(*s++);
+}
+
+void dbg_hex8(u8 v)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    dbg_putc(hex[(v >> 4) & 15]);
+    dbg_putc(hex[v & 15]);
+}
+
+void dbg_hex16(u16 v)
+{
+    dbg_hex8((u8)(v >> 8));
+    dbg_hex8((u8)v);
+}
+
+void dbg_hex32(u32 v)
+{
+    dbg_hex16((u16)(v >> 16));
+    dbg_hex16((u16)v);
+}
+
+void dbg_dec(u32 v)
+{
+    char buf[12];
+    int i = 0;
+
+    if (!dbg_port)
+        return;
+    if (v == 0) {
+        dbg_putc('0');
+        return;
+    }
+    while (v && i < 11) {
+        buf[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i--)
+        dbg_putc(buf[i]);
+}
+
+void dbg_nl(void)
+{
+    dbg_putc('\n');
+}
+
+/* ------------------------------------------------------------------ *
+ * memory and string helpers (near memory: our own data segment)
+ * ------------------------------------------------------------------ */
+void zero_bytes(void *p, u16 n)
+{
+    u8 *d = (u8 *)p;
+    while (n--)
+        *d++ = 0;
+}
+
+void copy_bytes(void *dst, const void *src, u16 n)
+{
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    while (n--)
+        *d++ = *s++;
+}
+
+u16 str_len(const char *s)
+{
+    u16 n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+u8 cmpi(char c)
+{
+    if (c >= 'a' && c <= 'z')
+        return (u8)(c - 32);
+    return (u8)c;
+}
+
+int ci_eq(const char *a, const char *b, u16 maxlen)
+{
+    u16 i;
+    for (i = 0; i < maxlen; i++) {
+        u8 ca = cmpi(a[i]);
+        u8 cb = cmpi(b[i]);
+        if (ca != cb)
+            return 0;
+        if (!ca)
+            return 1;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ *
+ * far (linear addressed) memory
+ * ------------------------------------------------------------------ */
+rmaddr rm_mk(u16 seg, u16 off)
+{
+    rmaddr a;
+
+    a.seg = seg;
+    a.off = off;
+    return a;
+}
+
+u32 rm_phys(u16 seg, u16 off)
+{
+    return phys_of(seg, off);
+}
+
+/* How many bytes of a transfer buffer at seg:off can go into one virtio
+ * request?  Limited by (a) the 64K segment wrap, (b) the 1M line (memory
+ * above it is not ours to hand to a device while DOS has paging set up),
+ * (c) the per-request cap, and rounded down to whole 512 byte sectors.
+ * Returns 0 when the buffer cannot be described at all (above 1M), which
+ * tells the caller to bounce it. */
+u32 xfer_chunk(u16 seg, u16 off, u32 want)
+{
+    u32 room = 0x10000UL - off;
+    u32 phys = phys_of(seg, off);
+
+    if (phys >= 0x100000UL)
+        return 0;
+    if (room > 0x100000UL - phys)
+        room = 0x100000UL - phys;
+    if (want > room)
+        want = room;
+    if (want > XFER_CHUNK_MAX)
+        want = XFER_CHUNK_MAX;
+    return want & ~511UL;
+}
+
+void rmcpy(rmaddr dst, rmaddr src, u32 len)
+{
+    while (len) {
+        unsigned n = (len > 0x4000UL) ? 0x4000 : (unsigned)len;
+        lin_copy(phys_of(dst.seg, dst.off), phys_of(src.seg, src.off), n);
+        dst.off = (u16)(dst.off + n);
+        if (dst.off < n) {
+            /* wrapped the segment: move the segment on.  Only possible for
+             * buffers whose caller does not care about segment identity. */
+            if (dst.off)
+                return;         /* give up rather than corrupt anything */
+            dst.seg = (u16)(dst.seg + n / 16);
+        }
+        src.off = (u16)(src.off + n);
+        if (src.off < n) {
+            if (src.off)
+                return;
+            src.seg = (u16)(src.seg + n / 16);
+        }
+        len -= n;
+    }
+}
+
+void rmfill(rmaddr dst, u8 val, u32 len)
+{
+    while (len) {
+        unsigned n = (len > 0x4000UL) ? 0x4000 : (unsigned)len;
+        lin_fill(phys_of(dst.seg, dst.off), val, n);
+        dst.off = (u16)(dst.off + n);
+        if (dst.off < n) {
+            if (dst.off)
+                return;
+            dst.seg = (u16)(dst.seg + n / 16);
+        }
+        len -= n;
+    }
+}
+
+int rmeq(rmaddr a, rmaddr b, u32 len)
+{
+    while (len--) {
+        if (lin_getb(phys_of(a.seg, a.off)) != lin_getb(phys_of(b.seg, b.off)))
+            return 0;
+        a.off++;
+        b.off++;
+        if (!a.off || !b.off)
+            return 0;               /* wrapped: treat as different */
+    }
+    return 1;
+}
+
+u8 rm_getb(rmaddr a, u16 off)
+{
+    return lin_getb(phys_of(a.seg, (u16)(a.off + off)));
+}
+
+u16 rm_get16(rmaddr a, u16 off)
+{
+    return lin_getw(phys_of(a.seg, (u16)(a.off + off)));
+}
+
+void rm_put8(rmaddr a, u16 off, u8 v)
+{
+    lin_putb(phys_of(a.seg, (u16)(a.off + off)), v);
+}
+
+void rm_put16(rmaddr a, u16 off, u16 v)
+{
+    lin_putw(phys_of(a.seg, (u16)(a.off + off)), v);
+}
+
+/* ------------------------------------------------------------------ *
+ * DOS memory
+ * ------------------------------------------------------------------ */
+u16 dos_mem_alloc(u16 paras, u16 *out_alloc_seg, u16 *out_alloc_paras)
+{
+    u16 need = (u16)(paras + 256);      /* + 4K so we can page-align */
+    u16 seg = (u16)dos_alloc(need);
+    u16 base;
+
+    *out_alloc_seg = 0;
+    *out_alloc_paras = 0;
+    if (!seg)
+        return 0;
+    /* find the first paragraph inside the block whose physical address is
+     * a multiple of 4096: seg % 256 == 0 */
+    base = seg;
+    while ((base & 0x00FF) != 0)
+        base++;
+    if ((u32)(base - seg) + paras > need) {
+        dos_free(seg);
+        return 0;
+    }
+    *out_alloc_seg = seg;
+    *out_alloc_paras = need;
+    return base;
+}
+
+void dos_mem_free(u16 seg)
+{
+    if (seg)
+        dos_free(seg);
+}
+
+/* ------------------------------------------------------------------ *
+ * timing
+ * ------------------------------------------------------------------ */
+u32 ticks(void)
+{
+    return *(volatile u32 __far *)0x0040006CL;
+}
+
+int ms_expired(u32 start, u32 ms)
+{
+    u32 now = ticks();
+    u32 elapsed = (now - start) & 0x00FFFFFFUL;
+
+    /* 18.2 ticks per second -> 1000/18.2 = 54.94 ms per tick */
+    return (elapsed * 55UL) >= ms;
+}
+
+void ms_sleep(u16 ms)
+{
+    u32 start = ticks();
+    while (!ms_expired(start, ms))
+        ;
+}
+
+void io_delay(void)
+{
+    delay_io(4);
+}

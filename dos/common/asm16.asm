@@ -1,0 +1,615 @@
+; ------------------------------------------------------------------------
+; asm16.asm - hardware/DOS/BIOS primitives for the virtio DOS drivers
+;
+; Compiled with:  nasm -f obj -o asm16.obj asm16.asm
+; and linked together with Open Watcom C objects.  All entry points use the
+; __cdecl convention on purpose: arguments are pushed right to left and the
+; caller pops them, which is trivial to implement by hand and completely
+; documented (Watcom 16-bit cdecl: symbols get a leading underscore, 32-bit
+; results come back in DX:AX, and AX/BX/CX/DX/ES may be clobbered; SI, DI,
+; BP, DS, SS must be preserved -> we save everything we touch).
+;
+; The memory model used everywhere in these drivers is the *linear* one:
+; a real-mode buffer is described by its physical address (seg*16+off), and
+; every access goes through a helper that splits that address back into a
+; segment and an offset.  That way a buffer that straddles a 64K segment
+; boundary can never be addressed incorrectly, and the same address can be
+; handed straight to the virtio device.
+; ------------------------------------------------------------------------
+
+bits 16
+
+segment _TEXT use16 class=CODE public align=2
+
+; ------------------------------------------------------------------------
+; unsigned seg_ds(void) / seg_cs(void)   - so C code can work out the
+; physical address of its own data
+; ------------------------------------------------------------------------
+global _seg_ds
+_seg_ds:
+        mov     ax,ds
+        ret
+
+global _seg_cs
+_seg_cs:
+        mov     ax,cs
+        ret
+
+; ------------------------------------------------------------------------
+; unsigned io_inb(unsigned port) / io_outb(port, val)
+; ------------------------------------------------------------------------
+global _io_inb
+_io_inb:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        in      al,dx
+        mov     ah,0
+        pop     bp
+        ret
+
+global _io_outb
+_io_outb:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        mov     al,[bp+6]
+        out     dx,al
+        pop     bp
+        ret
+
+global _io_inw
+_io_inw:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        in      ax,dx
+        pop     bp
+        ret
+
+global _io_outw
+_io_outw:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        mov     ax,[bp+6]
+        out     dx,ax
+        pop     bp
+        ret
+
+; unsigned long io_ind(unsigned port)
+global _io_ind
+_io_ind:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        in      eax,dx
+        mov     bx,ax           ; low word
+        shr     eax,16
+        mov     dx,ax           ; high word
+        mov     ax,bx           ; DX:AX = value
+        pop     bp
+        ret
+
+; void io_outd(unsigned port, unsigned long val)   val = [bp+6](lo) [bp+8](hi)
+global _io_outd
+_io_outd:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        mov     eax,[bp+6]
+        out     dx,eax
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; unsigned char lin_getb(unsigned long lin)   lin = [bp+4](lo) [bp+6](hi)
+; ------------------------------------------------------------------------
+global _lin_getb
+_lin_getb:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     bx,ax
+        shr     bx,4
+        mov     cx,dx
+        shl     cx,12
+        or      bx,cx           ; bx = segment
+        and     ax,15           ; ax = offset
+        mov     es,bx
+        mov     bx,ax
+        mov     al,es:[bx]
+        mov     ah,0
+        pop     bp
+        ret
+
+global _lin_getw
+_lin_getw:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     bx,ax
+        shr     bx,4
+        mov     cx,dx
+        shl     cx,12
+        or      bx,cx
+        and     ax,15
+        mov     es,bx
+        mov     bx,ax
+        mov     ax,es:[bx]
+        pop     bp
+        ret
+
+; unsigned long lin_getl(unsigned long lin)
+global _lin_getl
+_lin_getl:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     bx,ax
+        shr     bx,4
+        mov     cx,dx
+        shl     cx,12
+        or      bx,cx
+        and     ax,15
+        mov     es,bx
+        mov     bx,ax
+        mov     eax,es:[bx+0]
+        mov     bx,ax
+        shr     eax,16
+        mov     dx,ax
+        mov     ax,bx
+        pop     bp
+        ret
+
+; void lin_putb(unsigned long lin, unsigned val)
+;        lin = [bp+4](lo),[bp+6](hi)   val = [bp+8]
+global _lin_putb
+_lin_putb:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     bx,ax
+        shr     bx,4
+        mov     cx,dx
+        shl     cx,12
+        or      bx,cx
+        and     ax,15
+        mov     es,bx
+        mov     bx,ax
+        mov     al,[bp+8]
+        mov     es:[bx],al
+        pop     bp
+        ret
+
+global _lin_putw
+_lin_putw:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     bx,ax
+        shr     bx,4
+        mov     cx,dx
+        shl     cx,12
+        or      bx,cx
+        and     ax,15
+        mov     es,bx
+        mov     bx,ax
+        mov     ax,[bp+8]
+        mov     es:[bx],ax
+        pop     bp
+        ret
+
+; void lin_putl(unsigned long lin, unsigned long val)
+;        lin = [bp+4](lo),[bp+6](hi)  val = [bp+8](lo),[bp+10](hi)
+global _lin_putl
+_lin_putl:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     bx,ax
+        shr     bx,4
+        mov     cx,dx
+        shl     cx,12
+        or      bx,cx
+        and     ax,15
+        mov     es,bx
+        mov     bx,ax
+        mov     eax,[bp+8]
+        mov     es:[bx+0],eax
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; void lin_copy(unsigned long dst, unsigned long src, unsigned len)
+;   dst = [bp+4](lo),[bp+6](hi)
+;   src = [bp+8](lo),[bp+10](hi)
+;   len = [bp+12]
+; Never crosses a 64K segment boundary inside one rep movsb.
+; ------------------------------------------------------------------------
+global _lin_copy
+_lin_copy:
+        push    bp
+        mov     bp,sp
+        push    ds
+        push    si
+        push    di
+        ; ES:DI = destination
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     di,ax
+        and     di,15
+        shr     ax,4
+        shl     dx,12
+        or      ax,dx
+        mov     es,ax
+        ; DS:SI = source
+        mov     ax,[bp+8]
+        mov     dx,[bp+10]
+        mov     si,ax
+        and     si,15
+        shr     ax,4
+        shl     dx,12
+        or      ax,dx
+        mov     ds,ax
+        mov     cx,[bp+12]
+.lc_loop:
+        test    cx,cx
+        jz      .lc_done
+        ; room = min(0xFFFF - di if di else 0xFFFF, 0xFFFF - si if si else 0xFFFF, cx)
+        mov     bx,di
+        neg     bx
+        jnz     .lc_r1
+        mov     bx,0xffff
+.lc_r1:
+        mov     dx,si
+        neg     dx
+        jnz     .lc_r2
+        mov     dx,0xffff
+.lc_r2:
+        cmp     bx,cx
+        jbe     .lc_r3
+        mov     bx,cx
+.lc_r3:
+        cmp     dx,bx
+        jbe     .lc_r4
+        mov     dx,bx
+.lc_r4:
+        mov     bx,dx           ; bx = chunk
+        push    cx
+        mov     cx,bx
+        rep     movsb
+        pop     cx
+        sub     cx,bx
+        jmp     .lc_loop
+.lc_done:
+        pop     di
+        pop     si
+        pop     ds
+        pop     bp
+        ret
+
+; void lin_fill(unsigned long dst, unsigned val, unsigned len)
+;   dst = [bp+4](lo),[bp+6](hi)  val = [bp+8]  len = [bp+10]
+global _lin_fill
+_lin_fill:
+        push    bp
+        mov     bp,sp
+        push    di
+        push    es
+        mov     ax,[bp+4]
+        mov     dx,[bp+6]
+        mov     di,ax
+        and     di,15
+        shr     ax,4
+        shl     dx,12
+        or      ax,dx
+        mov     es,ax
+        mov     cx,[bp+10]
+        mov     bx,[bp+8]       ; value
+.lf_loop:
+        test    cx,cx
+        jz      .lf_done
+        mov     ax,di
+        neg     ax
+        jnz     .lf_r1
+        mov     ax,0xffff
+.lf_r1:
+        cmp     ax,cx
+        jbe     .lf_r2
+        mov     ax,cx
+.lf_r2:
+        mov     dx,ax           ; chunk size, kept in DX: rep stosb needs AL
+        push    cx
+        mov     cx,dx
+        mov     al,bl
+        rep     stosb
+        pop     cx
+        sub     cx,dx
+        jmp     .lf_loop
+.lf_done:
+        pop     es
+        pop     di
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; unsigned long phys_of(unsigned seg, unsigned off)
+; ------------------------------------------------------------------------
+global _phys_of
+_phys_of:
+        push    bp
+        mov     bp,sp
+        mov     ax,[bp+4]       ; seg
+        mov     dx,ax
+        mov     cl,12
+        shr     dx,cl           ; dx = seg >> 12: the bits that leave the
+                                ; 16-bit window when the segment is shifted
+                                ; left by 4
+        mov     cl,4
+        shl     ax,cl           ; ax = (seg << 4) & 0xffff
+        mov     bx,[bp+6]       ; + off
+        add     ax,bx
+        adc     dx,0
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; DOS services
+; ------------------------------------------------------------------------
+; unsigned dos_alloc(unsigned paras) -> segment, 0 on failure
+global _dos_alloc
+_dos_alloc:
+        push    bp
+        mov     bp,sp
+        mov     bx,[bp+4]
+        mov     ah,0x48
+        int     0x21
+        jnc     .da_ok
+        xor     ax,ax
+.da_ok:
+        pop     bp
+        ret
+
+; unsigned dos_free(unsigned seg) -> 0 ok, else DOS error code
+global _dos_free
+_dos_free:
+        push    bp
+        mov     bp,sp
+        push    es
+        mov     ax,[bp+4]
+        mov     es,ax
+        mov     ah,0x49
+        int     0x21
+        sbb     ax,ax           ; 0 on success, 0xFFFF on failure
+        pop     es
+        pop     bp
+        ret
+
+; void dos_setvect(unsigned vec, unsigned seg, unsigned off)
+global _dos_setvect
+_dos_setvect:
+        push    bp
+        mov     bp,sp
+        push    ds
+        mov     al,[bp+4]
+        mov     ds,[bp+6]
+        mov     dx,[bp+8]
+        mov     ah,0x25
+        int     0x21
+        pop     ds
+        pop     bp
+        ret
+
+; void dos_getvect(unsigned vec, unsigned *pseg, unsigned *poff)
+global _dos_getvect
+_dos_getvect:
+        push    bp
+        mov     bp,sp
+        push    es
+        push    si
+        push    di
+        mov     al,[bp+4]
+        mov     ah,0x35
+        int     0x21
+        mov     si,[bp+6]
+        mov     di,[bp+8]
+        mov     [di],bx
+        mov     ax,es
+        mov     [si],ax
+        pop     di
+        pop     si
+        pop     es
+        pop     bp
+        ret
+
+; unsigned dos_getpsp(void)
+global _dos_getpsp
+_dos_getpsp:
+        push    bp
+        mov     bp,sp
+        mov     ah,0x51
+        int     0x21
+        mov     ax,bx
+        pop     bp
+        ret
+
+; void dos_exit(unsigned code)
+global _dos_exit
+_dos_exit:
+        push    bp
+        mov     bp,sp
+        mov     al,[bp+4]
+        mov     ah,0x4c
+        int     0x21
+        pop     bp
+        ret
+
+; unsigned dos_version(void)
+global _dos_version
+_dos_version:
+        push    bp
+        mov     bp,sp
+        mov     ah,0x30
+        int     0x21
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; BIOS disk services.  All of them return AH (BIOS status) in the high byte
+; and the carry flag in bit 0, so one 16-bit value carries everything.
+; ------------------------------------------------------------------------
+; unsigned i13_reset(unsigned dl)
+global _i13_reset
+_i13_reset:
+        push    bp
+        mov     bp,sp
+        mov     dx,[bp+4]
+        mov     ah,0
+        int     0x13
+        sbb     cx,cx
+        and     cx,1
+        mov     al,cl
+        pop     bp
+        ret
+
+; unsigned i13_params(unsigned dl, unsigned *pcx, unsigned *pdx)
+;   AH=08h: CX = maxcyl/sectors, DX = maxhead/drives
+global _i13_params
+_i13_params:
+        push    bp
+        mov     bp,sp
+        push    si
+        mov     dx,[bp+4]
+        mov     ah,0x08
+        int     0x13
+        sbb     al,al           ; al = 0xFF/0x00, ah (status) untouched
+        and     al,1
+        mov     si,[bp+6]
+        mov     [si],cx
+        mov     si,[bp+8]
+        mov     [si],dx
+        pop     si
+        pop     bp
+        ret
+
+; unsigned i13_chs(unsigned ah_op, unsigned dl, unsigned cx,
+;                  unsigned dx, unsigned al, unsigned bufseg, unsigned bufoff)
+global _i13_chs
+_i13_chs:
+        push    bp
+        mov     bp,sp
+        push    es
+        push    bx
+        push    si
+        mov     si,[bp+8]       ; cylinder
+        mov     cx,si
+        and     cx,0x00ff       ; ch = cylinder low byte
+        mov     ax,si
+        shr     ax,8
+        and     al,3
+        shl     al,6
+        mov     bl,[bp+12]      ; sector
+        and     bl,0x3f
+        or      al,bl
+        mov     cl,al           ; cl = sector | (cylinder>>8)<<6
+        mov     dh,[bp+10]      ; head
+        mov     dl,[bp+6]       ; drive
+        mov     ah,[bp+4]       ; operation
+        mov     al,[bp+14]      ; count
+        mov     bx,[bp+18]      ; buffer offset
+        mov     es,[bp+16]      ; buffer segment
+        int     0x13
+        sbb     al,al
+        and     al,1
+        pop     si
+        pop     bx
+        pop     es
+        pop     bp
+        ret
+
+; unsigned i13_ext(unsigned ah_op, unsigned dl, unsigned dapoff)
+;   DS:SI = disk address packet inside our own data segment
+global _i13_ext
+_i13_ext:
+        push    bp
+        mov     bp,sp
+        push    si
+        push    ds
+        pop     es              ; INT 13h AH=41h/48h want ES:DI clear-ish
+        mov     si,[bp+8]       ; dap offset (our DS)
+        mov     dl,[bp+6]       ; drive
+        mov     ax,[bp+4]       ; operation
+        mov     ah,al
+        xor     di,di
+        int     0x13
+        sbb     al,al
+        and     al,1
+        pop     si
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; void *memcpy_near(void *d, const void *s, unsigned n)  (near, DS based)
+; ------------------------------------------------------------------------
+global _memcpy_near
+_memcpy_near:
+        push    bp
+        mov     bp,sp
+        push    si
+        push    di
+        push    ds
+        pop     es
+        mov     di,[bp+4]
+        mov     si,[bp+6]
+        mov     cx,[bp+8]
+        rep     movsb
+        mov     ax,[bp+4]
+        pop     di
+        pop     si
+        pop     bp
+        ret
+
+global _memset_near
+_memset_near:
+        push    bp
+        mov     bp,sp
+        push    di
+        push    ds
+        pop     es
+        mov     di,[bp+4]
+        mov     al,[bp+6]
+        mov     cx,[bp+8]
+        rep     stosb
+        mov     ax,[bp+4]
+        pop     di
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; void delay_io(unsigned loops)   - short calibrated-ish busy wait
+; ------------------------------------------------------------------------
+global _delay_io
+_delay_io:
+        push    bp
+        mov     bp,sp
+        push    cx
+        mov     cx,[bp+4]
+.dl_loop:
+        test    cx,cx
+        jz      .dl_done
+        in      al,0x80         ; ~1us on a classic PC
+        dec     cx
+        jmp     .dl_loop
+.dl_done:
+        pop     cx
+        pop     bp
+        ret
+
+segment _TEXT ends
