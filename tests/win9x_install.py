@@ -204,8 +204,10 @@ def main():
                   % os.path.abspath(args.shot)))
         return 0
     if args.drive:
-        for k in ("tab", "spc", "alt-n"):
-            print(qmp('{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"%s"}]}}' % k))
+        # QMP wants the modifier and the key as separate events
+        for keys in (["tab"], ["spc"], ["alt", "n"]):
+            payload = ",".join('{"type":"qcode","data":"%s"}' % k for k in keys)
+            print(qmp('{"execute":"send-key","arguments":{"keys":[%s]}}' % payload))
             time.sleep(1.5)
         return 0
     if args.key:
