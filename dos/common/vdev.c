@@ -162,8 +162,12 @@ int vdev_setup(vdev_t *v, u32 want_features)
     u32 host, guest;
     u8  st;
 
+    if (dbg_level >= 2)
+        dbg_puts("  vdev: enabling\n");
     pci_enable(v->bus, v->dev, v->fn);
     pci_disable_irq(v->bus, v->dev, v->fn);
+    if (dbg_level >= 2)
+        dbg_puts("  vdev: status handshake\n");
 
     /* status handshake, legacy order: reset, ACK, DRIVER, features, queues,
      * then DRIVER_OK (which vdev_ready() does once the queues are set up) */
@@ -185,8 +189,15 @@ int vdev_setup(vdev_t *v, u32 want_features)
     if (host & (1UL << VF_ANY_LAYOUT))
         guest |= (1UL << VF_ANY_LAYOUT);
 
+    if (dbg_level >= 2) {
+        dbg_puts("  vdev: host feat ");
+        dbg_hex32(host);
+        dbg_nl();
+    }
     io_outd(v->iobase + VQ_GUEST_FEATURES, guest);
     v->features = guest;
+    if (dbg_level >= 2)
+        dbg_puts("  vdev: features written\n");
 
     if (dbg_level >= 2) {
         dbg_puts("virtio: iobase=");

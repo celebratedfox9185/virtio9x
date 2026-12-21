@@ -429,6 +429,24 @@ _dos_getvect:
         pop     bp
         ret
 
+; void dos_getlol(unsigned *pseg, unsigned *poff)   - INT 21h AH=52h
+global _dos_getlol
+_dos_getlol:
+        push    bp
+        mov     bp,sp
+        push    si
+        push    di
+        mov     ah,0x52
+        int     0x21
+        mov     si,[bp+4]
+        mov     di,[bp+6]
+        mov     [si],es
+        mov     [di],bx
+        pop     di
+        pop     si
+        pop     bp
+        ret
+
 ; unsigned dos_getpsp(void)
 global _dos_getpsp
 _dos_getpsp:
@@ -556,6 +574,63 @@ _i13_ext:
         ret
 
 ; ------------------------------------------------------------------------
+; void dos_int21(unsigned *frame)
+;   frame: ax, bx, cx, dx, si, di, es, flags   (near pointer, our DS)
+; DS is left alone on purpose: the frame and any string pointers passed to
+; DOS live in the caller's own data segment.
+; ------------------------------------------------------------------------
+global _dos_int21
+_dos_int21:
+        ; void dos_int21(frame *f)  with frame = {ax,bx,cx,dx,si,di,es,flags}
+        ;                                            +0 +2 +4 +6 +8 +10 +12 +14
+        ; Everything is kept on the stack: no data of our own, so this works
+        ; both in a DGROUP based .EXE and in the single-segment .SYS.
+        push    bp
+        mov     bp,sp
+        push    si
+        push    di
+        push    es
+        push    ds
+        ; the frame pointer stays at [bp+4] (SS relative) for the whole run:
+        ; nothing below pops the caller's argument
+        mov     bx,[bp+4]
+        mov     ax,[bx+0]
+        mov     cx,[bx+4]
+        mov     dx,[bx+6]
+        mov     si,[bx+8]
+        mov     di,[bx+10]
+        mov     es,[bx+12]
+        mov     bx,[bx+2]
+        int     0x21
+        pushf
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        mov     bx,[bp+4]               ; frame
+        pop     dx
+        mov     [bx+6],dx
+        pop     cx
+        mov     [bx+4],cx
+        pop     ax                      ; returned bx
+        mov     [bx+2],ax
+        pop     ax                      ; returned ax
+        mov     [bx+0],ax
+        pop     ax                      ; flags
+        mov     [bx+14],ax
+        mov     [bx+8],si
+        mov     [bx+10],di
+        mov     ax,es
+        mov     [bx+12],ax
+        pop     ds
+        pop     es
+        pop     di
+        pop     si
+        mov     sp,bp
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
 ; void *memcpy_near(void *d, const void *s, unsigned n)  (near, DS based)
 ; ------------------------------------------------------------------------
 global _memcpy_near
@@ -613,3 +688,7 @@ _delay_io:
         ret
 
 segment _TEXT ends
+
+; scratch for the register-frame INT 21h helper: these must be in the data
+; group (DS relative), not in the code segment
+

@@ -20,7 +20,7 @@
 
 reqstage_t rs;                 /* shared staging area (defined here) */
 
-#define BOUNCE_SIZE     8192
+#define BOUNCE_SIZE     2048
 static u8 bounce_area[BOUNCE_SIZE];
 
 static void put32(u8 *p, u32 v)
@@ -33,8 +33,12 @@ static void put32(u8 *p, u32 v)
 
 int blk_attach(vdev_t *v)
 {
+    if (dbg_level >= 2)
+        dbg_puts("  blk: queue setup\n");
     if (vq_setup(v, 0, &v->q[0]) < 0)
         return -1;
+    if (dbg_level >= 2)
+        dbg_puts("  blk: reading config\n");
     v->num_queues = 1;
 
     /* capacity is the first 64 bits of the device specific config and is

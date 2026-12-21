@@ -23,6 +23,25 @@
 #include "v9x.h"
 #include "virtio.h"
 
+/* The queues live in a static arena inside the driver's own resident memory.
+ *
+ * Asking DOS for memory during CONFIG.SYS processing looked tempting, but on
+ * a real FreeDOS boot the block DOS hands back at that point is not where the
+ * driver expects it to be (the allocator's idea of the first free block and
+ * the driver's own load address disagreed), and writing the rings there took
+ * the machine down.  A static arena has none of that risk: the memory is the
+ * driver's by definition, it survives CONFIG.SYS, and there is no MCB to
+ * leak.  Each queue needs a page-aligned region (the legacy interface hands
+ * the whole region to the device as a page frame number), so the arena is
+ * sized for one queue plus the alignment slack and is aligned at run time.
+ */
+#ifndef VQ_ARENA_BYTES
+#define VQ_ARENA_BYTES  (32768 + 4096)
+#endif
+
+static u8  vq_arena[VQ_ARENA_BYTES];
+static u32 vq_arena_next;
+
 #define DESC_SIZE       16
 #define AVAIL_HDR       4       /* flags + idx              */
 #define AVAIL_TAIL      2       /* used_event               */
@@ -32,6 +51,22 @@
 static u32 align_up(u32 x, u32 a)
 {
     return (x + a - 1UL) & ~(a - 1UL);
+}
+
+/* hand out a page-aligned region of the arena; returns its physical address */
+static u32 arena_get(u32 size)
+{
+    u32 start;
+
+    if (!vq_arena_next)
+        vq_arena_next = phys_of(my_ds, (u16)(u32)&vq_arena[0]);
+    start = align_up(vq_arena_next, 4096UL);
+    if (start + size > phys_of(my_ds, (u16)(u32)&vq_arena[0]) + VQ_ARENA_BYTES) {
+        dbg_puts("virtio: queue arena exhausted\n");
+        return 0;
+    }
+    vq_arena_next = start + size;
+    return start;
 }
 
 /* size of the ring region a queue of n descriptors needs */
@@ -49,6 +84,8 @@ int vq_setup(vdev_t *v, u16 sel, vq_t *q)
     u32 region;
     u16 num;
 
+    if (dbg_level >= 2)
+        dbg_puts("  vq: select\n");
     zero_bytes(q, sizeof(vq_t));
     q->sel = sel;
 
@@ -74,27 +111,40 @@ int vq_setup(vdev_t *v, u16 sel, vq_t *q)
     q->used_off  = (u16)align_up((u32)q->avail_off + AVAIL_HDR + 2UL * num + AVAIL_TAIL, 4096UL);
     region = (u32)q->used_off + USED_HDR + (u32)USED_ELEM * num;
 
-    base_seg = dos_mem_alloc((u16)((region + 15UL) / 16UL), &alloc_seg, &alloc_paras);
-    if (!base_seg) {
-        dbg_puts("virtio: no memory for queue ");
-        dbg_dec(sel);
-        dbg_nl();
-        return -1;
+    if (dbg_level >= 2) {
+        dbg_puts("  vq: region ");
+        dbg_dec(region);
+        dbg_puts(" bytes\n");
     }
-    q->alloc_seg  = alloc_seg;
-    q->alloc_paras = alloc_paras;
-    q->base_seg   = base_seg;
-    q->base_lin   = phys_of(base_seg, 0);
+    q->base_lin = arena_get(region);
+    if (!q->base_lin)
+        return -1;
+    q->base_seg = (u16)(q->base_lin >> 4);
+    alloc_seg = 0;
+    alloc_paras = 0;
 
     /* zero the flags/idx words and the rings */
+    if (dbg_level >= 2) {
+        dbg_puts("  vq: zeroing ");
+        dbg_hex32(q->base_lin);
+        dbg_puts(" len ");
+        dbg_dec(region);
+        dbg_nl();
+    }
     lin_fill(q->base_lin, 0, (unsigned)region);
+    if (dbg_level >= 2)
+        dbg_puts("  vq: zeroed\n");
 
     q->last_used = 0;
     q->next_idx  = 0;
     q->desc_next = 0;
     q->busy      = 0;
 
+    if (dbg_level >= 2)
+        dbg_puts("  vq: writing pfn\n");
     io_outd(v->iobase + VQ_QUEUE_PFN, q->base_lin >> 12);
+    if (dbg_level >= 2)
+        dbg_puts("  vq: pfn written\n");
 
     if (dbg_level >= 2) {
         dbg_puts("virtio: queue ");
@@ -114,11 +164,9 @@ int vq_setup(vdev_t *v, u16 sel, vq_t *q)
 
 void vq_free(vq_t *q)
 {
-    if (q->alloc_seg) {
-        dos_mem_free(q->alloc_seg);
-        q->alloc_seg = 0;
-        q->base_lin = 0;
-    }
+    /* the arena is handed out once and stays: nothing to give back */
+    q->base_lin = 0;
+    q->num = 0;
 }
 
 void vq_dump(vdev_t *v, vq_t *q)
@@ -204,6 +252,11 @@ int vq_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len)
             }
             if (out_len)
                 *out_len = ulen;
+            /* Reading the ISR clears the device's interrupt status.  We poll
+             * instead of taking the interrupt, so this has to be done by
+             * hand - otherwise the level triggered INTx line stays asserted
+             * and the interrupt controller keeps seeing it. */
+            io_inb(v->iobase + VQ_ISR);
             return 0;
         }
         if (ms_expired(start, IO_TIMEOUT_MS)) {

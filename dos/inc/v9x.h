@@ -114,6 +114,7 @@ void  copy_bytes(void *dst, const void *src, u16 n);
 u16   str_len(const char *s);
 u8    cmpi(char c);
 int   ci_eq(const char *a, const char *b, u16 maxlen);
+u32   u32_div(u32 num, u32 den, u32 *rem);
 u32   ticks(void);
 int   ms_expired(u32 start, u32 ms);
 void  ms_sleep(u16 ms);

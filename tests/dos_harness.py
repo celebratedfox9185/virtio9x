@@ -51,6 +51,18 @@ def mtool(cmd, *args, check=True):
     return r
 
 
+def write_dos_text(path, content):
+    """Write a DOS text file: every line ends in CRLF, whatever the input
+    used (the batch/config files must not end up with CR CR LF)."""
+    if content.startswith("@"):
+        with open(content[1:]) as f:
+            content = f.read()
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    content = content.replace("\n", "\r\n")
+    with open(path, "wb") as f:
+        f.write(content.encode("latin-1"))
+
+
 def build_floppy(out, files, config=None, autoexec=None, from_fd=None):
     """files: list of (host_path, dos_name).  from_fd: extra files to pull
     out of the FreeDOS boot image (DOS paths)."""
@@ -83,13 +95,11 @@ def build_floppy(out, files, config=None, autoexec=None, from_fd=None):
 
     if config is not None:
         cfgpath = os.path.join(BUILD, "tmp-config.sys")
-        with open(cfgpath, "w", newline="\r\n") as f:
-            f.write(config)
+        write_dos_text(cfgpath, config)
         mtool("mcopy", "-i", out, "-o", cfgpath, "::/FDCONFIG.SYS")
     if autoexec is not None:
         apath = os.path.join(BUILD, "tmp-autoexec.bat")
-        with open(apath, "w", newline="\r\n") as f:
-            f.write(autoexec)
+        write_dos_text(apath, autoexec)
         mtool("mcopy", "-i", out, "-o", apath, "::/AUTOEXEC.BAT")
 
     for host, dosname in files:
@@ -97,31 +107,91 @@ def build_floppy(out, files, config=None, autoexec=None, from_fd=None):
     return out
 
 
-def make_fat_image(path, sectors, force=True):
+def make_disk_image(path, sectors, force=True, copies=(), partitioned=True,
+                    part_lba=2048):
+    """A test disk: either an MBR with one FAT16 partition (the realistic
+    case) or a plain superfloppy.  mtools' own boot sector is deliberately
+    not used as-is: its boot code area happens to look like a partition
+    table, which even confuses the FreeDOS kernel (it reports a bogus
+    partition), so the boot code is zeroed except for the BPB."""
+    import struct
+
     if force and os.path.exists(path):
         os.unlink(path)
     if not os.path.exists(path):
-        mtool("mformat", "-C", "-i", path, "-T", str(sectors),
+        with open(path, "wb") as f:
+            f.truncate(sectors * 512)
+
+    if partitioned:
+        with open(path, "r+b") as f:
+            f.seek(0x1BE)
+            start = part_lba
+            count = sectors - part_lba
+            f.write(bytes([0x80, 0x01, 0x01, 0x00, 0x06, 0xFE, 0x3F, 0x20]) +
+                    struct.pack("<II", start, count))
+            f.seek(510)
+            f.write(b"\x55\xaa")
+        fs = f"{path}@@{part_lba * 512}"
+        mtool("mformat", "-i", fs, "-T", str(sectors - part_lba),
               "-h", "16", "-s", "63", "::")
+    else:
+        fs = path
+        mtool("mformat", "-C", "-i", fs, "-T", str(sectors),
+              "-h", "16", "-s", "63", "::")
+
+    # sanitise the boot sector's boot code (keep the BPB and the signature)
+    with open(path, "r+b") as f:
+        base = part_lba * 512 if partitioned else 0
+        f.seek(base)
+        sec = bytearray(f.read(512))
+        for i in range(3, 0x0B):            # boot code before the BPB
+            sec[i] = 0
+        for i in range(0x3E, 0x1BE):        # boot code after the extended BPB
+            sec[i] = 0
+        sec[510] = 0x55
+        sec[511] = 0xAA
+        f.seek(base)
+        f.write(bytes(sec))
+        if partitioned:
+            # the volume's own hidden-sector count has to match
+            f.seek(base + 0x1C)
+            f.write(struct.pack("<I", part_lba))
+
+    for host, dosname in copies:
+        mtool("mcopy", "-i", fs, "-o", host, "::/" + dosname)
     return path
 
 
-def qemu_cmd(args, floppy, serial_log):
+def qemu_cmd(args, floppy, serial_log, disk_copies=()):
     cmd = [QEMU, "-M", args.machine, "-m", str(args.mem),
            "-cpu", args.cpu,
-           "-display", "none", "-monitor", "none", "-no-reboot",
+           "-display", "none", "-monitor", "unix:" + args.mon + ",server,nowait",
+           "-no-reboot",
            "-serial", "file:" + serial_log,
            "-boot", "a",
            "-fda", floppy]
+    if args.qmp or args.hotplug_blk:
+        if os.path.exists(args.qmp or "/tmp/qmp.sock"):
+            os.unlink(args.qmp or "/tmp/qmp.sock")
+        cmd += ["-qmp", "unix:" + (args.qmp or "/tmp/qmp.sock") + ",server,nowait"]
+    if args.hotplug_blk:
+        # the disk is attached after the firmware has finished enumerating
+        # PCI, so the BIOS never sees it (see the note in vblk_drv.c)
+        img = os.path.join(BUILD, "hp0.img")
+        make_disk_image(img, args.disk_sectors, copies=disk_copies,
+                        partitioned=not args.superfloppy)
+        cmd += ["-drive", f"id=hp0,file={img},format=raw,if=none"]
     for role in args.role:
         name, _, path = role.partition("=")
         if name == "blk":
             img = path or os.path.join(BUILD, "blk0.img")
-            make_fat_image(img, args.disk_sectors)
+            make_disk_image(img, args.disk_sectors, copies=disk_copies,
+                            partitioned=not args.superfloppy)
             cmd += ["-drive", f"file={img},format=raw,if=virtio,cache=writeback"]
         elif name == "scsi":
             img = path or os.path.join(BUILD, "scsi0.img")
-            make_fat_image(img, args.disk_sectors)
+            make_disk_image(img, args.disk_sectors, copies=disk_copies,
+                            partitioned=not args.superfloppy)
             cmd += ["-device", "virtio-scsi-pci,id=scsi0"]
             cmd += ["-drive", f"id=sd0,file={img},format=raw,if=none"]
             cmd += ["-device",
@@ -134,6 +204,79 @@ def qemu_cmd(args, floppy, serial_log):
     return cmd
 
 
+def monitor_cmd(sockpath, command):
+    """Talk to QEMU's human monitor (no JSON in the way)."""
+    import socket as _s
+    import time as _t
+
+    s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+    s.settimeout(0.3)
+    s.connect(sockpath)
+    out = b""
+    time.sleep(0.2)
+    try:
+        out += s.recv(65536)                # banner and first prompt
+    except Exception:
+        pass
+    s.sendall((command + "\n").encode())
+    deadline = _t.time() + 3.0
+    while _t.time() < deadline:
+        try:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+            if command in out.decode(errors="replace").split("\n")[0:3]:
+                pass
+        except Exception:
+            if out.count(b"(qemu)") >= 2:
+                break
+            if b"(qemu)" in out and len(out) > 200:
+                break
+    s.close()
+    lines = []
+    for line in out.decode(errors="replace").splitlines():
+        if "(qemu)" in line or not line.strip():
+            continue
+        if line.startswith("QEMU ") and "monitor" in line:
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def qmp_cmd(sockpath, command):
+    import socket as _s
+
+    s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(sockpath)
+    f = s.makefile("rwb", buffering=0)
+    f.readline()
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.readline()
+    f.write((command + "\n").encode())
+    r = f.readline()
+    s.close()
+    return r
+
+
+def capture_screen(sockpath, out):
+    """Ask QEMU for a screen dump through QMP (headless debugging aid)."""
+    import json
+    import socket as _s
+
+    s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(sockpath)
+    f = s.makefile("rwb", buffering=0)
+    f.readline()                                    # greeting
+    f.write(b'{"execute":"qmp_capabilities"}\n')
+    f.readline()
+    f.write(('{"execute":"screendump","arguments":{"filename":"%s"}}\n' % out).encode())
+    f.readline()
+    s.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -143,6 +286,10 @@ def main():
                     help="hostfile[:dosname] to copy onto the floppy")
     ap.add_argument("--from-fd", action="append", default=[],
                     help="pull an extra file out of the FreeDOS boot image")
+    ap.add_argument("--device", action="append", default=[],
+                    help="add DEVICE=A:\\<name> [options] to FDCONFIG.SYS")
+    ap.add_argument("--disk-copy", action="append", default=[],
+                    help="hostfile[:dosname] to put on the first virtio disk")
     ap.add_argument("--config")
     ap.add_argument("--autoexec")
     ap.add_argument("--run", help="command line for AUTOEXEC.BAT (if no --autoexec)")
@@ -153,10 +300,21 @@ def main():
     ap.add_argument("--cpu", default="pentium")
     ap.add_argument("--machine", default="pc")
     ap.add_argument("--disk-sectors", type=int, default=16384)
+    ap.add_argument("--superfloppy", action="store_true",
+                    help="put a plain FAT filesystem on the disk instead of a partition table")
     ap.add_argument("--floppy", default=os.path.join(BUILD, "dostest.img"))
     ap.add_argument("--serial", default=os.path.join(BUILD, "serial.log"))
     ap.add_argument("--extra", action="append", default=[],
                     help="extra QEMU arguments (repeatable, split on spaces)")
+    ap.add_argument("--qmp", default=None, help="QMP socket (enables screendump)")
+    ap.add_argument("--hotplug-blk", action="store_true",
+                    help="attach a virtio-blk disk after the firmware has enumerated PCI")
+    ap.add_argument("--hotplug-delay", type=float, default=0.8)
+    ap.add_argument("--screendump", default=os.path.join(BUILD, "screen.png"),
+                    help="where to write the guest screen at the end")
+    ap.add_argument("--mon", default="/tmp/qmon.sock", help="monitor socket path")
+    ap.add_argument("--regs", action="store_true",
+                    help="ask QEMU for the guest CPU state when the run ends")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
@@ -169,9 +327,11 @@ def main():
 
     config = args.config
     if config is None:
-        config = ("SET DOSDIR=A:\\FREEDOS\r\n"
-                  "SHELL=A:\\FREEDOS\\BIN\\COMMAND.COM A:\\FREEDOS\\BIN /E:512 /P\r\n"
-                  "FILES=30\r\nBUFFERS=10\r\nLASTDRIVE=Z\r\n")
+        config = ("SET DOSDIR=A:\\FREEDOS\n"
+                  "SHELL=A:\\FREEDOS\\BIN\\COMMAND.COM A:\\FREEDOS\\BIN /E:512 /P\n"
+                  "FILES=30\nBUFFERS=10\nLASTDRIVE=Z\n")
+        for dev in args.device:
+            config += "DEVICE=A:\\" + dev + "\n"
     autoexec = args.autoexec
     if autoexec is None:
         lines = ["@echo off", "SET PATH=A:\\;A:\\FREEDOS\\BIN",
@@ -182,7 +342,7 @@ def main():
             lines.append(args.run)
             lines.append("ECHO TEST-EXIT-CODE %ERRORLEVEL%")
         lines.append("ECHO DONE")
-        autoexec = "\r\n".join(lines) + "\r\n"
+        autoexec = "\n".join(lines) + "\n"
 
     os.makedirs(BUILD, exist_ok=True)
     if os.path.exists(args.serial):
@@ -190,11 +350,25 @@ def main():
     build_floppy(args.floppy, files, config, autoexec, args.from_fd)
     print(f"[harness] floppy: {args.floppy}")
 
-    cmd = qemu_cmd(args, args.floppy, args.serial)
+    disk_copies = []
+    for spec in args.disk_copy:
+        host, _, name = spec.partition(":")
+        disk_copies.append((host, name or os.path.basename(host)))
+
+    cmd = qemu_cmd(args, args.floppy, args.serial, disk_copies)
     if not args.quiet:
         print("[harness] " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
+    if args.hotplug_blk:
+        time.sleep(args.hotplug_delay)
+        try:
+            qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"virtio-blk-pci","drive":"hp0","id":"hp0"}}')
+            print(f"[harness] hotplugged virtio-blk after {args.hotplug_delay}s")
+        except Exception as e:
+            print("[harness] hotplug failed:", e)
+
     deadline = time.time() + args.timeout
     text = ""
     while time.time() < deadline:
@@ -206,6 +380,31 @@ def main():
                 text = f.read()
             if "DONE" in text:
                 break
+    if args.qmp:
+        try:
+            capture_screen(args.qmp, args.screendump)
+            print(f"[harness] screen: {args.screendump}")
+        except Exception as e:
+            print("[harness] screendump failed:", e)
+    if args.regs:
+        try:
+            regs = monitor_cmd(args.mon, "info registers")
+            it = monitor_cmd(args.mon, "info registers")
+            print("[harness] guest cpu state (sampled twice):")
+            print(regs)
+            print(it)
+            import re as _re
+            m1 = _re.search(r"EIP=([0-9a-f]+)", regs)
+            m2 = _re.search(r"EIP=([0-9a-f]+)", it)
+            cs = _re.search(r"CS =([0-9a-f]+)", regs)
+            if m1 and cs:
+                lin = int(m1.group(1), 16) + int(cs.group(1), 16) * 16
+                print(f"[harness] code at CS:EIP = {lin:#x}:")
+                print(monitor_cmd(args.mon, f"x/12i {lin:#x}"))
+            if m1 and m2 and m1.group(1) != m2.group(1):
+                print("[harness] EIP is changing: the guest is running, not stuck")
+        except Exception as e:
+            print("[harness] regs failed:", e)
     if proc.poll() is None:
         proc.terminate()
         try:

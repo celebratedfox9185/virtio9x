@@ -83,6 +83,32 @@ void dbg_hex32(u32 v)
     dbg_hex16((u16)v);
 }
 
+/* 32-bit unsigned division by shift and subtract: the C run-time helpers
+ * (__U4M/__U4D) are not linked into the resident drivers, so anything that
+ * needs real 32-bit arithmetic brings its own. */
+u32 u32_div(u32 num, u32 den, u32 *rem)
+{
+    u32 q = 0;
+    u32 r = 0;
+    int i;
+
+    if (!den) {
+        if (rem)
+            *rem = 0;
+        return 0;
+    }
+    for (i = 31; i >= 0; i--) {
+        r = (r << 1) | ((num >> i) & 1UL);
+        if (r >= den) {
+            r -= den;
+            q |= (1UL << i);
+        }
+    }
+    if (rem)
+        *rem = r;
+    return q;
+}
+
 void dbg_dec(u32 v)
 {
     char buf[12];
@@ -95,8 +121,9 @@ void dbg_dec(u32 v)
         return;
     }
     while (v && i < 11) {
-        buf[i++] = (char)('0' + (v % 10));
-        v /= 10;
+        u32 r;
+        v = u32_div(v, 10, &r);
+        buf[i++] = (char)('0' + (u8)r);
     }
     while (i--)
         dbg_putc(buf[i]);
@@ -275,6 +302,13 @@ u16 dos_mem_alloc(u16 paras, u16 *out_alloc_seg, u16 *out_alloc_paras)
 
     *out_alloc_seg = 0;
     *out_alloc_paras = 0;
+    if (dbg_level >= 2) {
+        dbg_puts("    alloc ");
+        dbg_dec(need);
+        dbg_puts(" paras -> seg ");
+        dbg_hex16(seg);
+        dbg_nl();
+    }
     if (!seg)
         return 0;
     /* find the first paragraph inside the block whose physical address is
@@ -309,9 +343,13 @@ int ms_expired(u32 start, u32 ms)
 {
     u32 now = ticks();
     u32 elapsed = (now - start) & 0x00FFFFFFUL;
+    u32 need;
 
-    /* 18.2 ticks per second -> 1000/18.2 = 54.94 ms per tick */
-    return (elapsed * 55UL) >= ms;
+    /* The BIOS tick is 1/18.2 s = 54.9 ms, and the run-time library's 32-bit
+     * multiply/divide helpers are not linked in, so the division is done by
+     * hand (u32_div) rather than by a 32-bit multiply. */
+    need = u32_div(ms, 55, 0) + 1;
+    return elapsed >= need;
 }
 
 void ms_sleep(u16 ms)
