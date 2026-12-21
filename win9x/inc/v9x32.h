@@ -16,6 +16,11 @@
 typedef unsigned char       u8;
 typedef unsigned short      u16;
 typedef unsigned int        u32;
+
+/* the memory block the driver hands to the transport (see virtio32.c) */
+extern void *v9x_mem;
+extern unsigned int v9x_mem_phys;
+extern unsigned int v9x_mem_size;
 typedef unsigned long long  u64;
 
 /* ------------------------------------------------------------------ *

@@ -116,9 +116,27 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
 * `VSCSI.SYS` and `VRNG.SYS` (their front ends are written and verified by
   VPROBE, but there is no .SYS wrapper yet; `VBLK.SYS` already contains a SCSI
   scan path, so most of the work is the wrapper).
-* Windows 95/98/Me: no driver code yet.  Toolchain is settled: OpenWatcom v2
-  can emit `FORMAT WINDOWS VXD` (.MPD/.VXD, LE) and has `IMPFILE`/`IMPLIB`, so
-  the SCSIPORT.PDR imports do not need Microsoft's import library
-  (`build/minivxd.vxd` links as a proof).  Reference for the miniport API:
-  Retro Driver Consortium's `rdc-idewin` (Win9x SCSIPORT miniport, built there
-  with the real 9x DDK).
+* Windows 95/98/Me: the pieces are in place and the miniport *compiles*.
+  - The real **Windows 98 DDK** is unpacked in `~/ddk/win98ddk` (from the
+    `win98ddk.exe` self-extractor: `inc/{miniport,scsi,scsiport,srb,ndis,
+    ntddscsi}.h`, `lib/scsiport.lib`, plus the DDK's own VxD `.inc` headers
+    and NDIS sample sources).  It is not redistributable, so it lives outside
+    this tree; the build takes `DDKROOT`.
+  - `win9x/scsi/vscsi9x.c` (SCSIPORT miniport) now compiles cleanly against
+    the real 9x headers: the 9x `PORT_CONFIGURATION_INFORMATION` has no
+    `SrbType`/`AddressType`/`MaximumNumberOfLogicalUnits`, no
+    `HwAdapterControl`/`HwAdapterState` entry points, `ScsiPortGetPhysical-
+    Address` returns a `LARGE_INTEGER` struct, and `PHW_FIND_ADAPTER` returns
+    `ULONG` while `PHW_INITIALIZE` returns `BOOLEAN`.
+  - Linking still needs: 32-bit `x_inb/x_outb` helpers in `virtio32.c`
+    (Watcom intrinsics), the `DriverEntry` export/entry naming, and the
+    `ScsiPort*` imports.  Microsoft's `scsiport.lib` stubs are rejected by
+    wlink ("export and import records not valid for a Windows VxD dynamic
+    link library"), so the plan is to write the SCSIPORT service thunks
+    ourselves from the DDK's `scsiport.inc` service numbers (VxD calls are
+    `int 20h` with the device ID and service offset) - the same thing the MS
+    import library does.
+  - Test rig: `tests/win9x_install.py` (host-partitioned 700 MB image + an
+    unattended `MSBATCH.INF`, driven over QMP).  Win98 SE install works; the
+    Windows ME ISO on archive.org advertises a product key that its own setup
+    rejects, so ME is parked until a valid key is at hand.

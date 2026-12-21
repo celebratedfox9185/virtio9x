@@ -27,7 +27,6 @@
  *    unprogrammed.
  */
 #include <miniport.h>
-#include <scsi.h>
 #include <srb.h>
 
 #include "v9x32.h"
@@ -75,7 +74,7 @@ static void loghex(u32 v)
 /* ------------------------------------------------------------------ */
 /* adapter discovery and initialisation                                */
 /* ------------------------------------------------------------------ */
-static BOOLEAN
+static ULONG
 Vscsi9xFindAdapter(
     IN PVOID DeviceExtension,
     IN PVOID HwContext,
@@ -114,10 +113,7 @@ Vscsi9xFindAdapter(
      * single level LUN space; we scan the targets in HwInitialize) */
     ConfigInfo->NumberOfBuses = 1;
     ConfigInfo->MaximumNumberOfTargets = VSCSI9X_MAX_TARGETS;
-    ConfigInfo->MaximumNumberOfLogicalUnits = 1;
     ConfigInfo->InitiatorBusId[0] = 7;
-    ConfigInfo->SrbType = SRB_TYPE_SCSI_REQUEST_BLOCK;
-    ConfigInfo->AddressType = SCSI_ADDRESS_TYPE_SCSI;
     ConfigInfo->AdapterInterfaceType = PCIBus;
     /* polled: no interrupt is requested (see the top of this file) */
     ConfigInfo->BusInterruptLevel = 0;
@@ -137,7 +133,7 @@ Vscsi9xFindAdapter(
         ULONG phys = 0;
         ULONG len = 0;
 
-        phys = (ULONG)ScsiPortGetPhysicalAddress(DeviceExtension, NULL, mem, &len);
+        phys = ScsiPortGetPhysicalAddress(DeviceExtension, NULL, mem, &len).LowPart;
         if (!phys || (phys & 0xFFF)) {
             /* the ring region has to be page aligned: if the extension is not,
              * shift to the next page inside it */
@@ -224,8 +220,8 @@ Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
 
     if (Srb->DataTransferLength && Srb->DataBuffer) {
         ULONG len = 0;
-        ULONG p = (ULONG)ScsiPortGetPhysicalAddress(DeviceExtension, Srb,
-                                                    Srb->DataBuffer, &len);
+        ULONG p = ScsiPortGetPhysicalAddress(DeviceExtension, Srb,
+                                            Srb->DataBuffer, &len).LowPart;
 
         data_phys = (u32)p;
         datalen = Srb->DataTransferLength;
@@ -292,25 +288,6 @@ Vscsi9xResetBus(IN PVOID DeviceExtension, IN ULONG PathId)
     return TRUE;
 }
 
-static BOOLEAN
-Vscsi9xAdapterState(IN PVOID DeviceExtension, IN PVOID Status)
-{
-    PSCSI_ADAPTER_STATUS st = (PSCSI_ADAPTER_STATUS)Status;
-
-    (VOID)DeviceExtension;
-    if (!st)
-        return FALSE;
-    switch (st->AdapterStateCode) {
-    case AdapterPowerDown:
-    case AdapterPowerUp:
-    case AdapterSaveState:
-    case AdapterRestoreState:
-        st->AdapterStatus = SCSISTAT_GOOD;
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* entry point                                                         */
@@ -331,7 +308,6 @@ ULONG DriverEntry(IN PVOID DriverObject, IN PVOID Argument2)
     initData.HwInterrupt = Vscsi9xInterrupt;
     initData.HwResetBus = Vscsi9xResetBus;
     initData.HwFindAdapter = Vscsi9xFindAdapter;
-    initData.HwAdapterState = Vscsi9xAdapterState;
     initData.AdapterInterfaceType = PCIBus;
     initData.DeviceExtensionSize = sizeof(VSCSI9X_DEVICE_EXTENSION);
 
