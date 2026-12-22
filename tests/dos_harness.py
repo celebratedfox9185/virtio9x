@@ -31,9 +31,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(ROOT, "build")
-FD_BOOT = os.path.expanduser("~/dl/fd/144m/x86BOOT.img")
+FD_BOOT = os.environ.get("FD_BOOT", os.path.expanduser("~/dl/fd/144m/x86BOOT.img"))
 FD_BOOT_DIR = "/FREEDOS/BIN"
-MTOOLS = os.path.expanduser("~/tools/sysroot/usr/bin")
+MTOOLS = os.environ.get("MTOOLS_DIR", os.path.expanduser("~/tools/sysroot/usr/bin"))
 MTOOLS = MTOOLS if os.path.isdir(MTOOLS) else "/usr/bin"
 
 QEMU = os.environ.get("QEMU", "qemu-system-i386")

@@ -1,0 +1,101 @@
+# .forgejo/workflows/ci.yml
+#
+# Three things run on every push and pull request:
+#
+#   dos-tests   build the DOS drivers and tools, then boot FreeDOS in QEMU and
+#               check what the drivers really did (probe, blk, scsi, net)
+#   sast        static analysis: project pitfall rules, cppcheck, shellcheck,
+#               python syntax, secret scan
+#   win9x-build compile-only for the 32-bit side (the .MPD link needs the
+#               closed 98/ME DDK, so it is not part of public CI)
+#
+# The DOS tests need no hardware and no display: FreeDOS boots from a
+# generated floppy, results come back on COM1 and are checked with grep.  A
+# full run is a couple of minutes on plain TCG.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  dos-tests:
+    runs-on: docker
+    container:
+      image: debian:trixie-slim
+    steps:
+      - name: install prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip xz-utils nasm qemu-system-x86 \
+            python3 mtools dpkg file git make
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: fetch toolchain and test media
+        run: |
+          bash tools/ci_deps.sh
+          echo "$HOME/tools/ow/binl" >> "$GITHUB_PATH"
+      - name: build
+        run: bash tools/build_dos.sh all
+      - name: run the DOS test suite
+        env:
+          FD_BOOT: /root/dl/fd/144m/x86BOOT.img
+          MTOOLS_DIR: /root/tools/sysroot/usr/bin
+          TIMEOUT: "180"
+        run: bash tests/run_all.sh
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dos-test-logs
+          path: |
+            build/ci-*.log
+            build/ci-*.out
+            build/*.png
+          if-no-files-found: ignore
+
+  sast:
+    runs-on: docker
+    container:
+      image: debian:trixie-slim
+    steps:
+      - name: install analysers
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl python3 cppcheck shellcheck git
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: static checks
+        run: bash tools/sast.sh
+
+  win9x-build:
+    runs-on: docker
+    container:
+      image: debian:trixie-slim
+    steps:
+      - name: install prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip xz-utils git
+      - name: checkout
+        uses: actions/checkout@v4
+      - name: fetch OpenWatcom
+        run: |
+          bash tools/ci_deps.sh
+          echo "$HOME/tools/ow/binl" >> "$GITHUB_PATH"
+      - name: compile the 32-bit core
+        env:
+          WATCOM: /root/tools/ow
+        run: |
+          # virtio32.c is self contained (no DDK headers), so it can be
+          # compiled in public CI; the miniport needs the closed 98 DDK.
+          wcc386 -bt=nt -zq -3s -bd -zl -ecc -w3 -I win9x/inc \
+            -fo=/tmp/virtio32.obj win9x/common/virtio32.c
+          ls -l /tmp/virtio32.obj
+      - name: python test-rig syntax
+        run: python3 -m py_compile tests/*.py

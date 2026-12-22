@@ -71,7 +71,12 @@ void vdev_scan(void)
     g_ndevs = 0;
     zero_bytes(g_devs, (u16)sizeof(g_devs));
 
-    for (bus = 0; bus < 2 && g_ndevs < MAX_VDEVS; bus++) {
+    /* every bus: q35/PCIe topologies put functions behind root ports, which
+     * can be on any bus number.  A bus with nothing at device 0 is empty (and
+     * the read is one configuration cycle, so the whole sweep is cheap). */
+    for (bus = 0; bus < 0xFF && g_ndevs < MAX_VDEVS; bus++) {
+        if (bus && pci_cfg_read16(bus, 0, 0, 0x00) == 0xFFFF)
+            continue;
         for (dev = 0; dev < 32 && g_ndevs < MAX_VDEVS; dev++) {
             hdr = pci_header_type(bus, dev, 0);
             if (hdr == 0xFF)

@@ -1,0 +1,5 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+A:\serout.exe E2E-START
+A:\vdir.exe C
+A:\serout.exe E2E-DONE

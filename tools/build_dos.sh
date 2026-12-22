@@ -27,6 +27,18 @@ CFLAGS_DRV="$CFLAGS -zl"
 
 mkdir -p "$BUILD"
 
+# A DOS device driver is loaded into ONE 64K segment: anything larger is
+# silently truncated by DOS, so the build refuses it.
+check_image_size() {
+    local f="$1" sz
+    sz=$(stat -c%s "$f")
+    if [ "$sz" -ge 65536 ]; then
+        echo "  ! $f is $sz bytes - over the 64K DOS driver limit"
+        return 1
+    fi
+    echo "  image $f = $sz bytes ($(( (65536 - sz) )) bytes of headroom)"
+}
+
 what=${1:-all}
 
 sources_common="util pci16 vq vdev vblk vscsi vrng vnet"
@@ -45,10 +57,14 @@ build_common() {
 build_resident_objs() {
     for f in $sources_common; do
         [ -f "$ROOT/dos/common/$f.c" ] || continue
+        [ "$f" = "vq" ] && continue        # per-driver arena, see below
         echo "  CC   (res) dos/common/$f.c"
-        $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} \
-            -fo="$BUILD/d_$f.obj" "$ROOT/dos/common/$f.c"
+        $CC $CFLAGS_DRV -fo="$BUILD/d_$f.obj" "$ROOT/dos/common/$f.c"
     done
+    echo "  CC   (res) dos/common/vq.c (arena 33280)"
+    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=33280 -fo="$BUILD/d_vq.obj" "$ROOT/dos/common/vq.c"
+    echo "  CC   (res) dos/common/vq.c (arena 0)"
+    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=0 -fo="$BUILD/d_vq_noarena.obj" "$ROOT/dos/common/vq.c"
     echo "  ASM  (res) dos/common/asm16.asm"
     nasm -f obj -o "$BUILD/d_asm16.obj" "$ROOT/dos/common/asm16.asm"
 }
@@ -59,9 +75,10 @@ build_resident_objs() {
 build_driver() {
     local name="$1"; shift
     local extra="$*"
+    local arena=${VQ_ARENA_BYTES:-33280}
 
     echo "  CC   dos/blk/vblk_drv.c -> $name.sys"
-    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} $extra \
+    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=$arena $extra \
         -fo="$BUILD/d_vblk_drv.obj" "$ROOT/dos/blk/vblk_drv.c"
     echo "  ASM  dos/common/drvhdr.asm"
     nasm -f obj -o "$BUILD/d_drvhdr.obj" "$ROOT/dos/common/drvhdr.asm"
@@ -79,6 +96,7 @@ build_driver() {
         $objs \
         file "$BUILD/d_vblk_drv.obj" \
         > "$BUILD/$name.link.log" 2>&1 || { cat "$BUILD/$name.link.log"; return 1; }
+    check_image_size "$BUILD/$name.sys"
     ls -l "$BUILD/$name.sys"
 }
 
@@ -120,13 +138,13 @@ build_nettest() {
 # plus the DOS wrapper (dos/net/vnet_drv.c + vnet_hdr.asm)
 build_vnet() {
     echo "  CC   dos/net/vnet_drv.c"
-    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=${VQ_ARENA_BYTES:-36864} \
-        -fo="$BUILD/d_vnet_drv.obj" "$ROOT/dos/net/vnet_drv.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vnet_drv.obj" "$ROOT/dos/net/vnet_drv.c"
     echo "  ASM  dos/net/vnet_hdr.asm"
     nasm -f obj -o "$BUILD/d_vnet_hdr.obj" "$ROOT/dos/net/vnet_hdr.asm"
     echo "  LINK vnet.sys"
     local objs=""
     for f in $sources_common; do
+        [ "$f" = "vq" ] && continue
         [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
     done
     wlink format raw bin \
@@ -136,8 +154,10 @@ build_vnet() {
         file "$BUILD/d_vnet_hdr.obj" \
         file "$BUILD/d_asm16.obj" \
         $objs \
+        file "$BUILD/d_vq_noarena.obj" \
         file "$BUILD/d_vnet_drv.obj" \
         > "$BUILD/vnet.link.log" 2>&1 || { cat "$BUILD/vnet.link.log"; return 1; }
+    check_image_size "$BUILD/vnet.sys"
     ls -l "$BUILD/vnet.sys"
 }
 

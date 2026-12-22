@@ -39,7 +39,9 @@
 #define VQ_ARENA_BYTES  (32768 + 4096)
 #endif
 
+#if VQ_ARENA_BYTES > 0
 static u8  vq_arena[VQ_ARENA_BYTES];
+#endif
 static u32 vq_arena_next;
 
 /* A caller (a .EXE tool, or a driver that would rather not spend its 64K
@@ -48,6 +50,19 @@ static u32 vq_arena_next;
  * .SYS drivers self contained. */
 static u32 vq_arena_base;
 static u32 vq_arena_end;
+
+#if VQ_ARENA_BYTES > 0
+static void vq_arena_default(void)
+{
+    u32 base = phys_of(my_ds, (u16)(u32)vq_arena);
+
+    /* the load segment is not page aligned, so round up into the slack the
+     * arena size leaves for it */
+    vq_arena_base = (base + 0xFFFUL) & ~0xFFFUL;
+    vq_arena_end = base + VQ_ARENA_BYTES;
+    vq_arena_next = vq_arena_base;
+}
+#endif
 
 void vq_set_arena(u16 seg, u32 bytes)
 {
@@ -73,8 +88,12 @@ static u32 arena_get(u32 size)
     u32 start;
 
     if (!vq_arena_base) {
-        vq_arena_base = phys_of(my_ds, (u16)(u32)&vq_arena[0]);
-        vq_arena_end = vq_arena_base + VQ_ARENA_BYTES;
+#if VQ_ARENA_BYTES > 0
+        vq_arena_default();
+#else
+        dbg_puts("virtio: no queue arena (vq_set_arena was never called)\n");
+        return 0;
+#endif
     }
     if (!vq_arena_next)
         vq_arena_next = vq_arena_base;
