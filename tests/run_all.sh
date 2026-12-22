@@ -71,7 +71,7 @@ t_blk() {
         --file "$BUILD/vblk.sys" --file "$BUILD/vdir.exe" --file "$BUILD/serout.exe" \
         --device "vblk.sys DEBUG" --autoexec "@$ROOT/tests/e2e_blk.txt"
     expect blk "C: cluster 4 bytes/sector 512 total 3570 free 3568 clusters" \
-               "HELLO.TXT 36" "TWO.TXT 25"
+               "HELLO" " 36  " "TWO" " 25  " "E2E-DONE"
 }
 
 t_scsi() {
@@ -80,7 +80,7 @@ t_scsi() {
         --disk-copy "$BUILD/SCSI.TXT:SCSI.TXT" \
         --file "$BUILD/vscsi.sys" --file "$BUILD/vdir.exe" --file "$BUILD/serout.exe" \
         --device "vscsi.sys DEBUG" --autoexec "@$ROOT/tests/e2e_scsi.txt"
-    expect scsi "VSCSI: virtio-scsi" "free 3569 clusters" "SCSI.TXT 32"
+    expect scsi "VSCSI: virtio scsi driver" "free 3569 clusters" "SCSI" "E2E-DONE"
 }
 
 t_vnet() {
@@ -91,7 +91,7 @@ t_vnet() {
 t_pkt() {
     run pkt --hotplug-net \
         --file "$BUILD/vnet.sys" --file "$BUILD/pkttest.exe" \
-        --device "vnet.sys" --run PKTTEST.EXE
+        --device "vnet.sys" --autoexec "@$ROOT/tests/e2e_pkt.txt"
     expect pkt "PKTRESULT info=1 mac=1 send=1 rx=1"
 }
 

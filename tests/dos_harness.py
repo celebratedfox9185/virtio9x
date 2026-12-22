@@ -54,7 +54,7 @@ def mtool(cmd, *args, check=True):
 def write_dos_text(path, content):
     """Write a DOS text file: every line ends in CRLF, whatever the input
     used (the batch/config files must not end up with CR CR LF)."""
-    if content.startswith("@"):
+    if content.startswith("@") and os.path.exists(content[1:]):
         with open(content[1:]) as f:
             content = f.read()
     content = content.replace("\r\n", "\n").replace("\r", "\n")
@@ -170,7 +170,7 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
            "-serial", "file:" + serial_log,
            "-boot", "a",
            "-fda", floppy]
-    if args.qmp or args.hotplug_blk:
+    if args.qmp or args.hotplug_blk or args.hotplug_scsi or args.hotplug_net:
         if os.path.exists(args.qmp or "/tmp/qmp.sock"):
             os.unlink(args.qmp or "/tmp/qmp.sock")
         cmd += ["-qmp", "unix:" + (args.qmp or "/tmp/qmp.sock") + ",server,nowait"]

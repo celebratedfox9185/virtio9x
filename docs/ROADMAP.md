@@ -119,18 +119,35 @@ once the miniport links, because it is *still just a disk*.
 | **virtio-gpu with virgl** | The 3D story the brief asks about.  Reality: virgl is a Gallium *command stream*; the guest needs a Gallium driver that speaks it.  For 9x that means building a virgl-capable Mesa ICD for Win9x (Mesa has no 9x target any more) - and only then DiRT/Glide-over-OpenGL wrappers have something to sit on.  Glide/D3D -> Vulkan directly is not reachable from 9x: there is no Vulkan loader or ICD model in that OS.  Verdict: keep 2D; treat 3D as a separate research project with a prototype on **DOS** first (a Glide subset over virgl is the historically proven route, cf. glide passthrough).  XL+. |
 | **virtio-can, virtio-mem, virtio-pmem, virtio-iommu, vDPA** | nothing for these guests.  Skip. |
 
-### "q35"
+### q35 / PCIe: making DOS and 9x work on a modern chipset
 
-q35 is a chipset (ICH9), not a device.  Our drivers are chipset-agnostic -
-they enumerate PCI, assign BAR0 if firmware left it zero, and poll - so
-supporting q35 is a **test-matrix** item, not code:
+This is not one device but the reason a driver pack like this exists: on q35
+(ICH9) a DOS or 9x machine loses almost every legacy path it used to rely on,
+and the virtio drivers are what puts the functionality back.  What actually
+changes:
 
-* i440fx and q35, IDE / AHCI / virtio-blk / virtio-scsi combinations;
-* q35 has no IDE: for DOS the virtio drivers become the *only* disk path,
-  which makes the earlier "SeaBIOS claims the virtio disk" problem more
-  visible (it is why the harness hot-plugs disks);
-* for 9x, booting from virtio-scsi needs the miniport (Tier 0) - and that is
-  the same work that makes AHCI-less q35 usable.
+| q35 reality | what breaks for DOS/9x | what the pack does about it |
+|---|---|---|
+| no PIIX IDE, SATA behind AHCI only | the in-box `ESDI_506.PDR` (9x) and BIOS-IDE assumptions (DOS) find nothing; q35 has no IDE disk at all | virtio-blk / virtio-scsi **are** the disk path - already done for DOS, which is why q35 is a test-matrix item for DOS today |
+| PCIe root complex, functions behind root ports, bus numbers > 1 | a driver that only scans bus 0-1 sees nothing | `vdev_scan` now walks every bus and skips empty ones (one config read each) |
+| no ISA DMA, no legacy ISA sound | SB/DMA-based DOS audio and 9x audio drivers have nothing to talk to | virtio-snd (Tier 3) is the only route; on q35 the HDA controller has no DOS driver |
+| INTx routing via ICH9 PIRQ, often left unprogrammed by the firmware | interrupt-driven drivers never see their interrupt | all drivers **poll** the used ring; no ISR, no PIRQ dependency |
+| PCIe BARs (64-bit memory, I/O BARs still allowed) | drivers that assume a fixed 1M memory window | the transport only needs BAR0's I/O window, and assigns it itself if firmware left it zero |
+| boot: the BIOS must find C: | DOS and 9x both boot through INT 13h; on q35 there is no IDE to boot from | two routes: (a) **SeaBIOS' own virtio-blk/scsi driver** boots the disk and 9x's protected-mode miniport takes over, (b) our **option ROM** (the INT 13h hook, Tier 0) provides INT 13h for the virtio disks even when the firmware has none |
+| ACPI-only, no PIIX4 | 9x in "APM/ACPI" modes can hang on shutdown/timing | machine-configuration guidance in the docs; not a driver fix |
+
+So "q35 support" concretely means:
+
+1. **Test matrix** - every driver on `-M pc` and `-M q35`, with the disk on
+   virtio-blk, virtio-scsi and (for comparison) AHCI; DOS and 9x.
+2. **Boot story** - virtio as the boot controller: SeaBIOS can already boot
+   it, and the option ROM makes it independent of the firmware.  For 9x the
+   miniport (Tier 0) is what makes the protected-mode switch work, which is
+   the same work that makes q35 usable at all.
+3. **AHCI fallback (optional, out of scope for now)** - a second `.MPD` for
+   ICH9 AHCI would let 9x boot a plain SATA disk on q35.  The miniport
+   skeleton, the DDK headers and the test rig are all reusable; it is a
+   separate driver, not part of the virtio pack.
 
 ---
 

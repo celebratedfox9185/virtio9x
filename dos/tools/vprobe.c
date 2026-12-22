@@ -259,6 +259,25 @@ int main(void)
     dbg_setup(0x3F8);
     dbg_level = 2;
 
+    /* The probe drives up to three devices, and every virtio queue needs its
+     * own page-aligned region (28,676 bytes for the 1024 descriptors that the
+     * legacy interface forces on us).  Three of those do not fit in a .EXE's
+     * 64K data segment, so the ring memory comes from DOS instead. */
+    {
+        u16 alloc_seg = 0, alloc_paras = 0;
+        u16 base = dos_mem_alloc((u16)((3UL * 28676UL + 4UL * 4096UL + 15UL) / 16UL),
+                                 &alloc_seg, &alloc_paras);
+
+        if (!base) {
+            dbg_puts("probe: cannot allocate the queue arena\n");
+            return 2;
+        }
+        vq_set_arena(base, (u32)alloc_paras * 16UL);
+        dbg_puts("probe: queue arena at ");
+        dbg_hex16(base);
+        dbg_nl();
+    }
+
     dbg_puts("\n===== virtio9x DOS probe =====\n");
     ver = dos_version();
     dbg_puts("dos version ");
