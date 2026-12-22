@@ -116,6 +116,38 @@ also how an interrupted install is continued.  Product key for the archive.org
 98 SE ISO: `K4HVD-Q9TJ9-6CRX9-C9G68-RQ2D3` (the ME ISO's advertised key is
 rejected by ME setup itself).
 
+**A 98 SE machine installed and booted on 2026-12-23** (desktop, taskbar and
+Start menu; `build/d4.png`), after two rig bugs that had made it impossible:
+
+* the volume was formatted `-h 255 -s 63` while QEMU's BIOS reports 16 heads x
+  63 sectors.  98's boot sector reads the BPB to find IO.SYS, so it read the
+  wrong sectors and the machine stopped at **"Disk I/O error / Replace the
+  disk, and then press any key"** - the disk had never been bootable, and with
+  the setup floppy always first setup could only ever loop (it re-ran the text
+  phase, EULA included, for as long as anyone watched).  The FAT does not
+  depend on the geometry, so the two BPB words and the partition entry's end
+  CHS were corrected in place and `build_disk()` now formats 16x63;
+  `tests/win9x_deploy.py --geometry` reports the mismatch and `--fix-geometry`
+  repairs it.
+* setup's GUI phase stops at **"You must provide computer and workgroup names"**
+  (and at the first login at the Add New Hardware wizard for the monitor) and
+  waits - `MSBATCH.INF` needs a `[Network]` section for the name and workgroup,
+  and the wizard is dismissed with Esc.
+
+**The installed machine is kept, not rebuilt.**  An unattended install takes
+the better part of an hour under TCG, needs the retail ISO and a product key,
+and every test wants the same starting point.  So `build/win9x.img` is
+snapshotted once into the repository as an xz-compressed, git-lfs-tracked
+`images/win98se-base.img.xz` (~220 MB), and
+
+    tests/win9x_install.py --snapshot        # the install -> the base image
+    tests/win9x_install.py --restore-base    # the base image -> build/win9x.img
+
+unpack it into `build/win9x.img`, which `--start` and `--resume` do themselves
+when the disk is missing.  Tests always work on that copy, so a clean machine
+is one file copy away - and `tools/check_pitfalls.py` refuses a commit that
+tries to track the image outside lfs.
+
 `tests/win9x_deploy.py` then puts a driver in and watches it run:
 
     tests/win9x_deploy.py --stop

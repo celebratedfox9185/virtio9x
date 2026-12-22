@@ -151,6 +151,8 @@ def stop(args):
     pid = vmid()
     if args.shutdown_keys and pid and os.path.exists("/proc/%d" % pid):
         try:
+            send_keys(["esc"])          # the "Welcome to Windows 98" window
+            time.sleep(2)
             send_keys(["ctrl", "esc"])
             time.sleep(2)
             send_keys(["u"])

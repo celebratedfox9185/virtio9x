@@ -134,6 +134,20 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
 
 ## Windows 95/98/Me
 
+* **A Windows 98 SE machine installs and boots**: the unattended setup reaches
+  the desktop (icons, taskbar, Start menu) and shuts down cleanly - verified on
+  2026-12-23 00:05, with the desktop and the Start menu in `build/d4.png`.  This
+  is what the two rig bugs below were blocking; the machine is now kept as the
+  lfs base image `images/win98se-base.img.xz` so nobody has to install it twice.
+  - The disk was formatted with the wrong geometry (255 heads where QEMU's
+    BIOS reports 16), so 98's boot sector could not load IO.SYS: the disk was
+    never bootable and setup could only loop on the setup floppy (which is why
+    the earlier rounds saw 37 hours of "installing" with no install).  Two BPB
+    words and the partition entry's end CHS fixed the existing image, and the
+    rig now formats 16x63 (`tests/win9x_deploy.py --geometry` checks it).
+  - The GUI phase stops at "You must provide computer and workgroup names"
+    (and, at the first login, at the Add New Hardware wizard for the monitor)
+    unless `MSBATCH.INF` carries a `[Network]` section - it does now.
 * `win9x/scsi/vscsi9x.c` (SCSIPORT miniport) **compiles and links** against the
   real 98 DDK into `build/vscsi9x.mpd` - a PE32, subsystem native, exporting
   `DriverEntry` and importing the SCSIPORT services by name.  The previous

@@ -90,8 +90,10 @@ def snapshot_base():
     with open(tmp, "wb") as out:
         subprocess.run(["xz", "-T0", "-6", "-c", DISK], stdout=out, check=True)
     os.replace(tmp, BASEIMG)
-    subprocess.run(["git", "-C", ROOT, "lfs", "track", "--force",
-                    "--filename", os.path.relpath(BASEIMG, ROOT)], check=False)
+    # make sure the path is lfs-tracked (the .gitattributes entry is what
+    # matters; this is idempotent)
+    subprocess.run(["git", "-C", ROOT, "lfs", "track", "--filename",
+                    os.path.relpath(BASEIMG, ROOT)], check=False)
     print(f"[win9x] snapshot: {BASEIMG} "
           f"({os.path.getsize(BASEIMG)} bytes)")
     return BASEIMG
@@ -172,7 +174,15 @@ def msbatch():
             "\n"
             "[NameAndOrg]\n"
             "Name=virtio9x\n"
-            "Org=\n")
+            "Org=\n"
+            "\n"
+            # without these, the GUI phase stops at "You must provide computer
+            # and workgroup names" and waits for a click (it did exactly that
+            # on the first run of this rig)
+            "[Network]\n"
+            "ComputerName=VIRTIO9X\n"
+            "Workgroup=WORKGROUP\n"
+            "Description=virtio9x test machine\n")
 
 
 def qmp(cmd):
