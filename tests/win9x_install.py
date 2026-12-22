@@ -145,6 +145,7 @@ def qmp(cmd):
 def start(args):
     build_disk()
     build_floppy()
+    disk_only = os.environ.get("WIN9X_DISK_ONLY") == "1"
     for p in (QMP, MON):
         if os.path.exists(p):
             os.unlink(p)

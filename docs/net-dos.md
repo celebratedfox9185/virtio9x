@@ -33,51 +33,50 @@ Two things had to change in the shared code for this:
 Note for the next person: `64 * 1024` is 0 in a 16-bit `int`. That cost one
 debug cycle.
 
-## VNET.SYS (packet driver) - state
+## VNET.SYS (packet driver) - WORKING
 
-Built and tested; `dos/net/vnet_drv.c` + `dos/net/vnet_hdr.asm`, 64K image,
-`DEVICE=A:\VNET.SYS [DEBUG [DEBUG2]]`.  Verified under FreeDOS in QEMU with
-virtio-net on slirp, using `dos/tools/pkttest.c` as the client:
+`dos/net/vnet_drv.c` + `dos/net/vnet_hdr.asm`, a 64K image, loaded from
+CONFIG.SYS (`DEVICE=A:\\VNET.SYS [DEBUG [DEBUG2]]`), verified under FreeDOS in
+QEMU with virtio-net on slirp, driven by `dos/tools/pkttest.c` (a packet
+driver client) end to end:
 
     VNET: virtio-net packet driver for DOS
-    VNET: resident, packet driver at INT 0x60
-    VNET: arena 3300 bytes 68K            <- two queues, from DOS, at first use
+    VNET: resident, image 4027 para, arena 124B 68K, packet driver at INT 0x60
     VNET: mac 52:54:00:12:34:56 link 1 int 0x60
-    PKT: driver at int 0x60 = 0290:C8EC   <- client found the signature
+    PKT: driver at int 0x60 = 0290:C8E8     /* signature scan                */
     PKT: version 1.9 class 1 type 00FF func 2
     PKT: handle 1
-    PKT: mac 52:54:00:12:34:56
+    PKT: mac 52:54:00:12:34:56              /* get_address                   */
     PKT: sent 42 byte ARP request for 10.0.2.2
-      rx 64                               <- the ARP reply arrived
-      type 0806 h1=0806/2                 <- and matched the ARP handle
-
-So driver_info / access_type / get_address / send_pkt / the ethertype
-demultiplexing and the INT 0x1C receive poll all work.
-
-**Fixed:** the upcall crashed the machine because `pkt_upcall` read
-the receiver's *segment* from `[bp+4]` and its *offset* from `[bp+6]`, while
-the C prototype `pkt_upcall(rseg, roff, ...)` puts `rseg` first - so every
-`call far [cs:_up_target]` went to segment = offset and offset = segment, i.e.
-into nothing.  With the two swapped the client upcall works and the ARP reply
-is handed over:
-
     PKT: received 64 bytes, ARP op=2 from 10.0.2.2
-    PKT: receiver calls 2
+    PKT: receiver calls 2                   /* both upcalls (AX=0, AX=1)     */
     PKTRESULT info=1 mac=1 send=1 rx=1
+    E2E-DONE
 
-Lessons already paid for (they cost most of the debugging time):
-* an INT handler must preserve the caller's DS - ours did not, and the
-  client's own stores silently went into the driver's segment;
-* the "PKT DRVR" signature has to sit at offset 3, so the prologue must be
-  three bytes (`jmp short` + an explicit NOP), not two;
-* DOS memory taken during CONFIG.SYS processing is not safe to write rings
-  into (see vq.c), and memory taken *later* (from a client's context) is
-  worse - DOS hands out a block inside the client's own program block, so the
-  rings landed on the caller.  The address of the two queue regions is now
-  part of the driver's own resident block: the INIT response's end address
-  points past the image, which is how a DOS driver keeps extra memory;
-* a client's receiver lives in its *code* segment, so a .EXE has to pass
-  `seg_cs()`, not `seg_ds()`, when it registers the receiver.
+Implemented: driver_info, access_type, release_type, send_pkt, terminate,
+get_address, reset_interface, get_parameters, set/get_rcv_mode,
+get_statistics; ethertype demultiplexing (up to 10 handles); receive by
+polling the virtqueue from the BIOS user timer tick (INT 0x1C, chained, with
+a re-entry guard), which needs no EOI handling and works on machines whose
+firmware never programmed the PCI interrupt router.
+
+Things that had to be got right (each one cost a debugging round):
+
+* **the queue memory must be the driver's own**: DOS memory taken during
+  CONFIG.SYS corrupts the kernel's path, and memory taken from a client's
+  context is handed out *inside the caller's program block* - zeroing the
+  rings there overwrites the caller.  A .SYS can keep memory past its image
+  by returning a larger end address in its INIT response, so the 68K for the
+  two queue regions is reserved that way and page-aligned slots are carved
+  out of it (`&resident_end` recomputed at use, not cached in a static);
+* the INT 0x60 handler must restore the caller's **DS** (otherwise the
+  client's own stores silently land in the driver's segment);
+* the "PKT DRVR" signature must be at offset 3, so the prologue is three
+  bytes (`jmp short` + an explicit NOP);
+* the receiver must not assume anything about DS (ours is CS-relative), and a
+  .EXE client registers it with `seg_cs()`, not `seg_ds()`;
+* the frame starts at `rxb[0]`: the 10-byte virtio_net_hdr has its own
+  buffer, and `vnet_rx_poll()` already subtracts it from the length.
 
 ## The packet driver, original design notes (kept for reference)
 

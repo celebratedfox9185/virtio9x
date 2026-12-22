@@ -10,6 +10,11 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
   (`num=1024`, one page-aligned arena), `virtio-blk` read of sector 0,
   `virtio-scsi` INQUIRY + READ CAPACITY + READ(10), `virtio-rng` bytes.
   `RESULT blk=1 scsi=1 rng=1`.
+* **VNET.SYS** (virtio-net as a Crynwr packet driver on INT 0x60): found by a
+  real client through the signature scan, driver_info/access_type/
+  get_address/send_pkt work, and an ARP request sent through it is answered
+  and delivered back through both receiver upcalls
+  (`PKTRESULT info=1 mac=1 send=1 rx=1`).  See docs/net-dos.md.
 * **VSCSI.SYS** (virtio-scsi as a DOS block device), same test, same result:
   finds the virtio-scsi function, scans targets 0-7, READ CAPACITY, reads the
   partition table and the volume's BPB, and DOS then reports
