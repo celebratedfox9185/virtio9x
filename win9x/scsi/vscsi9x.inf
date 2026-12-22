@@ -1,0 +1,73 @@
+; VSCSI9X.INF - Windows 95/98/Me installation file for the virtio-scsi
+; SCSI miniport.
+;
+; The driver is an IOS port driver: the .MPD is loaded by IOS, which is what
+; SCSIPORT.PDR is too, and that is exactly why the miniport's imports can be
+; resolved by name - IOS hands the ScsiPort services to the port driver it
+; loads.  Two values on the device node do the whole job (this is the same
+; shape RDC's IDENT9X.INF uses, which is the reference for a 9x storage
+; driver):
+;
+;   DevLoader  = *IOS          the node is driven by IOS
+;   PortDriver = VSCSI9X.MPD   ... and this is the file IOS loads for it
+;
+; The files go to DirID 12, the IOS drivers directory (SYSTEM\IOSUBSYS on
+; 9x, next to SCSIPORT.PDR and ESDI_506.PDR).
+;
+; Install from Device Manager (the device appears as "? PCI SCSI Bus
+; Controller" when no driver claimed it) or with Add New Hardware.  For a
+; headless test rig see tests/win9x_deploy.py, which does the same with a
+; registry file instead of the wizard.
+;
+; The hardware IDs: the legacy virtio function is 1af4:1004 and its subsystem
+; device id carries the virtio type (8 = scsi, the "...&SUBSYS_00081AF4"
+; entries - QEMU reports 1af4:0008 there, and Windows prints that dword as the
+; subsystem device then the subsystem vendor).  Only the legacy-transport IDs
+; are listed: 1af4:1048 is the modern-only transport, whose BARs carry the
+; capability structures instead of the 0.9.5 register window this driver
+; drives, so it is deliberately not claimed here.
+
+[Version]
+Signature="$CHICAGO$"
+Class=SCSI
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Virtio9x%
+DriverVer=12/22/2026,0.1.0.0
+
+[DestinationDirs]
+DefaultDestDir = 12                     ; the IOS drivers directory
+
+[SourceDisksNames]
+1 = %DiskName%,,
+
+[SourceDisksFiles]
+VSCSI9X.MPD = 1
+
+[Manufacturer]
+%Virtio9x%=Virtio.Devices
+
+[Virtio.Devices]
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00000000
+
+[VSCSI9X.Install]
+CopyFiles = VSCSI9X.Files
+AddReg = IOS.Reg, VSCSI9X.Reg
+
+[IOS.Reg]
+HKR,,DevLoader,,*IOS
+HKR,,DontLoadIfConflict,,"Y"
+
+[VSCSI9X.Reg]
+HKR,,PortDriver,,VSCSI9X.MPD
+HKR,,DriverDesc,,"virtio-scsi miniport (virtio9x)"
+HKR,,Mfg,,"virtio9x"
+
+[VSCSI9X.Files]
+VSCSI9X.MPD
+
+[Strings]
+Virtio9x = "virtio9x"
+DiskName = "virtio9x driver disk"
+VSCSI.Desc = "virtio-scsi controller (virtio9x)"

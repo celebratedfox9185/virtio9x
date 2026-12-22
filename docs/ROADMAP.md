@@ -13,11 +13,11 @@ devices are worth doing for **DOS** (FreeDOS / MS-DOS, 16-bit real mode) and
 |---|---|---|
 | virtio transport (legacy 0.9.5 PCI, split virtqueue) | **done**, verified | 32-bit twin compiles (`win9x/common/virtio32.c`) |
 | virtio-blk | **done** (`VBLK.SYS`, DOS drive letter, partitions, BPB) | miniport model chosen, not linked yet |
-| virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | `vscsi9x.c` **compiles** against the real 98 DDK, link blocked (see `win9x-plan.md`) |
+| virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | `vscsi9x.c` **links** into `vscsi9x.mpd` (a PE, as a 9x storage driver is - see `win9x-plan.md`); install on the VM not confirmed yet |
 | virtio-rng | **done** (`VRNG.SYS`, `VRNG$` character device) | `vrng9x.vxd` needs no imports - buildable today |
 | virtio-net | **done** (`VNET.SYS`, Crynwr packet driver, ARP round trip verified) | NDIS miniport not started |
 | tools | VPROBE, VDIR, VMAP, VNETINFO, SEROUT, I13TST | - |
-| test rigs | headless QEMU + FreeDOS floppy builder, 86Box as conformance target | Win98 SE unattended install in QEMU (running) |
+| test rigs | headless QEMU + FreeDOS floppy builder, 86Box as conformance target | Win98 SE unattended install in QEMU, headless driver install rig (`tests/win9x_deploy.py`) |
 
 Two findings shape everything below:
 
@@ -25,9 +25,12 @@ Two findings shape everything below:
   segment, and the legacy transport cannot shrink a queue, so a 1024-entry
   ring costs ~28K.  Anything new for DOS must either fit next to it or live in
   a second driver.
-* **9x storage needs Microsoft's linker** (or LE surgery) to emit the VxD
-  import records for `SCSIPORT.PDR`; everything that talks to **VMM/IOS
-  services** instead (rng, net, serial, input) links with wlink today.
+* **A 9x storage driver is a PE image** (subsystem native, exports
+  `DriverEntry`, imports the ScsiPort services by name), not an LE VxD - so
+  wlink builds it with `format windows nt` and the DDK's COFF import library
+  works; the earlier "9x storage needs Microsoft's linker" was a symptom of
+  linking the wrong format.  A **VxD** (rng, serial, input) still has to avoid
+  imports, because *that* format has none.
 
 ---
 
@@ -61,7 +64,7 @@ Legend: **S** = days, **M** = one to two weeks, **L** = a month,
 | Item | Why | Effort |
 |---|---|---|
 | ~~`VRNG.SYS` (DOS character device `VRNG$` + `RNGTEST`)~~ **done** | the last of the three devices the pack promised; read through DOS in the suite (`RNGRESULT ok=1`) | - |
-| 9x `vscsi9x.mpd` link + install + first I/O | unlocks **all** of 9x storage, and with it CD-ROM (`CDTSD`), 32-bit disk access and real-mode-free operation | M |
+| 9x `vscsi9x.mpd` install + first I/O (**the link is done** - it is a PE, `format windows nt`) | unlocks **all** of 9x storage, and with it CD-ROM (`CDTSD`), 32-bit disk access and real-mode-free operation | M -> S |
 | 9x `vblk9x.mpd` (virtio-blk translated to SCSI CDBs, the way RDC's IDENT does ATA) | so `-device virtio-blk` also works on 9x, not only virtio-scsi | M (mostly reuse) |
 | `vrng9x.vxd` | needs no imports; also the template for every later 9x VxD | S |
 | INT 13h hook fix (`/I13`) | makes FDISK/SYS/boot-sector tools work against our disks from real mode | M |

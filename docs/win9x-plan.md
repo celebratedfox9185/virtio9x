@@ -5,53 +5,105 @@
 * `win9x/common/virtio32.c` - the 32-bit (flat, ring-0) virtio core: PCI
   access, legacy handshake, split virtqueues, and the blk / scsi / rng front
   ends.  Compiles with `wcc386 -bt=nt` against the real 98 DDK headers.
-* `win9x/scsi/vscsi9x.c` - the SCSIPORT miniport.  **Compiles** cleanly
-  against the 98 DDK (`miniport.h` + `srb.h`).
+* `win9x/common/io32.asm` - the port I/O helpers, as real functions with the
+  DDK's calling convention (see below).
+* `win9x/scsi/vscsi9x.c` - the SCSIPORT miniport.  **Compiles and links**
+  against the 98 DDK into `build/vscsi9x.mpd` (see the recipe below).
+* `win9x/scsi/vscsi9x.inf` - the installation file (see the install section).
+* `tests/win9x_check.sh` - the build plus a check of the image that came out;
+  it runs in CI without the closed DDK (stub link), see
+  `tests/win9x_scsiport_stubs.asm`.
 
-## The link blocker (vscsi9x.mpd)
+## A 9x storage driver is a PE image, not a VxD
 
-A 9x SCSI miniport calls `ScsiPortInitialize`, `ScsiPortNotification`,
-`ScsiPortGetUncachedExtension`, `ScsiPortGetPhysicalAddress`, ...  Microsoft's
-`scsiport.lib` resolves those **by name through LE import records**, and
-OpenWatcom's `FORMAT WINDOWS VXD` has no import support at all:
+This is the finding that unblocked the link, and it is worth stating plainly
+because the previous round had it backwards:
 
-    Warning! W1062: file .../scsiport.lib(SCSIPORT.SYS): export and import
-    records not valid for a Windows VxD dynamic link library
+**`IDENT9X.MPD`** - the 9x build of RDC's IDENT, a SCSI miniport of exactly the
+kind we are writing - is **not** an LE VxD.  `tools/dumppe.py` on it says:
 
-What we found in the DDK that *is* usable:
+    machine 0x14c  subsystem 1 (native)  image base 0x10000  entry 0x4c9c
+    exports : DriverEntry
+    imports from SCSIPORT.SYS:
+        ScsiPortGetPhysicalAddress ... ScsiPortInitialize ... ScsiPortNotification
 
-* `VMM_GetDDBList` and `Get_DDB` (VMM services, device id 1) let a VxD walk
-  the device-descriptor chain and find a dynamically loaded VxD such as
-  SCSIPORT.PDR, and `INC_WIN98_VMM.INC` documents the DDB layout
-  (`DDB_Next`, `DDB_Req_Device_Number`, `DDB_Name[8]`, `DDB_Control_Proc`,
-  `DDB_V86_API_Proc`, `DDB_PM_API_Proc`).
-* That gives the *device id*, but not SCSIPORT's *service numbers*, so a
-  hand written thunk still cannot call `ScsiPortXxx`.
+A PE32 with the *native* subsystem, one exported `DriverEntry`, and its
+imports resolved **by name** - undecorated names (`ScsiPortInitialize`, not
+`_ScsiPortInitialize@16`) - from `SCSIPORT.SYS`.  That is why the DDK ships
+`scsiport.lib` as a Microsoft COFF import library and why IDENT's linker
+response file reads `-submachine:i386 -subsystem:native,4.00 -entry:DriverEntry
+-export:DriverEntry`: that is a PE link, and MS LINK's own `/VXD` is not
+involved at all.
 
-Two ways forward, in order of preference:
+So "the link blocker" of the previous round - *Microsoft's `scsiport.lib`
+resolves the ScsiPort services through import records, and wlink refuses them
+for `format windows vxd dynamic`* - was a symptom of linking the wrong format.
+`format windows nt` links it today:
 
-1. **Link with the DDK's own linker.** The unpacked 98 DDK contains
-   `BIN_LINK.EXE` (Microsoft LINK, which does emit VxD import records) and
-   `BIN_ML.EXE`.  We compile with `wcc386` already; only the link step is
-   missing.  Wine is not installed here, and there is no root, but the
-   `.deb`/`dpkg -x` trick used for mtools and ms-sys works for a wine
-   dependency closure as well.
-2. **Post-process the LE file**: link without imports with wlink, then add
-   the import descriptor table and the import fixups ourselves.  Doable but
-   it is binary surgery on an LE we would then have to verify byte by byte.
+    format windows nt
+    name build/vscsi9x.mpd
+    option map=..., nodefaultlibs, start=_DriverEntry, offset=0x10000
+    export DriverEntry=_DriverEntry
+    runtime native=4.0
+    file w9x-vscsi9x.obj, w9x-virtio32.obj, w9x-io32.obj
+    library $DDKLIB/scsiport.lib
 
-## What does *not* need any of that
+(`offset=0x10000` sets the image base - the value the DDK's own build used -
+and `runtime native` is the subsystem selector for PE in wlink.)
 
-`virtio-rng` only needs VMM services (device id 1, statically known at build
-time), so a `vrng9x.vxd` can be produced with wlink today:
+Three smaller things had to be fixed on the way, each for its own reason:
 
-* a DDB (`DDB_Name "VRNG9X  "`, an init order, a control proc) and its
-  `SYS_DEVICE_INIT` handling (the message numbers are in `vmm.inc`);
-* the rng queue in the VxD's own page-locked data (one queue, ~8K after the
-  page-aligned slot, so it fits inside the VxD image - unlike the DOS side,
-  a VxD has no 64K limit);
-* an INT 2Fh multiplex for ring-3 clients ("give me N random bytes"), which
-  is how VxDs have always exported services without a DLL.
+1. **The ScsiPort services are `__stdcall`**: `scsiport.lib` defines
+   `_ScsiPortInitialize@16`, `_ScsiPortGetUncachedExtension@12`, ... and the
+   DDK's own makefiles pass `cl -Gz` (the reference 9x build does exactly
+   that).  The 9x objects are compiled with `-ecd`; before that the references
+   were cdecl and matched nothing in the library.
+2. **wlink cannot name a symbol containing `@`** in an `export` or `start`
+   directive - it starts a response file, so `start=_DriverEntry@8` opens the
+   file "8".  The entry point therefore keeps the calling convention and drops
+   the decoration with an explicit name template:
+   `#pragma aux DriverEntry "_*"`.  The convention is what matters: the loader
+   pushes two arguments and the stdcall exit is a `ret 8` (the same as
+   `IDENT9X.MPD`'s entry at its AddressOfEntryPoint).
+3. **`#pragma aux` port I/O emits no symbol** - it is expanded at the call
+   site - so `vscsi9x.c`'s COM1 logging had nothing to call.  The six helpers
+   live in `win9x/common/io32.asm` as real functions, with `ret 4` / `ret 8`
+   for the stdcall caller.
+
+`tools/mpdpost.py` is the last step of the build: wlink writes the import
+module as `SCSIPORT.dll` (it takes the DDK library's member name and replaces
+the extension, because to a PE writer an import always comes from a DLL), and
+IOS finds a port driver by name.  The two strings are the same length, so it is
+corrected in place, and the tool refuses an image that is not a 32-bit native
+PE with an exported `DriverEntry` and undecorated imports.
+
+## Installing on 9x
+
+The miniport is an **IOS port driver**, the same kind of thing `SCSIPORT.PDR`
+is.  Microsoft's own 9x INFs on the CD (the Adaptec `asc3550.mpd` one, the
+M-Systems `trueffs.pdr` one) and RDC's `IDENT9X.INF` all say the same two
+values on the device node, and `DestinationDirs` `12`:
+
+    DefaultDestDir = 12            ; the comment in MS's own INF: IOSUBSYS directory
+
+    [IOS]
+    HKR,,DevLoader,,*IOS
+    [Adapter]
+    HKR,,PortDriver,,VSCSI9X.MPD
+
+DirID 12 is `WINDIR\SYSTEM\IOSUBSYS` (confirmed from the 98 SE CD: that is
+where `SCSIPORT.PDR` ships).  `win9x/scsi/vscsi9x.inf` is that file for
+virtio-scsi; the hardware IDs are `PCI\VEN_1AF4&DEV_1004` with
+`SUBSYS_00081AF4` (the subsystem device id carries the virtio type, 8 = scsi;
+QEMU reports `1af4:0008` for `virtio-scsi-pci`).  Only the legacy transport is
+claimed: `1af4:1048` is the modern-only device, whose BARs are capability
+structures rather than the 0.9.5 register window this driver drives.
+
+For the headless test rig, `tests/win9x_deploy.py` does the same thing without
+the wizard: the .MPD goes into `WINDOWS/SYSTEM/IOSUBSYS` with mtools while the
+VM is stopped, a `.REG` with the two values is dropped on the disk, and a
+`.BAT` in the Startup folder runs `REGEDIT /S` at the next boot.  The driver
+logs to COM1, so the result is read without a display.
 
 ## Test rig
 
@@ -63,3 +115,25 @@ product key, and drives the few dialogs setup insists on over QMP
 also how an interrupted install is continued.  Product key for the archive.org
 98 SE ISO: `K4HVD-Q9TJ9-6CRX9-C9G68-RQ2D3` (the ME ISO's advertised key is
 rejected by ME setup itself).
+
+`tests/win9x_deploy.py` then puts a driver in and watches it run:
+
+    tests/win9x_deploy.py --stop
+    tests/win9x_deploy.py --install build/vscsi9x.mpd
+    tests/win9x_deploy.py --start --virtio-scsi build/scsi0.img
+    tests/win9x_deploy.py --serial --wait 180
+
+`--scan` looks in `SYSTEM.DAT` for the virtio function (the strings around the
+hardware id), which is how the device node and its instance number can be
+found without a display.
+
+## What is next
+
+* confirm the install loop end to end: `vscsi9x.mpd` loaded by IOS on the
+  installed 98 SE VM, `VSCSI9X: found virtio-scsi at io ...` on COM1, and a
+  disk visible to 9x;
+* `vblk9x.mpd` (virtio-blk translated to SCSI CDBs, the way IDENT does ATA
+  with IDE) - the same shape, mostly reuse;
+* `vrng9x.vxd` - the entropy device needs **no** imports at all (VMM services
+  only, device id 1), so it stays an ordinary LE VxD built with wlink and is
+  the natural next piece after the miniport works.

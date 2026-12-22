@@ -132,32 +132,34 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
   INT 0x1C, and the client upcall (AX=0 for a buffer, AX=1 with the frame).
   The 9x NDIS miniport is still to do (design in `docs/net-dos.md`).
 
-## Not started
+## Windows 95/98/Me
 
-* `VSCSI.SYS` and `VRNG.SYS` (their front ends are written and verified by
-  VPROBE, but there is no .SYS wrapper yet; `VBLK.SYS` already contains a SCSI
-  scan path, so most of the work is the wrapper).
-* Windows 95/98/Me: the pieces are in place and the miniport *compiles*.
-  - The real **Windows 98 DDK** is unpacked in `~/ddk/win98ddk` (from the
-    `win98ddk.exe` self-extractor: `inc/{miniport,scsi,scsiport,srb,ndis,
-    ntddscsi}.h`, `lib/scsiport.lib`, plus the DDK's own VxD `.inc` headers
-    and NDIS sample sources).  It is not redistributable, so it lives outside
-    this tree; the build takes `DDKROOT`.
-  - `win9x/scsi/vscsi9x.c` (SCSIPORT miniport) now compiles cleanly against
-    the real 9x headers: the 9x `PORT_CONFIGURATION_INFORMATION` has no
-    `SrbType`/`AddressType`/`MaximumNumberOfLogicalUnits`, no
-    `HwAdapterControl`/`HwAdapterState` entry points, `ScsiPortGetPhysical-
-    Address` returns a `LARGE_INTEGER` struct, and `PHW_FIND_ADAPTER` returns
-    `ULONG` while `PHW_INITIALIZE` returns `BOOLEAN`.
-  - Linking still needs: 32-bit `x_inb/x_outb` helpers in `virtio32.c`
-    (Watcom intrinsics), the `DriverEntry` export/entry naming, and the
-    `ScsiPort*` imports.  Microsoft's `scsiport.lib` stubs are rejected by
-    wlink ("export and import records not valid for a Windows VxD dynamic
-    link library"), so the plan is to write the SCSIPORT service thunks
-    ourselves from the DDK's `scsiport.inc` service numbers (VxD calls are
-    `int 20h` with the device ID and service offset) - the same thing the MS
-    import library does.
-  - Test rig: `tests/win9x_install.py` (host-partitioned 700 MB image + an
-    unattended `MSBATCH.INF`, driven over QMP).  Win98 SE install works; the
-    Windows ME ISO on archive.org advertises a product key that its own setup
-    rejects, so ME is parked until a valid key is at hand.
+* `win9x/scsi/vscsi9x.c` (SCSIPORT miniport) **compiles and links** against the
+  real 98 DDK into `build/vscsi9x.mpd` - a PE32, subsystem native, exporting
+  `DriverEntry` and importing the SCSIPORT services by name.  The previous
+  round had this recorded as a link blocker; the premise was wrong, see
+  `docs/win9x-plan.md` for how a 9x storage driver actually looks (RDC's IDENT
+  9x build is the same shape) and for the three smaller things that were in
+  the way (`-ecd` for the DDK's `__stdcall` convention, the `_*` name template
+  for `DriverEntry`, and `win9x/common/io32.asm` for the port I/O).
+* `win9x/scsi/vscsi9x.inf` installs it the way Microsoft's own 9x INFs and
+  RDC's `IDENT9X.INF` do: `DefaultDestDir = 12` (WINDIR\SYSTEM\IOSUBSYS) and
+  `DevLoader = *IOS` + `PortDriver = VSCSI9X.MPD` on the device node.
+* `tests/win9x_check.sh` builds it and checks the image that came out, in CI
+  without the closed DDK (stub link) - it catches the "linked as an LE VxD"
+  and "decorated entry point" mistakes.
+* `tests/win9x_deploy.py` is the headless install rig: mtools puts the .MPD in
+  IOSUBSYS while the VM is stopped, a `.REG` and a Startup `.BAT` (REGEDIT /S)
+  register it, and the driver's COM1 log is the result.
+* The real **Windows 98 DDK** is unpacked in `~/ddk/win98ddk` (from the
+  `win98ddk.exe` self-extractor: `inc/{miniport,scsi,scsiport,srb,ndis,
+  ntddscsi}.h`, `lib/scsiport.lib`).  It is not redistributable, so it lives
+  outside this tree; the build takes `DDKROOT`.
+* Not done yet: the driver actually loaded by IOS on the VM and doing I/O (the
+  install loop is written but not yet confirmed), `vblk9x.mpd`, `vrng9x.vxd`
+  (the entropy device needs no imports at all, so it stays an LE VxD built
+  with wlink), and the 9x NDIS miniport for virtio-net.
+* Test rig: `tests/win9x_install.py` (host-partitioned 700 MB image + an
+  unattended `MSBATCH.INF`, driven over QMP).  Win98 SE install works; the
+  Windows ME ISO on archive.org advertises a product key that its own setup
+  rejects, so ME is parked until a valid key is at hand.
