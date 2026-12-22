@@ -81,21 +81,29 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl unzip xz-utils git
+            ca-certificates curl unzip xz-utils nasm python3 file git
       - name: checkout
         uses: actions/checkout@v4
       - name: fetch OpenWatcom
         run: |
           bash tools/ci_deps.sh
           echo "$HOME/tools/ow/binl" >> "$GITHUB_PATH"
-      - name: compile the 32-bit core
+      - name: build and check the 9x drivers
         env:
           WATCOM: /root/tools/ow
-        run: |
-          # virtio32.c is self contained (no DDK headers), so it can be
-          # compiled in public CI; the miniport needs the closed 98 DDK.
-          wcc386 -bt=nt -zq -3s -bd -zl -ecc -w3 -I win9x/inc \
-            -fo=/tmp/virtio32.obj win9x/common/virtio32.c
-          ls -l /tmp/virtio32.obj
+          # no DDK here: win9x_check.sh links against tests/win9x_scsiport_stubs.asm
+          # and still checks that wlink produced a PE a 9x loader can take
+          DDKROOT: /nonexistent
+        run: bash tests/win9x_check.sh
       - name: python test-rig syntax
         run: python3 -m py_compile tests/*.py
+      - name: upload the miniport
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win9x-build
+          path: |
+            build/*.mpd
+            build/*.vxd
+            build/*.map
+          if-no-files-found: ignore

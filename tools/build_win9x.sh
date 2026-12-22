@@ -1,20 +1,36 @@
 #!/bin/bash
-# build_win9x.sh - build the Windows 9x drivers (VxD / SCSI miniport).
+# build_win9x.sh - build the Windows 9x drivers (SCSI miniport .MPD, VxD).
 #
 #   tools/build_win9x.sh            # build everything
 #   tools/build_win9x.sh scsi       # only the virtio-scsi miniport
 #   tools/build_win9x.sh rng        # only the entropy VxD
 #
-# Needs OpenWatcom (WATCOM env var or ~/tools/ow) and the Windows 9x DDK
-# headers + scsiport.lib.  The DDK is not redistributable, so it is not in
+# Needs OpenWatcom (WATCOM env var or ~/tools/ow), nasm, and the Windows 9x
+# DDK headers + scsiport.lib.  The DDK is not redistributable, so it is not in
 # this tree: point DDKROOT at an unpacked 9x DDK (the "Windows 98 DDK" CD, for
 # instance) or set DDKINC/DDKLIB directly.
 #
 #   DDKROOT=~/ddk/win98ddk        (expects $DDKROOT/inc and $DDKROOT/lib)
 #
-# We compile with OpenWatcom's 32-bit Windows target (COFF objects, flat
-# 32-bit, no C run-time) and link with "format windows vxd dynamic", which is
-# the LE that VMM / SCSIPORT.PDR load.
+# Two things about the 9x world that the flags below encode (both were
+# established against a shipping 9x driver rather than guessed; see
+# docs/win9x-plan.md):
+#
+#  * A 9x SCSI miniport is a **PE** image - subsystem 1 (native), image base
+#    0x10000, an exported `DriverEntry` and its imports resolved by name from
+#    SCSIPORT.SYS (the RDC IDENT driver's bin/9X/IDENT9X.MPD is exactly this,
+#    and its linker response file -subsystem:native,4.00 is what
+#    `format windows nt` + `runtime native=4.0` reproduce).  It is *not* an LE
+#    VxD, which is why the DDK's COFF import library is unusable with
+#    `format windows vxd` (wlink: "export and import records not valid for a
+#    Windows VxD dynamic link library").
+#  * The ScsiPort services use Microsoft's __stdcall (the DDK's library defines
+#    _ScsiPortInitialize@16, and its makefiles pass cl -Gz), so the 9x objects
+#    are compiled with -ecd as well.  wlink's export and start directives cannot
+#    name a symbol that contains '@' (it introduces a response file), so the
+#    miniport entry point carries an explicit name template -
+#    `#pragma aux DriverEntry "_*"` - which keeps the calling convention and
+#    drops the decoration.
 set -e
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,7 +44,9 @@ DDKROOT=${DDKROOT:-$HOME/ddk/win98ddk}
 DDKINC=${DDKINC:-$DDKROOT/inc}
 DDKLIB=${DDKLIB:-$DDKROOT/lib}
 
-CFLAGS="-bt=nt -zq -3s -bd -zl -ecc -w3 -I$ROOT/win9x/inc -I$ROOT/win9x/common"
+# -ecd: __stdcall by default (the DDK's convention, see the notes above)
+# -s:   no stack-overflow checks (there is no C run time to provide __CHK)
+CFLAGS="-bt=nt -zq -3s -zl -s -ecd -w3 -I$ROOT/win9x/inc -I$ROOT/win9x/common"
 CC="wcc386"
 
 mkdir -p "$BUILD"
@@ -45,24 +63,42 @@ have_ddk() {
     return 0
 }
 
+build_io32() {
+    [ -f "$BUILD/w9x-io32.obj" ] && return 0
+    echo "  ASM  win9x/common/io32.asm"
+    nasm -f obj -o "$BUILD/w9x-io32.obj" "$ROOT/win9x/common/io32.asm"
+}
+
 build_scsi() {
+    build_io32
     echo "  CC   win9x/common/virtio32.c"
     $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
     echo "  CC   win9x/scsi/vscsi9x.c"
     $CC $CFLAGS -I"$DDKINC" -fo="$BUILD/w9x-vscsi9x.obj" "$ROOT/win9x/scsi/vscsi9x.c"
+    cat > "$BUILD/vscsi9x.lnk" <<EOF
+format windows nt
+name $BUILD/vscsi9x.mpd
+option map=$BUILD/vscsi9x.map, nodefaultlibs, start=_DriverEntry, offset=0x10000
+export DriverEntry=_DriverEntry
+runtime native=4.0
+file $BUILD/w9x-vscsi9x.obj
+file $BUILD/w9x-virtio32.obj
+file $BUILD/w9x-io32.obj
+library $DDKLIB/scsiport.lib
+EOF
     echo "  LINK vscsi9x.mpd"
-    wlink format windows vxd dynamic \
-        name "$BUILD/vscsi9x.mpd" \
-        option map="$BUILD/vscsi9x.map", nodefaultlibs \
-        export DriverEntry \
-        file "$BUILD/w9x-vscsi9x.obj" \
-        file "$BUILD/w9x-virtio32.obj" \
-        library "$DDKLIB/scsiport.lib" \
-        > "$BUILD/vscsi9x.link.log" 2>&1 || { cat "$BUILD/vscsi9x.link.log"; return 1; }
+    wlink @"$BUILD/vscsi9x.lnk" > "$BUILD/vscsi9x.link.log" 2>&1 || {
+        cat "$BUILD/vscsi9x.link.log"; return 1; }
+    # wlink names the import module SCSIPORT.dll (it renames the DDK library
+    # member); IOS looks the port driver up by name, so it is corrected here
+    python3 "$ROOT/tools/mpdpost.py" "$BUILD/vscsi9x.mpd"
     ls -l "$BUILD/vscsi9x.mpd"
 }
 
 build_rng() {
+    # The entropy VxD needs no imports at all (it calls VMM only), so it can
+    # still be a good old LE VxD built with wlink.
+    $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
     echo "  CC   win9x/rng/vrng9x.c  (entropy VxD, needs no DDK)"
     $CC $CFLAGS -fo="$BUILD/w9x-vrng9x.obj" "$ROOT/win9x/rng/vrng9x.c"
     echo "  LINK vrng9x.vxd"
@@ -72,6 +108,7 @@ build_rng() {
         export DriverEntry \
         file "$BUILD/w9x-vrng9x.obj" \
         file "$BUILD/w9x-virtio32.obj" \
+        file "$BUILD/w9x-io32.obj" \
         > "$BUILD/vrng9x.link.log" 2>&1 || { cat "$BUILD/vrng9x.link.log"; return 1; }
     ls -l "$BUILD/vrng9x.vxd"
 }
@@ -84,12 +121,11 @@ scsi)
     build_scsi
     ;;
 rng)
-    $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
+    [ -f "$ROOT/win9x/rng/vrng9x.c" ] || { echo "  ! win9x/rng/vrng9x.c not written yet"; exit 1; }
     build_rng
     ;;
 all)
     have_ddk && build_scsi || true
-    $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
     [ -f "$ROOT/win9x/rng/vrng9x.c" ] && build_rng || true
     ;;
 *)

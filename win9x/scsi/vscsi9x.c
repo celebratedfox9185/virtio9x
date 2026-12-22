@@ -292,6 +292,19 @@ Vscsi9xResetBus(IN PVOID DeviceExtension, IN ULONG PathId)
 /* ------------------------------------------------------------------ */
 /* entry point                                                         */
 /* ------------------------------------------------------------------ */
+
+/* The loader (IOS / SCSIPORT.PDR on 9x) loads this PE and calls the exported
+ * `DriverEntry`; the C compiler decorates a __stdcall symbol to
+ * _DriverEntry@8 - exactly what the DDK's own 9x build produces with cl -Gz.
+ * wlink's export and start directives cannot name a symbol containing '@'
+ * (the character starts a response file), so the entry carries an explicit
+ * name template: the same calling convention, an undecorated name.  The
+ * calling convention is what matters - the loader pushes two arguments and
+ * the stdcall exit is a `ret 8` (see the same in the reference driver's
+ * IDENT9X.MPD at its AddressOfEntryPoint).
+ */
+#pragma aux DriverEntry "_*"
+
 ULONG DriverEntry(IN PVOID DriverObject, IN PVOID Argument2)
 {
     HW_INITIALIZATION_DATA initData;

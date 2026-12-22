@@ -16,11 +16,19 @@ Every rule here exists because it caught a real bug (or would have):
   * INT 21h AH=36h takes a 1-based drive number (0 = current), so a tool that
     passes its 0-based loop index asks about the wrong drive.
   * A DOS .SYS image must stay below 64K; DOS silently truncates it otherwise.
+  * A 9x storage driver is a **PE** image, not an LE VxD: wlink's "format
+    windows vxd" drops the DDK import records ("export and import records not
+    valid for a Windows VxD dynamic link library") and the link fails.
+  * On 9x the loader calls the *exported* `DriverEntry` and IOS resolves the
+    SCSIPORT services by *name* from `SCSIPORT.SYS`.  A decorated entry symbol
+    cannot be named in a wlink directive at all ('@' opens a response file),
+    and a decorated import name is never resolved.
 
 Exit code 1 if any rule fires.
 """
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -140,6 +148,39 @@ try:
         warnings.append("IDENTITY: commits authored by " + ", ".join(sorted(bad)))
 except OSError:
     pass
+
+# --- rule 11: a .mpd in build/ must be a PE, not an LE VxD ----------------
+if os.path.isdir(bdir):
+    for n in sorted(os.listdir(bdir)):
+        if n.lower().endswith(".mpd"):
+            d = open(os.path.join(bdir, n), "rb").read()
+            if d[:2] != b"MZ":
+                fail("MPD-NOT-PE", "build/" + n, 0, "not an MZ/PE image")
+            else:
+                e = struct.unpack("<I", d[0x3c:0x40])[0] if len(d) > 0x40 else 0
+                if d[e:e + 4] != b"PE\0\0":
+                    fail("MPD-NOT-PE", "build/" + n, 0,
+                         "no PE header at 0x%x (LE = wrong format)" % e)
+
+# --- rule 12: the miniport is not linked as a VxD -----------------------
+for i, line in enumerate(read("tools/build_win9x.sh"), 1):
+    if re.search(r"format\s+windows\s+vxd", line) and "vscsi9x" in line:
+        fail("MPD-VXD-FORMAT", "tools/build_win9x.sh", i, line)
+
+# --- rule 13: the miniport entry keeps its undecorated name ------------
+rel = "win9x/scsi/vscsi9x.c"
+src9x = "\n".join(read(rel))
+if src9x and '#pragma aux DriverEntry "_*"' not in src9x:
+    problems.append("MPD-ENTRY-NAME: %s: DriverEntry must keep "
+                    '#pragma aux DriverEntry "_*": a __stdcall symbol is '
+                    "_DriverEntry@8 and wlink directives cannot name a symbol "
+                    "that contains '@'" % rel)
+
+# --- rule 14: the import module name is corrected after the link -------
+if src9x and "mpdpost.py" not in "\n".join(read("tools/build_win9x.sh")):
+    problems.append("MPD-IMPORT-NAME: tools/build_win9x.sh: wlink writes the "
+                    "import module as SCSIPORT.dll (it renames the DDK library "
+                    "member); run tools/mpdpost.py after the link")
 
 for w in warnings:
     print("warning: " + w)
