@@ -40,6 +40,15 @@ DEFAULT_KEY = "K4HVD-Q9TJ9-6CRX9-C9G68-RQ2D3"   # Win98 SE retail
 KEY = os.environ.get("WIN9X_KEY", DEFAULT_KEY)
 ISO = os.environ.get("WIN9X_ISO", ISO_98)
 
+# The installed base image, kept in git-lfs: an unattended 98 SE install takes
+# the better part of an hour under TCG (and needs the ISO plus a product key),
+# while the image is 700 MB of mostly-free FAT and compresses to a fraction of
+# that.  So the rig does not install a machine twice: a fresh one is unpacked
+# from this file, and everything a test does afterwards is expected to be
+# undone by simply putting the base image back (tests/win9x_deploy.py never
+# writes to it - it always works on build/win9x.img).
+BASEIMG = os.path.join(ROOT, "images", "win98se-base.img.xz")
+
 
 def mtool(cmd, *args, check=True):
     exe = os.path.join(MTOOLS, cmd)
@@ -62,8 +71,37 @@ def write_mbr_code(disk):
         f.write(code[:446])
 
 
+def restore_base():
+    """Unpack the installed base image into build/win9x.img if it is missing."""
+    if os.path.exists(DISK):
+        return DISK
+    if not os.path.exists(BASEIMG):
+        return None
+    print(f"[win9x] unpacking {BASEIMG} -> {DISK}")
+    with open(DISK, "wb") as out:
+        subprocess.run(["xz", "-dc", BASEIMG], stdout=out, check=True)
+    return DISK
+
+
+def snapshot_base():
+    """Compress the installed disk into the lfs-tracked base image."""
+    os.makedirs(os.path.dirname(BASEIMG), exist_ok=True)
+    tmp = BASEIMG + ".new"
+    with open(tmp, "wb") as out:
+        subprocess.run(["xz", "-T0", "-6", "-c", DISK], stdout=out, check=True)
+    os.replace(tmp, BASEIMG)
+    subprocess.run(["git", "-C", ROOT, "lfs", "track", "--force",
+                    "--filename", os.path.relpath(BASEIMG, ROOT)], check=False)
+    print(f"[win9x] snapshot: {BASEIMG} "
+          f"({os.path.getsize(BASEIMG)} bytes)")
+    return BASEIMG
+
+
 def build_disk():
     """MBR with one active FAT16 partition, formatted on the host."""
+    if os.path.exists(DISK):
+        return DISK
+    restore_base()
     if os.path.exists(DISK):
         return DISK
     size = DISK_MB * 1024 * 1024
@@ -73,14 +111,23 @@ def build_disk():
         f.seek(0x1BE)
         start = PART_LBA
         count = size // 512 - PART_LBA
-        # bootable, CHS start 0/1/1, type 0x06 (FAT16), CHS end 1023/254/63
-        f.write(bytes([0x80, 0x01, 0x01, 0x00, 0x06, 0xFE, 0x3F, 0xFF]) +
+        # bootable, CHS start 0/1/1, type 0x06 (FAT16), CHS end 1023/15/63
+        # (15 heads: the geometry is the one the BIOS reports, see the BPB note
+        # below - 98's boot sector loads itself with CHS computed from the BPB,
+        # so a BPB that disagrees with the BIOS ends in "Disk I/O error")
+        f.write(bytes([0x80, 0x01, 0x01, 0x00, 0x06, 0x0F, 0xFF, 0xFF]) +
                 struct.pack("<II", start, count))
         f.seek(510)
         f.write(b"\x55\xaa")
     write_mbr_code(DISK)
+    # 16 heads x 63 sectors: that is the geometry QEMU's BIOS reports for a
+    # disk this size, and Win98's boot sector reads the BPB to work out where
+    # IO.SYS is - with 255 heads it computes the wrong CHS and the machine
+    # stops at "Disk I/O error / Replace the disk, and then press any key".
+    # (The FAT itself does not depend on the geometry, so a disk formatted with
+    # different values can be repaired in place by fixing these two BPB words.)
     mtool("mformat", "-i", f"{DISK}@@{PART_LBA*512}",
-          "-T", str(size // 512 - PART_LBA), "-h", "255", "-s", "63", "::")
+          "-T", str(size // 512 - PART_LBA), "-h", "16", "-s", "63", "::")
     return DISK
 
 
@@ -174,6 +221,12 @@ def main():
     ap.add_argument("--start", action="store_true")
     ap.add_argument("--resume", action="store_true",
                     help="boot the installed disk (setup's GUI phase) instead of the installer floppy")
+    ap.add_argument("--snapshot", action="store_true",
+                    help="compress build/win9x.img into the lfs-tracked base "
+                         "image (do this with the VM stopped, before any test "
+                         "touches the install)")
+    ap.add_argument("--restore-base", action="store_true",
+                    help="unpack the base image into build/win9x.img")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--shot")
     ap.add_argument("--key")
@@ -181,6 +234,11 @@ def main():
                     help="send the keys setup waits for (EULA: tab, space, alt-n)")
     args = ap.parse_args()
     os.makedirs(BUILD, exist_ok=True)
+    if args.snapshot:
+        snapshot_base()
+        return 0
+    if args.restore_base:
+        return 0 if restore_base() else 1
     if args.start or args.resume:
         return start(args)
     if args.stop:

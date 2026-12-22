@@ -182,6 +182,18 @@ if src9x and "mpdpost.py" not in "\n".join(read("tools/build_win9x.sh")):
                     "import module as SCSIPORT.dll (it renames the DDK library "
                     "member); run tools/mpdpost.py after the link")
 
+# --- rule 15: the installed 9x base image goes through git-lfs ---------
+try:
+    attrs = subprocess.run(
+        ["git", "-C", ROOT, "check-attr", "filter", "--",
+         "images/win98se-base.img.xz"], capture_output=True, text=True).stdout
+except OSError:
+    attrs = ""
+if "lfs" not in attrs:
+    problems.append("BASE-IMAGE-LFS: images/win98se-base.img.xz must be a "
+                    "git-lfs path (.gitattributes): it is 700 MB of FAT, and "
+                    "a raw blob would live in every clone forever")
+
 for w in warnings:
     print("warning: " + w)
 for p in problems:

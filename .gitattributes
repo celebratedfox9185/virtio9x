@@ -1,0 +1,11 @@
+# The installed Windows 98 SE test machine, as tests/win9x_install.py leaves it
+# after an unattended setup.  Installing it takes the better part of an hour
+# under TCG and needs the retail ISO plus a product key, so the result is kept
+# in the repository instead of being rebuilt: the rig unpacks this into
+# build/win9x.img (tests/win9x_install.py --restore-base, which --start/--resume
+# do on their own when the disk is missing), every test works on that copy, and
+# a clean machine is one file-restore away.
+#
+# 700 MB of mostly-free FAT, so it is stored compressed (xz) and through
+# git-lfs - the working tree holds the ~100 MB .xz, not the 700 MB image.
+images/win98se-base.img.xz filter=lfs diff=lfs merge=lfs -text
