@@ -83,9 +83,16 @@ def make_scsi_disk(path, mb=16):
         f.write("virtio9x: this file is on a virtio-scsi disk\r\n")
     dh.make_disk_image(path, mb * 1024 * 1024 // 512,
                        copies=[(hello, "HELLO.TXT")])
-    # its partition is the test payload, not a boot volume: clear the active
-    # flag so SeaBIOS does not try to boot it ahead of the installed C:
+    # The disk is a test payload, not a boot volume, and that has to be said in
+    # a way SeaBIOS *understands*: it tries every hard disk it finds, and a
+    # plain data disk has no boot code at all (zeros), which it executes - the
+    # machine runs away through memory and never reaches the real C: (this cost
+    # an hour of debugging: "Booting from Hard Disk..." and then nothing, with
+    # the CPU spinning in real mode in the boot sector).  `int 18h` is the BIOS
+    # "this disk cannot boot, try the next device" call, so the partition flag
+    # is cleared *and* that is the boot code.
     with open(path, "r+b") as f:
+        f.write(b"\xcd\x18\xf4")        # int 18h; hlt
         f.seek(0x1BE)
         f.write(b"\x00")
     print("[win9x_deploy] built %s (%d MB, MBR + Fat16 + HELLO.TXT)"
@@ -201,7 +208,35 @@ def stop(args):
     return 0
 
 
+def multisz(strings):
+    """A REGEDIT4 hex(7) blob: UTF-16LE, NUL separated, double NUL at the end."""
+    body = "".join("".join("%02x," % b for b in s.encode("utf-16-le")) + "00,00,"
+                   for s in strings) + "00,00,"
+    return "hex(7):" + body.rstrip(",")
+
+
 def regfile(path, mpd, instance, cls=CLASS):
+    """The device node for the miniport, as a .REG REGEDIT4 can import.
+
+    Two halves, and both are needed (this is what an INF's CopyFiles/AddReg and
+    SetupX do together):
+
+      * the port driver values - DevLoader=*IOS and PortDriver=<the .MPD> - are
+        what makes IOS load the file at boot;
+      * the *identity* values (HardwareID/CompatibleIDs/ClassGUID/DeviceDesc)
+        are what CONFIGMG matches a detected PCI function against.  Without
+        them the node is an orphan: IOS never hears about the device, and the
+        driver is simply not loaded (the first attempt here looked exactly like
+        that - the values landed in the hive, the machine booted, and COM1
+        stayed empty).
+
+    A handful of hardware ids is listed, most specific first, because Windows
+    reports them as a list and matches any of them.
+    """
+    hwids = ["PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00",
+             "PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4",
+             "PCI\\VEN_1AF4&DEV_1004",
+             "PCI\\CC_010000"]
     text = (
         "REGEDIT4\r\n"
         "\r\n"
@@ -210,7 +245,13 @@ def regfile(path, mpd, instance, cls=CLASS):
         '"DevLoader"="*IOS"\r\n'
         f'"PortDriver"="{mpd}"\r\n'
         '"DriverDesc"="virtio9x storage miniport"\r\n'
+        '"DeviceDesc"="virtio-scsi controller (virtio9x)"\r\n'
         '"Mfg"="virtio9x"\r\n'
+        f'"Class"="{cls}"\r\n'
+        '"ClassGUID"="{4D36E97B-E325-11CE-BFC1-08002BE10318}"\r\n'
+        f'"HardwareID"={multisz(hwids)}\r\n'
+        f'"CompatibleIDs"={multisz(hwids)}\r\n'
+        '"ConfigFlags"=dword:00000000\r\n'
         '"DontLoadIfConflict"="Y"\r\n')
     open(path, "w", newline="").write(text)
     return text
@@ -237,20 +278,36 @@ def install(args):
 
 
 def start(args):
+    # The 9x disk is the *only* bootable device: with a virtio-scsi disk
+    # attached, SeaBIOS picks the virtio hard disk as its first HDD (virtio is
+    # enumerated before IDE) and runs its - empty - boot sector, which is a
+    # hang that looks like a broken install.  bootindex=1 on the IDE disk and a
+    # high one on the test disk settle the order.
     cmd = ["qemu-system-i386", "-M", "pc", "-m", "128", "-cpu", "pentium",
            "-display", "none",
            "-serial", "file:" + SERIAL,
            "-qmp", "unix:" + QMP + ",server,nowait",
            "-monitor", "unix:" + wi.MON + ",server,nowait",
-           "-drive", f"file={DISK},format=raw,if=ide,index=0,media=disk"]
+           "-drive", f"id=hd0,file={DISK},format=raw,if=none",
+           "-device", "ide-hd,drive=hd0,bootindex=1"]
     for i, path in enumerate(args.virtio_scsi or []):
         if not os.path.exists(path):
             make_scsi_disk(path)
         cmd += ["-device", "virtio-scsi-pci,id=vs%02d" % i,
                 "-drive", "id=vd%02d,file=%s,format=raw,if=none" % (i, path),
-                "-device", "scsi-hd,drive=vd%02d" % i]
+                "-device", "scsi-hd,drive=vd%02d,bootindex=%d" % (i, 20 + i)]
     for extra in args.extra or []:
         cmd += extra.split()
+    # A virtio disk may *not* be attached at boot: SeaBIOS boots every hard
+    # disk it finds, and its attempt at this one hangs before the boot sector
+    # is ever reached ("Booting from Hard Disk..." and then nothing, the CPU
+    # spinning in SeaBIOS).  So the disk is attached to QEMU as an unattached
+    # drive and the controller and the disk are added over QMP once the
+    # firmware is done - the same thing the DOS rig does with virtio-blk.
+    for i, path in enumerate(args.hotplug_scsi or []):
+        if not os.path.exists(path):
+            make_scsi_disk(path)
+        cmd += ["-drive", "id=vh%02d,file=%s,format=raw,if=none" % (i, path)]
     cmd += ["-boot", "c"]
     for p in (QMP, wi.MON):
         if os.path.exists(p):
@@ -261,6 +318,14 @@ def start(args):
     open(os.path.join(BUILD, "win9x.pid"), "w").write(str(p.pid))
     print("[win9x_deploy] started pid %d" % p.pid)
     print("               " + " ".join(cmd))
+    for i, _ in enumerate(args.hotplug_scsi or []):
+        time.sleep(args.hotplug_delay)
+        print("[win9x_deploy] hot-plugging the virtio-scsi controller + disk")
+        print(qmp('{"execute":"device_add","arguments":{"driver":'
+                  '"virtio-scsi-pci","id":"vsh%02d"}}' % i))
+        time.sleep(2)
+        print(qmp('{"execute":"device_add","arguments":{"driver":'
+                  '"scsi-hd","drive":"vh%02d","id":"vhd%02d"}}' % (i, i)))
     return 0
 
 
@@ -338,6 +403,12 @@ def main():
                     help="with --geometry: correct it in place (the FAT does "
                          "not depend on the geometry, but 98's boot sector "
                          "stops at 'Disk I/O error' when it disagrees)")
+    ap.add_argument("--hotplug-scsi", action="append", metavar="IMG",
+                    help="attach this disk as a virtio-scsi controller + disk "
+                         "*after* the firmware has booted (SeaBIOS hangs trying "
+                         "to boot a virtio disk attached at start-up)")
+    ap.add_argument("--hotplug-delay", type=int, default=8,
+                    help="seconds to wait before the hot-plug (default 8)")
     ap.add_argument("--extra", action="append", metavar="ARGS",
                     help="extra qemu arguments")
     ap.add_argument("--serial", action="store_true",

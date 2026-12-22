@@ -169,10 +169,18 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
   `win98ddk.exe` self-extractor: `inc/{miniport,scsi,scsiport,srb,ndis,
   ntddscsi}.h`, `lib/scsiport.lib`).  It is not redistributable, so it lives
   outside this tree; the build takes `DDKROOT`.
-* Not done yet: the driver actually loaded by IOS on the VM and doing I/O (the
-  install loop is written but not yet confirmed), `vblk9x.mpd`, `vrng9x.vxd`
-  (the entropy device needs no imports at all, so it stays an LE VxD built
-  with wlink), and the 9x NDIS miniport for virtio-net.
+* **The deploy is one step from working**: the .MPD is in
+  `WINDOWS\SYSTEM\IOSUBSYS`, the registry node is in the hive with the port
+  driver values *and* the matching identity values (`HardwareID` etc.), the
+  machine boots with a hot-plugged virtio-scsi controller - and COM1 stays
+  empty, i.e. IOS still does not load the miniport.  What a hand-written class
+  node lacks is the device instance link that SetupX creates when the driver is
+  installed from the INF; the next step is one install through Device Manager
+  with `win9x/scsi/vscsi9x.inf` plus a diff of `SYSTEM.DAT` before and after,
+  which says exactly which keys to add (see `docs/win9x-plan.md`).
+* Not done yet: `vblk9x.mpd`, `vrng9x.vxd` (the entropy device needs no imports
+  at all, so it stays an LE VxD built with wlink), and the 9x NDIS miniport for
+  virtio-net.
 * Test rig: `tests/win9x_install.py` (host-partitioned 700 MB image + an
   unattended `MSBATCH.INF`, driven over QMP).  Win98 SE install works; the
   Windows ME ISO on archive.org advertises a product key that its own setup

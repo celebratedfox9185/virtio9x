@@ -52,7 +52,11 @@ BASEIMG = os.path.join(ROOT, "images", "win98se-base.img.xz")
 
 def mtool(cmd, *args, check=True):
     exe = os.path.join(MTOOLS, cmd)
-    r = subprocess.run([exe, *args], capture_output=True, text=True)
+    # stdin must not be inherited: mtools asks questions on it (mmd on a
+    # directory that already exists is one) and the rig then waits for input
+    # that never comes - a hang that looks like a stuck VM
+    r = subprocess.run([exe, *args], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=120)
     if check and r.returncode != 0:
         sys.stderr.write(f"{cmd}: {r.stdout}\n{r.stderr}\n")
         raise SystemExit(1)

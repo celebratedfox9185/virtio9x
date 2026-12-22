@@ -159,11 +159,48 @@ tries to track the image outside lfs.
 hardware id), which is how the device node and its instance number can be
 found without a display.
 
+## Where the deploy stands (2026-12-23)
+
+The machine installs, boots and shuts down, `vscsi9x.mpd` is in
+`WINDOWS\SYSTEM\IOSUBSYS` (next to `SCSIPORT.PDR`), and the registry node is
+in the hive with both halves of the recipe - `DevLoader=*IOS` /
+`PortDriver=VSCSI9X.MPD` and, because a node without them is an orphan, the
+identity values (`HardwareID`/`CompatibleIDs` as multi-strings of
+`PCI\VEN_1AF4&DEV_1004...`, `ClassGUID`, `DeviceDesc`, `Class`).  COM1 stays
+empty: **IOS still does not load the miniport**.
+
+What a hand written class node does not give is the *device instance link*, and
+that is what SetupX creates when the driver is installed from the INF: the
+Enum entry (with its `Driver` value pointing back at the class node) and
+the port driver's registration.  The next step is therefore to install the
+driver **once through the GUI** - Device Manager or Add New Hardware with
+`win9x/scsi/vscsi9x.inf` (the rig already drives the guest over QMP; the wizard
+needs a handful of clicks, which QMP's `input-send-event` can do) - and to
+snapshot `WINDOWS\SYSTEM.DAT` before and after (`tests/win9x_deploy.py --scan`
+copies it; the rig's `--ls`/mtools can pull it out).  A diff of the two hives
+says exactly which keys SetupX adds, and those can then go back into the
+deploy's `.REG`, making the whole loop headless again.
+
+Two things the first attempt taught, both now in the rig:
+
+* **A virtio disk must not be attached when the machine starts.**  SeaBIOS
+  boots every hard disk it finds and its attempt at that one hangs - inside
+  SeaBIOS, before the boot sector is even reached (`Booting from Hard Disk...`
+  and then a frozen screen, the CPU spinning in real mode; the memory at
+  0x7C00 still holds SeaBIOS code, so the MBR was never copied).  The fix is
+  the `device_add` hot-plug the DOS rig already uses for virtio-blk:
+  `--hotplug-scsi IMG` attaches the drive to QEMU as an unattached drive and
+  adds the controller and the disk over QMP once the firmware is done.
+* **The monitor wizard is back at every boot** (no monitor driver, so PnP
+  retries), and the "Welcome to Windows 98" window is there too: both have to
+  be dismissed with Esc before key-driven automation, which is what the
+  deploy's shutdown sequence does.
+
 ## What is next
 
-* confirm the install loop end to end: `vscsi9x.mpd` loaded by IOS on the
-  installed 98 SE VM, `VSCSI9X: found virtio-scsi at io ...` on COM1, and a
-  disk visible to 9x;
+* finish the deploy loop above, then confirm it end to end: `vscsi9x.mpd`
+  loaded by IOS, `VSCSI9X: found virtio-scsi at io ...` on COM1, and a disk
+  visible to 9x;
 * `vblk9x.mpd` (virtio-blk translated to SCSI CDBs, the way IDENT does ATA
   with IDE) - the same shape, mostly reuse;
 * `vrng9x.vxd` - the entropy device needs **no** imports at all (VMM services
