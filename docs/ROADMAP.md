@@ -14,7 +14,7 @@ devices are worth doing for **DOS** (FreeDOS / MS-DOS, 16-bit real mode) and
 | virtio transport (legacy 0.9.5 PCI, split virtqueue) | **done**, verified | 32-bit twin compiles (`win9x/common/virtio32.c`) |
 | virtio-blk | **done** (`VBLK.SYS`, DOS drive letter, partitions, BPB) | miniport model chosen, not linked yet |
 | virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | `vscsi9x.c` **compiles** against the real 98 DDK, link blocked (see `win9x-plan.md`) |
-| virtio-rng | front end verified; `.SYS` wrapper to write | `vrng9x.vxd` needs no imports - buildable today |
+| virtio-rng | **done** (`VRNG.SYS`, `VRNG$` character device) | `vrng9x.vxd` needs no imports - buildable today |
 | virtio-net | **done** (`VNET.SYS`, Crynwr packet driver, ARP round trip verified) | NDIS miniport not started |
 | tools | VPROBE, VDIR, VMAP, VNETINFO, SEROUT, I13TST | - |
 | test rigs | headless QEMU + FreeDOS floppy builder, 86Box as conformance target | Win98 SE unattended install in QEMU (running) |
@@ -60,7 +60,7 @@ Legend: **S** = days, **M** = one to two weeks, **L** = a month,
 
 | Item | Why | Effort |
 |---|---|---|
-| `VRNG.SYS` (DOS character device `VIRTIORNG$` + `RNG.COM`) | the last of the three devices the pack promised, front end already verified | S |
+| ~~`VRNG.SYS` (DOS character device `VRNG$` + `RNGTEST`)~~ **done** | the last of the three devices the pack promised; read through DOS in the suite (`RNGRESULT ok=1`) | - |
 | 9x `vscsi9x.mpd` link + install + first I/O | unlocks **all** of 9x storage, and with it CD-ROM (`CDTSD`), 32-bit disk access and real-mode-free operation | M |
 | 9x `vblk9x.mpd` (virtio-blk translated to SCSI CDBs, the way RDC's IDENT does ATA) | so `-device virtio-blk` also works on 9x, not only virtio-scsi | M (mostly reuse) |
 | `vrng9x.vxd` | needs no imports; also the template for every later 9x VxD | S |
