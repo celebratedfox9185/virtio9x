@@ -21,6 +21,13 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
   `C: cluster 4 bytes/sector 512 total 3570 free 3569 clusters` (one file on
   the SCSI disk).  Both drivers are built from `dos/blk/vblk_drv.c`: VBLK.SYS
   scans virtio-blk, VSCSI.SYS (`-DVSCSI_ONLY`) scans virtio-scsi.
+* **VRNG.SYS** (virtio-rng as the DOS character device `VRNG$`), read through
+  DOS: `RNGTEST` opens the device, reads 32 bytes and prints them -
+  `RNGDATA 845C5C0E...`, `RNGRESULT ok=1`.  Two things the DOS device model
+  forces: a character device is read **one byte at a time** and DOS asks for
+  a *non destructive read* (`cmd 5`) before each read, so the driver keeps one
+  byte of lookahead; and one virtio round trip per byte stalls after a dozen
+  bytes, so the driver fetches a 32-byte pool per device request.
 * **VBLK.SYS** (the DOS block device driver), end to end under FreeDOS 1.3:
   loads from CONFIG.SYS, brings the device up (reset, feature negotiation,
   queue PFN), parses the MBR (extended partitions included) or a
@@ -72,7 +79,9 @@ Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
 | `dos/common/vblk.c`, `vscsi.c`, `vrng.c` | the three device front ends |
 | `dos/common/drvhdr.asm` | DOS device header, strategy/interrupt stubs, INT 13h stub |
 | `dos/blk/vblk_drv.c` | VBLK.SYS: volumes, BPB handling, INT 13h |
-| `dos/tools/` | VPROBE (all three devices), VDIR (DOS view of the drive), VMAP (DPB/CDS dump), SEROUT, I13TST |
+| `dos/rng/` | VRNG.SYS: the `VRNG$` character device |
+| `dos/net/` | VNET.SYS: the Crynwr packet driver (INT 0x60), documented in `docs/net-dos.md` |
+| `dos/tools/` | VPROBE (all three devices), VDIR, VMAP, RNGTEST, VNETTEST, PKTTEST, SEROUT, I13TST |
 | `tests/dos_harness.py` | boot floppy builder + headless QEMU runner (COM1, QMP screenshots, hot-plug, `--disk-copy` to put files on the test disk) |
 | `tests/mon.py` | one-shot QEMU monitor command (registers/disassembly when something hangs) |
 | `tools/build_dos.sh` | OpenWatcom + nasm build: `probe`, `tools`, `drv`, `i13test`, `all` |

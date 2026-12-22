@@ -83,6 +83,13 @@ t_scsi() {
     expect scsi "VSCSI: virtio scsi driver" "free 3569 clusters" "SCSI" "E2E-DONE"
 }
 
+t_rng() {
+    run rng --role rng \
+        --file "$BUILD/vrng.sys" --file "$BUILD/rngtest.exe" --file "$BUILD/serout.exe" \
+        --device "vrng.sys" --autoexec "@$ROOT/tests/e2e_rng.txt"
+    expect rng "RNGDATA" "RNGRESULT ok=1"
+}
+
 t_vnet() {
     run vnet --hotplug-net --file "$BUILD/vnettest.exe" --run VNETTEST.EXE
     expect vnet "NETRESULT tx=1 rx=1"
@@ -108,7 +115,7 @@ if ! bash "$ROOT/tools/build_dos.sh" all > "$BUILD/ci-build.log" 2>&1; then
 fi
 grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
-wanted="${*:-probe blk scsi vnet pkt}"
+wanted="${*:-probe blk scsi rng vnet pkt}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

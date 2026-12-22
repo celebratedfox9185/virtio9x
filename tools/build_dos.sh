@@ -110,6 +110,13 @@ build_tools() {
             > "$BUILD/$t.link.log" 2>&1 || { cat "$BUILD/$t.link.log"; return 1; }
         ls -l "$BUILD/$t.exe"
     done
+    echo "  CC   dos/tools/rngtest.c"
+    $CC $CFLAGS -fo="$BUILD/rngtest.obj" "$ROOT/dos/tools/rngtest.c"
+    echo "  LINK rngtest.exe"
+    wlink system dos name "$BUILD/rngtest.exe" option map="$BUILD/rngtest.map" \
+        file "$BUILD/rngtest.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/rngtest.link.log" 2>&1 || { cat "$BUILD/rngtest.link.log"; return 1; }
+    ls -l "$BUILD/rngtest.exe"
     if [ -f "$ROOT/dos/tools/vnetinfo.c" ]; then
         echo "  CC   dos/tools/vnetinfo.c"
         $CC $CFLAGS -fo="$BUILD/vnetinfo.obj" "$ROOT/dos/tools/vnetinfo.c"
@@ -132,6 +139,31 @@ build_nettest() {
         file "$BUILD/asm16.obj" \
         > "$BUILD/vnettest.link.log" 2>&1 || { cat "$BUILD/vnettest.link.log"; return 1; }
     ls -l "$BUILD/vnettest.exe"
+}
+
+# VRNG.SYS - virtio-rng character device: the front end (dos/common/vrng.c)
+# plus the DOS wrapper (dos/rng/vrng_drv.c + vrng_hdr.asm)
+build_vrng() {
+    echo "  CC   dos/rng/vrng_drv.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vrng_drv.obj" "$ROOT/dos/rng/vrng_drv.c"
+    echo "  ASM  dos/rng/vrng_hdr.asm"
+    nasm -f obj -o "$BUILD/d_vrng_hdr.obj" "$ROOT/dos/rng/vrng_hdr.asm"
+    echo "  LINK vrng.sys"
+    local objs=""
+    for f in $sources_common; do
+        [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
+    done
+    wlink format raw bin \
+        order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
+        name "$BUILD/vrng.sys" \
+        option map="$BUILD/vrng.map", nodefaultlibs \
+        file "$BUILD/d_vrng_hdr.obj" \
+        file "$BUILD/d_asm16.obj" \
+        $objs \
+        file "$BUILD/d_vrng_drv.obj" \
+        > "$BUILD/vrng.link.log" 2>&1 || { cat "$BUILD/vrng.link.log"; return 1; }
+    check_image_size "$BUILD/vrng.sys"
+    ls -l "$BUILD/vrng.sys"
 }
 
 # VNET.SYS - virtio-net packet driver: the front end (dos/common/vnet.c)
@@ -236,6 +268,10 @@ vscsi)
     build_resident_objs
     build_driver vscsi -DVSCSI_ONLY
     ;;
+vrng)
+    build_resident_objs
+    build_vrng
+    ;;
 vnet)
     build_resident_objs
     build_vnet
@@ -258,6 +294,7 @@ all)
     build_resident_objs
     build_driver vblk
     build_driver vscsi -DVSCSI_ONLY
+    build_vrng
     ;;
 *)
     echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test|nettest]"; exit 2;;
