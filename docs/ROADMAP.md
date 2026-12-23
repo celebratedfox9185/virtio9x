@@ -5,6 +5,11 @@ what exists, what the constraints are, and in which order the remaining virtio
 devices are worth doing for **DOS** (FreeDOS / MS-DOS, 16-bit real mode) and
 **Windows 95/98/Me** (32-bit VxD / `.MPD`).
 
+Per-driver status in one page: `README.md`.  How to build, boot and debug
+everything (tools, media, the installed 98 SE image, the QMP tricks, the traps):
+`docs/RUNBOOK.md`.  What is verified right now, with the bugs behind it:
+`STATUS.md`, `docs/win9x-plan.md`.
+
 ---
 
 ## 1. Where the pack stands

@@ -1,0 +1,123 @@
+# virtio9x — virtio guest drivers for DOS and Windows 9x
+
+VirtIO device drivers for **FreeDOS / MS-DOS** (16-bit real mode) and
+**Windows 95 / 98 / Me** (32-bit VxD / SCSI miniport): virtio-blk,
+virtio-scsi, virtio-rng (and virtio-net on the DOS side, with the 9x side to
+come).  The interesting case is the one that has no other driver: on a modern
+chipset (q35) DOS and 9x lose every legacy path they used to rely on — no PIIX
+IDE, no ISA DMA, interrupt routing often left unprogrammed — and these drivers
+are what puts the functionality back.
+
+Four rules shape everything here:
+
+1. **Block device underneath beats filesystem driver.**  Whatever produces
+   bytes (a real disk, a host directory) is presented as *sectors*: DOS's own
+   FAT driver and 9x's `DISKTSD`/`IOS` then give drive letters, `DIR`, `FORMAT`
+   and long file names for free, and one piece of code serves both systems.
+2. **Polled I/O.**  No interrupts, no ISRs, no `EMM386` interaction: every
+   request completes before the entry point returns.  It works on machines
+   whose PCI interrupt router was never programmed.
+3. **One core, two modes.**  The virtio core exists twice — 16-bit real mode
+   (`dos/common/`) and 32-bit flat (`win9x/common/`) — with the same structure,
+   the same request formats and the same bug list (`docs/86box-virtio-bugs.md`).
+4. **Test headless.**  FreeDOS boots from a generated floppy, Windows 98 SE
+   boots an installed image; results come back on COM1 and screenshots over
+   QMP, so nothing needs a display (20 runs per change are affordable).
+
+## Status
+
+Legend: **done** = verified on a real boot with a real device · **builds** =
+compiled and/or linked, not yet verified end to end · **not started**.
+
+| Driver | DOS (FreeDOS, MS-DOS) | Windows 95/98/Me |
+|---|---|---|
+| virtio transport (legacy 0.9.5 PCI, split virtqueue) | **done** — `VPROBE`: `RESULT blk=1 scsi=1 rng=1` | **builds** — `win9x/common/virtio32.c` + `io32.asm`, used by the miniport |
+| **virtio-blk** | **done** — `VBLK.SYS`: drive letter, MBR + extended partitions, BPB; through DOS `DIR C:\`, `AH=36h`, file sizes and free clusters all correct | **not started** — `vblk9x.mpd`, i.e. virtio-blk translated to SCSI CDBs the way RDC's IDENT does ATA (mostly reuse of `vscsi9x.c`) |
+| **virtio-scsi** | **done** — `VSCSI.SYS`: targets 0-7, partition table + BPB, same end-to-end test as blk | **builds, installed, not loaded yet** — `win9x/scsi/vscsi9x.c` links into `vscsi9x.mpd` (a PE32, the format a 9x storage driver really is — see `docs/win9x-plan.md`), `vscsi9x.inf` and the headless deploy rig are done; IOS does not pick the port driver up from a hand-written registry node yet |
+| **virtio-rng** | **done** — `VRNG.SYS`, the `VRNG$` character device; `RNGTEST` reads bytes through DOS | **not started** — `vrng9x.vxd`: the only 9x device that needs **no** imports at all (VMM services only), so it is an ordinary LE VxD buildable with wlink today |
+| **virtio-net** | **done** — `VNET.SYS`, a Crynwr packet driver on `INT 0x60`; an ARP request through it is answered and delivered (`PKTRESULT info=1 mac=1 send=1 rx=1`), then `VNTTEST` does the same through both queues | **not started** — an NDIS 4 miniport; the DDK's `ndis.h` and samples are unpacked, design notes in `docs/net-dos.md` |
+| INT 13h hook (`VBLK.SYS /I13`, option ROM) | **broken** — the hook hangs the guest (open issue 1 in `STATUS.md`); `I13TST` exists to chase it | same code, so same state |
+| virtio-serial / virtio-console | **not started** — `VIRTCON$` character device, effort S | **not started** — VxD with the same INT 2Fh API, S-M |
+| virtio-input (absolute mouse, `INT 33h`) | **not started** — S-M | **not started** — or keep PS/2 and only fix DOS, M |
+| virtio-gpu, 2D only | **not started** — present as VESA/VBE from our own INT 10h handler, M | **not started** — DIB-engine display driver (VBEMP as reference), L |
+| virtio-9p / virtio-fs + FAT synthesis layer | **not started** — host directory as a drive letter with VFAT long names, L (RO), XL (RW) | free once the miniport loads, since it is *still just a disk* |
+| virtio-balloon, virtio-snd, virtio-vsock, virtio-gpu/3D | see the reality check in `docs/ROADMAP.md` (balloon: low value; snd: the SB emulation is the work; vsock: host side may not be available here; 3D: a research project) | — |
+
+Tools and rigs, all working: `VPROBE`, `VDIR`, `VMAP`, `RNGTEST`, `VNETTEST`,
+`PKTTEST`, `SEROUT`, `I13TST` (DOS); `tests/run_all.sh` (six DOS boots),
+`tests/win9x_check.sh` (9x build + image check, runs in CI without the DDK),
+`tests/win9x_install.py` + `tests/win9x_deploy.py` (the 9x machine and the
+driver deploy, both over QMP, both headless).
+
+Known limits and open items are listed in `STATUS.md` (driver by driver) and
+`docs/ROADMAP.md` (what is worth building next, with effort estimates).
+Highlights: the INT 13h hook, the 64K segment ceiling for DOS drivers, the
+SeaBIOS/virtio-disk interaction (the DOS rig hot-plugs the disk for it), and
+the 9x deploy step above.
+
+## Quick start
+
+```sh
+# prerequisites: OpenWatcom, nasm, QEMU, python3, mtools, FreeDOS 1.3 floppy
+tools/ci_deps.sh                 # fetches them into ~/tools and ~/dl (no root)
+export PATH=$HOME/tools/ow/binl:$PATH
+export FD_BOOT=~/dl/fd/144m/x86BOOT.img MTOOLS_DIR=~/tools/sysroot/usr/bin
+
+# DOS: build everything and run the whole test suite (six QEMU boots)
+tools/build_dos.sh all
+tests/run_all.sh                       # or: tests/run_all.sh probe blk
+
+# Windows 9x: build the miniport (needs the closed 98 DDK, see below)
+DDKROOT=~/ddk/win98ddk tools/build_win9x.sh scsi
+tests/win9x_check.sh                   # build + check the PE that came out
+
+# Windows 9x machine: unpack the installed base image, then run the deploy
+tests/win9x_install.py --restore-base  # images/win98se-base.img.xz (git-lfs)
+tests/win9x_deploy.py --install build/vscsi9x.mpd
+tests/win9x_deploy.py --start --hotplug-scsi build/scsi9x.img
+```
+
+Two things are deliberately *not* in this tree, because they are not
+redistributable: the **Windows 98 DDK** (headers + `scsiport.lib`; point
+`DDKROOT` at an unpacked copy) and the **Windows 98 SE ISO** (needed only to
+build a new machine image).  The installed machine itself *is* in the tree, as
+an xz-compressed git-lfs file, so nobody has to install 98 SE twice.
+`docs/RUNBOOK.md` has every environment variable, path and troubleshooting
+note, and is the page to read before a test run.
+
+## Layout
+
+| Path | What is there |
+|---|---|
+| `dos/common/` | the 16-bit core: port I/O and DOS calls (`asm16.asm`), PCI (`pci16.c`), virtqueue (`vq.c`), device discovery (`vdev.c`), the blk / scsi / rng / net front ends |
+| `dos/blk/`, `dos/net/`, `dos/rng/` | the `.SYS` drivers: block device (`VBLK.SYS`/`VSCSI.SYS` from one source), `VNET.SYS` packet driver, `VRNG$` character device |
+| `dos/tools/` | the DOS-side test programs |
+| `win9x/common/` | the 32-bit core (`virtio32.c`) and the port I/O helpers (`io32.asm`) |
+| `win9x/scsi/` | the SCSIPORT miniport (`vscsi9x.c`) and its `.INF` |
+| `win9x/inc/`, `win9x/test/` | 32-bit headers, a minimal VxD used while bringing the toolchain up |
+| `tests/` | the DOS harness and suite, the 9x machine rig, deploy rig and checks |
+| `tools/` | build scripts, CI dependency fetch, the pitfall linter, PE/mpd inspection tools |
+| `docs/` | plan, roadmap, runbook, the DOS packet driver notes, 86Box findings |
+| `images/` | the installed Windows 98 SE base image (git-lfs) |
+
+## Docs
+
+| File | Read it for |
+|---|---|
+| `docs/RUNBOOK.md` | how to build, install, boot and debug everything — prerequisites, environment variables, the 98 SE image, the QMP tricks, troubleshooting |
+| `STATUS.md` | what is verified right now, per driver, with the bugs found on the way |
+| `docs/ROADMAP.md` | where the pack stands and what is worth building next (tiers 0-3, effort, q35 story) |
+| `docs/win9x-plan.md` | the 9x side in detail: what a 9x storage driver really is, the link recipe, the install, the deploy state |
+| `docs/net-dos.md` | the virtio-net front end, the packet driver API, and the 9x NDIS design |
+| `docs/86box-virtio-bugs.md` | bugs found in the 86Box virtio device family (the second implementation to test against) |
+
+## CI
+
+`.forgejo/workflows/ci.yml` runs three jobs on every push and pull request:
+`dos-tests` (build + `tests/run_all.sh`, with the COM1 logs attached),
+`sast` (the project's own pitfall linter, cppcheck, shellcheck, a secret scan)
+and `win9x-build` (the 9x build and image check — it links against
+`tests/win9x_scsiport_stubs.asm` because public CI cannot have the closed DDK,
+and still fails if the miniport is linked in the wrong format or its entry
+point loses its name).  `tools/check_pitfalls.py` is where every rule that
+came out of a real bug lives, each with the reason it exists.

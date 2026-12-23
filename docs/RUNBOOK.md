@@ -1,0 +1,180 @@
+# Runbook — building, booting and debugging virtio9x
+
+Everything in this file is what a test run actually needs: the tools and media,
+the environment variables, the exact commands, and the traps that cost time
+(the FAT geometry, the SeaBIOS/virtio disk, mtools waiting on stdin, a hard
+kill of a running 9x).  Read this before running anything for the first time;
+`README.md` has the status of each driver and `docs/ROADMAP.md` the plan.
+
+---
+
+## 1. What you need
+
+| Thing | Where it goes | How to get it |
+|---|---|---|
+| OpenWatcom v2 (`wcc`, `wcc386`, `wlink`, `dumppe`/`dobj`) | `~/tools/ow` (`WATCOM`), `~/tools/ow/binl` on `PATH` | `tools/ci_deps.sh` (GitHub release snapshot) |
+| nasm | system | `apt-get install nasm` (or any build) |
+| QEMU (`qemu-system-i386`) | system | `apt-get install qemu-system-x86` |
+| python3 (+ Pillow for the screenshot helpers) | system | — |
+| mtools (`mcopy`, `mdir`, `mformat`, …) | `~/tools/sysroot/usr/bin` (`MTOOLS_DIR`), or system | `tools/ci_deps.sh` (`.deb` unpacked with `dpkg-deb -x`, no root) |
+| FreeDOS 1.3 floppy edition (`x86BOOT.img`) | `~/dl/fd/144m/x86BOOT.img` (`FD_BOOT`) | `tools/ci_deps.sh` |
+| **Windows 98 DDK** (headers + `scsiport.lib`) | e.g. `~/ddk/win98ddk` (`DDKROOT`), *not in this tree* | the retail "Windows 98 DDK" CD/self-extractor; it is not redistributable |
+| **Windows 98 SE ISO** | `~/dl/win98se.iso` (`WIN9X_ISO`), *not in this tree* | archive.org; product key `K4HVD-Q9TJ9-6CRX9-C9G68-RQ2D3` (`WIN9X_KEY`) |
+| **Windows 98 SE machine image** | `images/win98se-base.img.xz` (git-lfs) → `build/win9x.img` | already in the repository: `tests/win9x_install.py --restore-base` |
+| 86Box (for the conformance runs) | separate checkout | `docs/86box-virtio-bugs.md` |
+
+```sh
+bash tools/ci_deps.sh             # everything public, idempotent
+bash tools/ci_deps.sh check       # only reports what is missing
+export WATCOM=$HOME/tools/ow PATH=$HOME/tools/ow/binl:$PATH INCLUDE=$HOME/tools/ow/h
+export FD_BOOT=$HOME/dl/fd/144m/x86BOOT.img MTOOLS_DIR=$HOME/tools/sysroot/usr/bin
+export DDKROOT=$HOME/ddk/win98ddk          # only for the 9x drivers
+```
+
+`git lfs` is needed only when the 98 SE image is fetched (a fresh clone).
+
+---
+
+## 2. DOS side (16-bit, FreeDOS/MS-DOS)
+
+```sh
+tools/build_dos.sh all            # or: probe | tools | drv | i13test
+tests/run_all.sh                  # all six tests: probe blk scsi rng vnet pkt
+tests/run_all.sh probe scsi       # a subset
+```
+
+* `tools/build_dos.sh` emits `build/{vprobe,vdir,vmap,rngtest,vnettest,pkttest,serout}.exe`,
+  `build/{vblk,vscsi,vrng,vnet}.sys` and prints each image's size and the
+  headroom against the 64K ceiling (a `.SYS` over 64K is silently truncated by
+  DOS, and `tools/check_pitfalls.py` fails the build if one shows up).
+* Each test builds a FreeDOS boot floppy with the driver and program it needs
+  and runs it headless; the COM1 log lands in `build/ci-<test>.log`, the console
+  output in `build/ci-<test>.out`.
+* The harness (`tests/dos_harness.py`) takes `--role blk|scsi|rng|net`,
+  `--file build/x:NAME`, `--device "vblk.sys DEBUG"` (a CONFIG.SYS line),
+  `--autoexec @tests/e2e_blk.txt`, `--disk-copy host:NAME`, `--hotplug-blk`,
+  `--hotplug-scsi`, `--hotplug-net`, `--serial FILE`, `--timeout N`, `--qmp PATH`.
+* A virtio *disk* is hot-plugged on purpose (`--hotplug-blk`, `--hotplug-scsi`):
+  SeaBIOS claims every virtio-blk it finds and our driver's reset then kills
+  SeaBIOS's queue.  The firmware never sees the hot-plugged disk.
+* `tests/mon.py` is a one-shot QEMU monitor command (registers, disassembly)
+  for when a guest hangs.
+* Environment overrides: `FD_BOOT`, `MTOOLS_DIR`, `TIMEOUT`, `QEMU`.
+
+## 3. Windows 9x side (32-bit)
+
+### Build and check
+
+```sh
+DDKROOT=~/ddk/win98ddk bash tools/build_win9x.sh scsi   # -> build/vscsi9x.mpd
+bash tests/win9x_check.sh                               # build + verify the PE
+bash tests/win9x_check.sh --no-build                    # verify what is there
+```
+
+`tools/build_win9x.sh` compiles with `wcc386 -ecd -s` (the DDK's `__stdcall`
+convention; nothing else links against `scsiport.lib`), links with
+`format windows nt` (a 9x storage driver is a **PE**, not an LE VxD — see
+`docs/win9x-plan.md`), and finishes with `tools/mpdpost.py`, which gates the
+image and fixes the import module name wlink writes.  Without a DDK,
+`tests/win9x_check.sh` links against `tests/win9x_scsiport_stubs.asm` instead
+and still checks the PE — that is what CI does.
+`python3 tools/dumppe.py build/vscsi9x.mpd` prints what a loader (and a
+reviewer) cares about.
+
+### The 98 SE machine
+
+The machine is *kept*, not rebuilt: `images/win98se-base.img.xz` (218 MB, in
+git-lfs) is a fully installed Windows 98 SE as setup left it, and every test
+works on a copy.
+
+```sh
+tests/win9x_install.py --restore-base      # images/…xz -> build/win9x.img
+tests/win9x_install.py --snapshot          # build/win9x.img -> images/…xz (lfs)
+tests/win9x_install.py --resume            # boot the installed disk (-boot c)
+tests/win9x_install.py --start             # boot the setup floppy (fresh install)
+tests/win9x_install.py --stop              # quit the VM (its own pid only)
+tests/win9x_install.py --shot out.png      # screendump of the console
+tests/win9x_install.py --key ret           # one keystroke
+tests/win9x_install.py --drive             # the keys the EULA page waits for
+```
+
+* `--start`/`--resume` unpack the base image automatically if
+  `build/win9x.img` is missing, so a fresh clone needs nothing else.
+* Installing from scratch takes ~1 hour of TCG and needs the ISO plus the
+  product key; it also needs a click sequence (`--drive` for the EULA, and
+  Esc for the dialogs listed in the troubleshooting table).  Only do it to
+  make a *new* base image, then `--snapshot` it.
+* The disk is an MBR with one FAT16 partition starting at LBA 63; mtools reads
+  it as `-i build/win9x.img@@32256`.  Never edit it while the VM is running,
+  and `--stop` before anything that writes.
+
+### Deploying a driver into the machine
+
+```sh
+tests/win9x_deploy.py --stop --shutdown-keys     # shut the guest down properly
+tests/win9x_deploy.py --geometry                 # BPB must be 16x63 (see below)
+tests/win9x_deploy.py --install build/vscsi9x.mpd   # IOSUBSYS + .REG + StartUp .BAT
+tests/win9x_deploy.py --make-disk build/scsi9x.img  # a 16 MB MBR+FAT16 test disk
+tests/win9x_deploy.py --start --hotplug-scsi build/scsi9x.img
+tests/win9x_deploy.py --serial --wait 180        # follow COM1 (the drivers log there)
+tests/win9x_deploy.py --scan                     # what the guest hive says (pulls SYSTEM.DAT)
+```
+
+`--install` copies the `.MPD` to `WINDOWS\SYSTEM\IOSUBSYS` (where
+`SCSIPORT.PDR` lives), drops `C:\V9XDEP.REG` with the device-node values
+(`DevLoader=*IOS`, `PortDriver=<the .MPD>`, `HardwareID` and friends) and puts
+a `.BAT` in the Startup folder that runs `REGEDIT /S` at the next login.
+`tests/run_win9x.sh [--deploy]` wraps build + check + deploy + "did the driver
+say anything on COM1".
+
+Everything the guest writes is visible without a display: the drivers log to
+COM1 (`build/win9x-serial.log`), and `--shot` takes a screendump of the
+console.  `--geometry`/`--fix-geometry` check and repair the one thing that
+makes the disk unbootable; see below.
+
+---
+
+## 4. Driving the guest over QMP
+
+| Socket | What it is |
+|---|---|
+| `/tmp/win9x-qmp.sock` | QMP: `screendump`, `send-key`, `device_add`, `quit`, `human-monitor-command` |
+| `/tmp/win9x-mon.sock` | the human monitor: `info registers`, `x/16i ADDR`, `info pci` |
+| `build/win9x.pid` | the VM this rig started (never kill by pattern — it matches your own shell) |
+| `build/win9x-serial.log` | COM1, where every driver and the deploy `.BAT` writes |
+
+Shutting a running 9x down from the keyboard, because a hard kill risks the
+FAT: `Esc` (the "Welcome to Windows 98" window), `Esc` (the monitor wizard),
+`Ctrl+Esc`, `u`, `Enter`, `Enter` — `--stop --shutdown-keys` does exactly that,
+and the guest then powers the machine off by itself (QEMU exits).  The `u` key
+occasionally needs a second try: take a screenshot before the final `Enter`.
+
+---
+
+## 5. Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `Disk I/O error / Replace the disk, and then press any key` at boot, or an install that loops forever on the setup floppy | The volume's BPB geometry disagrees with the BIOS: 98's boot sector computes where IO.SYS is from it, so a volume formatted `-h 255 -s 63` (mtools' old default here) can never boot — QEMU's BIOS reports 16 heads x 63 sectors.  Builds now format 16x63; for an existing image, `tests/win9x_deploy.py --geometry` reports it and `--fix-geometry` corrects the two BPB words and the partition entry's end CHS (the FAT does not depend on the geometry). |
+| Boot hangs right after `Booting from Hard Disk...`, screen frozen, no disk writes; `x/16i` at the CPU shows real-mode spinning and `xp /32xb 0x7c00` still holds SeaBIOS code | A virtio hard disk was attached at start-up: SeaBIOS tries to boot every disk it finds and hangs inside its own code before the boot sector.  Attach the drive as an unattached `-drive if=none` and add the controller and disk over QMP after the firmware — `tests/win9x_deploy.py --hotplug-scsi IMG` (the DOS rig does the same with `--hotplug-blk`). |
+| A rig command hangs with no output at all, `ps` shows `mmd`/`mcopy` alive | mtools is waiting for an answer on stdin (it asks when a directory already exists).  Every rig call passes `stdin=subprocess.DEVNULL`; if you call mtools by hand, redirect `</dev/null` and use `timeout`. |
+| `Error reading FAT / Cannot initialize '::'` | The FAT was damaged by a hard kill of a running 9x (or by killing a half-done mtools write: 9x caches writes, so it must be shut down properly).  Restore the machine from the base image (`--restore-base`) — that is what it is for. |
+| Setup waits at a screen with no way forward | The known stops: the **EULA** (`tests/win9x_install.py --drive`), **"You must provide computer and workgroup names"** (fixed for good by MSBATCH.INF's `[Network]` section), **"Enter Windows Password"** (`Enter`), and at *every* boot the **Add New Hardware wizard for "Plug and Play Monitor"** plus the **Welcome to Windows 98** window (`Esc` each). |
+| `Windows Setup could not completely install Windows … Safe Recovery` when booting the disk after the text phase | Normal: the text phase finished and the GUI phase has to run.  Boot the disk (`--resume`) and let setup continue. |
+| The 9x miniport is in `IOSUBSYS` and in the registry, but COM1 stays empty | IOS does not load a port driver from a hand-written class node — the device instance link is missing.  Install it once through Device Manager with `win9x/scsi/vscsi9x.inf`, diff `WINDOWS\SYSTEM.DAT` before and after (`--scan` pulls it out) and put those keys into the deploy `.REG`.  `docs/win9x-plan.md` ("Where the deploy stands") has the detail. |
+| `wlink` says `export and import records not valid for a Windows VxD dynamic link library` | The miniport is being linked as a VxD.  A 9x storage driver is a PE: `format windows nt` + `runtime native=4.0` + `option offset=0x10000`, and the entry needs `#pragma aux DriverEntry "_*"` because wlink cannot name a symbol containing `@`. |
+| A test suite passes locally but not in CI | CI has no DDK (`win9x-build` links against the stubs) and no proprietary media; everything in `tools/ci_deps.sh` is public.  The COM1 logs are uploaded as artifacts. |
+
+---
+
+## 6. Where things live, and how to reset
+
+* `build/` — everything generated (gitignored): DOS images and tools, the 9x
+  `.mpd`, the working `win9x.img`, logs, screenshots, the QEMU pid file.
+* `images/win98se-base.img.xz` — the installed machine (git-lfs).  A clean
+  machine is one `--restore-base` away; nothing else in the tree needs to be
+  preserved between runs.
+* `git lfs ls-files` lists the tracked image; `tools/check_pitfalls.py` fails a
+  commit that would track it outside lfs.
+* Static checks without a checkout of media: `bash tools/sast.sh` (pitfall
+  linter + the compiler syntax checks + a secret scan).

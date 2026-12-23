@@ -1,7 +1,11 @@
-# virtio9x - status (2026-12-21)
+# virtio9x - status
 
 Guest drivers for VirtIO devices (blk / scsi / rng) for FreeDOS, MS-DOS and
 Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
+
+This file is the driver-by-driver detail (what is verified, and the bugs found
+on the way).  Start at `README.md` for the status table and a quick start, and
+`docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
 ## Verified working
 
