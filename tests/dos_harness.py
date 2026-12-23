@@ -227,6 +227,14 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             # host side also needs a virtserialport is still open - the guest
             # writes are not reaching the chardev yet (see STATUS.md).
             cmd += ["-device", "virtconsole,chardev=hv0"]
+        elif name == "9p":
+            # virtio-9p: a host directory, mounted under `mount_tag` (a 9P2000.L
+            # client attaches with aname = the tag, which the device also
+            # publishes in its configuration space)
+            share = path or "/tmp/v9xshare"
+            os.makedirs(share, exist_ok=True)
+            cmd += ["-virtfs",
+                    "local,path=%s,mount_tag=host0,security_model=none" % share]
         elif name:
             raise SystemExit("unknown role " + name)
     cmd += args.extra

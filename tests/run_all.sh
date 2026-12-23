@@ -131,6 +131,21 @@ t_pkt() {
     expect pkt "PKTRESULT info=1 mac=1 send=1 rx=1"
 }
 
+t_v9p() {
+    # virtio-9p: a host directory behind QEMU's -virtfs; V9PTEST attaches it,
+    # lists the root and reads hello.txt through the 9P2000.L client
+    rm -rf "$BUILD/share9p"
+    mkdir -p "$BUILD/share9p"
+    printf 'hello from the host 9p share\r\n' > "$BUILD/share9p/hello.txt"
+    printf 'second file\r\n' > "$BUILD/share9p/two.txt"
+    run v9p --role "9p=$BUILD/share9p" \
+        --file "$BUILD/v9ptest.exe" --run V9PTEST.EXE
+    expect v9p "V9PTEST: virtio-9p (9P2000.L) from DOS" "Rversion msize" \
+               "9P2000.L" "hello.txt" "two.txt" \
+               "V9PDATA hello from the host 9p share" \
+               "V9PRESULT attach=1 list=4 read=1" "V9PTEST: done"
+}
+
 # ---------------------------------------------------------------- main ----
 echo "=== virtio9x DOS test suite ==="
 echo "  qemu:   $($QEMU --version | head -1)"
@@ -146,7 +161,7 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
 # serial is not in the default list yet: the driver comes up and
 # writes, but nothing is verified end to end (STATUS.md)
-wanted="${*:-probe blk scsi rng i13 vnet pkt}"
+wanted="${*:-probe blk scsi rng i13 vnet pkt v9p}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

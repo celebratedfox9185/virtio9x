@@ -269,6 +269,22 @@ build_i13test() {
     ls -l "$BUILD/i13tst.sys"
 }
 
+# V9PTEST - the virtio-9p 9P2000.L client (dos/common/v9p.c): attaches the
+# host share, lists the root and reads one file
+build_v9p() {
+    echo "  CC   dos/common/v9p.c"
+    $CC $CFLAGS -fo="$BUILD/v9p.obj" "$ROOT/dos/common/v9p.c"
+    echo "  CC   dos/tools/v9ptest.c"
+    $CC $CFLAGS -fo="$BUILD/v9ptest.obj" "$ROOT/dos/tools/v9ptest.c"
+    echo "  LINK v9ptest.exe"
+    wlink system dos name "$BUILD/v9ptest.exe" option map="$BUILD/v9ptest.map" \
+        file "$BUILD/v9ptest.obj" file "$BUILD/v9p.obj" \
+        file "$BUILD/util.obj" file "$BUILD/pci16.obj" file "$BUILD/vq.obj" \
+        file "$BUILD/vdev.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/v9ptest.link.log" 2>&1 || { cat "$BUILD/v9ptest.link.log"; return 1; }
+    ls -l "$BUILD/v9ptest.exe"
+}
+
 build_probe() {
     echo "  CC   dos/tools/vprobe.c"
     $CC $CFLAGS -fo="$BUILD/vprobe.obj" "$ROOT/dos/tools/vprobe.c"
@@ -335,10 +351,15 @@ nettest)
     build_common
     build_nettest
     ;;
+v9p)
+    build_common
+    build_v9p
+    ;;
 all)
     build_common
     build_probe
     build_nettest
+    build_v9p
     build_tools
     build_resident_objs
     build_driver vblk

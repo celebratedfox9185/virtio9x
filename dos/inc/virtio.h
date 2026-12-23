@@ -260,6 +260,20 @@ u16 __cdecl seg_cs(void);
  * nothing to negotiate.  The arena has to come from DOS (dos_alloc), like
  * VNET.SYS's: two 1024-entry rings do not fit in a driver's 64K segment.
  * ------------------------------------------------------------------ */
+/* virtio-9p (dos/common/v9p.c): a 9P2000.L client over one queue - the host
+ * directory QEMU's -virtfs serves, one request/reply pair at a time */
+int  __cdecl v9p_init(vdev_t *v);
+const char *__cdecl v9p_mount_tag(void);
+int  __cdecl v9p_version(void);
+int  __cdecl v9p_attach(u32 fid, const char *aname);
+int  __cdecl v9p_walk(u32 fid, u32 newfid, const char *name);
+int  __cdecl v9p_open(u32 fid, u32 flags);
+int  __cdecl v9p_read(u32 fid, u32 off, void *dst, u32 count, u16 max);
+int  __cdecl v9p_readdir(u32 fid, u32 off, void *dst, u32 count, u16 max);
+int  __cdecl v9p_clunk(u32 fid);
+u16  __cdecl v9p_dirent(const u8 *p, const u8 **name, u16 *name_len);
+u32  __cdecl v9p_dirent_offset(const u8 *p);
+
 int  __cdecl vserial_init(vdev_t *v, u16 arena_seg, u32 arena_bytes);
 int  __cdecl vserial_write(const void *src, u16 len);
 int  __cdecl vserial_read(void *dst, u16 max);
