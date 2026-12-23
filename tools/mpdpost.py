@@ -25,8 +25,14 @@ import sys
 
 PE_MACHINE_I386 = 0x14C
 PE_SUBSYSTEM_NATIVE = 1
-WRONG = "SCSIPORT.dll"        # what wlink writes
-RIGHT = "SCSIPORT.SYS"        # what IOS looks up
+
+# Two markets for the same tool: a storage miniport imports from SCSIPORT.SYS
+# (IOS resolves those names against the port driver it loaded) and a network
+# miniport from NDIS.SYS (9x's NDIS.VXD resolves them).  In both cases the
+# import library's member names carry the right module and wlink replaces the
+# extension with ".dll", because to a PE writer an import always comes from a
+# DLL.  --module says which name the image should end up with.
+DEFAULT_RIGHT = "SCSIPORT.SYS"
 
 
 class Bad(Exception):
@@ -112,10 +118,17 @@ def exports(d, info):
 
 
 def main():
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    right = DEFAULT_RIGHT
+    if "--module" in args:
+        i = args.index("--module")
+        right = args[i + 1].upper()
+        del args[i:i + 2]
+    if len(args) != 1:
         print(__doc__)
         return 2
-    path = sys.argv[1]
+    wrong = right.rsplit(".", 1)[0] + ".dll"
+    path = args[0]
     d = bytearray(open(path, 'rb').read())
     info = parse(d)
 
@@ -136,13 +149,21 @@ def main():
         for n in names:
             if n.startswith('_') or '@' in n:
                 problems.append("import name %r is decorated" % n)
-        if name == WRONG:
+        if name == wrong:
             off = r2o(info, nm)
-            if d[off:off+len(WRONG)] != WRONG.encode():
-                problems.append("cannot find %r at the import name offset" % WRONG)
+            if d[off:off+len(wrong)] != wrong.encode():
+                problems.append("cannot find %r at the import name offset" % wrong)
+            elif len(wrong) != len(right):
+                # the rewrite is in place, so the names have to be the same
+                # length (SCSIPORT.dll -> SCSIPORT.SYS, NDIS.dll -> NDIS.SYS)
+                problems.append("cannot rename %r to %r in place (different "
+                                "length)" % (wrong, right))
             else:
-                d[off:off+len(RIGHT)] = RIGHT.encode()
+                d[off:off+len(right)] = right.encode()
                 fixed += 1
+        elif name.lower().endswith('.dll'):
+            problems.append("import module %r is a DLL name; the 9x loader "
+                            "looks the system component up by name" % name)
     if problems:
         for p in problems:
             sys.stderr.write("mpdpost: %s\n" % p)
@@ -150,7 +171,7 @@ def main():
 
     open(path, 'wb').write(bytes(d))
     print("mpdpost: %s - %d module name(s) %s -> %s, exports %s" %
-          (path, fixed, WRONG, RIGHT, ", ".join(exps)))
+          (path, fixed, wrong, right, ", ".join(exps)))
     return 0
 
 

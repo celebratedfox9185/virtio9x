@@ -1,0 +1,59 @@
+; ndis9x.def - the NDIS services the virtio-net miniport is allowed to import.
+;
+; This is not a link input - the import library is *generated* from what the
+; driver's objects actually reference (tools/mkimplib.py, called from
+; tools/build_win9x.sh, because the 9x DDK ships no NDIS library that a Watcom
+; link can read).  This file is the contract instead: every symbol in it is a
+; name Windows 9x's own NDIS.VXD resolves, and the build fails if the driver
+; imports anything that is not here (mkimplib --allow).
+;
+; Where the list comes from (docs/net-9x.md has the details):
+;
+;  * the import tables of the NIC drivers on the Windows 98 SE CD - they are
+;    PE32 images, and tools/dumppe.py prints what they import from NDIS.SYS
+;    (Intel PRO/100 m16b.sys, CNet cnetp.sys, Madge mdgmport.sys);
+;  * the string tables of the 9x NDIS.VXD itself ($HOME/dl/.../NDIS.VXD from
+;    the Win95 DDK, and the one in the installed 98 SE image): every service
+;    name below appears there, and a name that does not would be one the
+;    wrapper cannot resolve;
+;  * the NDIS 3.1/4.0 miniport interface: the arg byte counts (@n) are the
+;    ones Microsoft's own prototypes produce for the i386 stdcall convention.
+;
+; The Eth* entries matter most: a 9x miniport indicates receive through the
+; Ethernet filter helpers (the NT-style NdisMIndicateReceivePacket is a macro
+; there and is not one of the names the wrapper resolves).
+
+LIBRARY NDIS.SYS
+EXPORTS
+    ; entry and registration
+    NdisInitializeWrapper@16
+    NdisMRegisterMiniport@12
+    NdisTerminateWrapper@8
+    NdisMSetAttributesEx@20
+
+    ; the device node: resources, and the NetworkAddress override
+    NdisOpenConfiguration@12
+    NdisReadConfiguration@20
+    NdisCloseConfiguration@4
+    NdisReadNetworkAddress@16
+
+    ; memory the device can reach (the virtqueues and the buffers)
+    NdisMAllocateSharedMemory@20
+    NdisMFreeSharedMemory@24
+
+    ; the packet walk in the send path
+    NdisQueryBuffer@12
+
+    ; completions and status
+    NdisMSendComplete@12
+    NdisMIndicateStatus@16
+    NdisMIndicateStatusComplete@4
+
+    ; the poll: an NDIS timer, re-armed from its own callback
+    NdisMInitializeTimer@16
+    NdisSetTimer@8
+    NdisMCancelTimer@8
+
+    ; how a 9x miniport hands a received frame up
+    EthFilterDprIndicateReceive@32
+    EthFilterDprIndicateReceiveComplete@4

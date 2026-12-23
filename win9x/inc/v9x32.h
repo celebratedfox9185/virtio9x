@@ -16,6 +16,7 @@
 typedef unsigned char       u8;
 typedef unsigned short      u16;
 typedef unsigned int        u32;
+typedef unsigned long long  u64;
 
 /* the memory block the driver hands to the transport (see virtio32.c) */
 extern void *v9x_mem;
@@ -43,9 +44,12 @@ void pci_write8(u8 bus, u8 dev, u8 fn, u8 reg, u8 val);
 /* ------------------------------------------------------------------ *
  * virtio (legacy 0.9.5 PCI transport)
  * ------------------------------------------------------------------ */
+#define VTYPE_NET       1
 #define VTYPE_BLK       2
+#define VTYPE_CONSOLE   3
 #define VTYPE_RNG       4
 #define VTYPE_SCSI      8
+#define VTYPE_INPUT     18
 
 #define VQ_HOST_FEATURES    0x00
 #define VQ_GUEST_FEATURES   0x04
@@ -78,6 +82,22 @@ void pci_write8(u8 bus, u8 dev, u8 fn, u8 reg, u8 val);
 #define VQ_MAX_QUEUES       3
 #define MAX_VDEVS32         8
 
+/* virtio-net: 0 = receive, 1 = transmit, 2 = control */
+#define VNET_Q_RX           0
+#define VNET_Q_TX           1
+#define VNET_F_MAC          5
+#define VNET_F_STATUS       16
+#define VNET_HDR_LEN        10
+#define VNET_MTU            1500
+#define VNET_FRAME_MAX      (VNET_MTU + 14)
+#define VNET32_RX_SLOTS     8
+
+/* virtio-console / virtio-serial: 0 = host -> guest, 1 = guest -> host, and
+ * the port list (a max_ports/ports pair per port) in configuration space */
+#define VCON_Q_RX           0
+#define VCON_Q_TX           1
+#define VCON_QSIZE          256
+
 typedef struct {
     u16 sel;
     u16 num;
@@ -106,6 +126,8 @@ typedef struct {
     vq32_t q[VQ_MAX_QUEUES];
     u32 capacity_lo, capacity_hi;
     u16 sense_len, cdb_len;
+    u8  mac[6];                     /* net */
+    u8  link_up;
 } vdev32_t;
 
 /* a place to keep the request staging area and a small bounce buffer */
@@ -133,6 +155,20 @@ void v32_reset(vdev32_t *v);
 int  v32_q_setup(vdev32_t *v, u16 sel, vq32_t *q);
 int  v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len);
 
+/* The receive path cannot use v32_submit: it posts a buffer and looks at the
+ * used ring later, and it has to know *which* buffer the device filled.  The
+ * descriptor slot is therefore explicit (v32_submit_at) and the poll reports
+ * the used entry's descriptor index (v32_poll_used). */
+int  v32_submit_at(vdev32_t *v, vq32_t *q, u16 head, vbuf32_t *bufs, int n);
+int  v32_poll_used(vdev32_t *v, vq32_t *q, u32 *out_len, u16 *out_id);
+
+/* Memory out of the caller's page-locked block, addressed both ways: the
+ * device needs the physical address, this CPU the linear one, and on 9x they
+ * are not promised to be equal (they are for VxD memory, and the drivers log
+ * it if they are not). */
+u32  v32_arena(u32 bytes);
+u32  v32_lin(u32 phys);
+
 int  v32_blk_attach(vdev32_t *v);
 int  v32_blk_rw(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,
                 u32 buf_phys, u32 len);
@@ -141,6 +177,40 @@ int  v32_blk_flush(vdev32_t *v);
 int  v32_scsi_attach(vdev32_t *v);
 int  v32_rng_attach(vdev32_t *v);
 int  v32_rng_read(vdev32_t *v, void *buf, u32 len);
+
+/* ------------------------------------------------------------------ *
+ * virtio-net (win9x/common/vnet32.c)
+ *
+ * Two queues (0 receive, 1 transmit), a 10 byte virtio_net_hdr in front of
+ * every frame, and - like the DOS packet driver - nothing negotiated that
+ * would put more than a fixed header in the way.  The receive side keeps
+ * several buffers posted at once so a burst of frames is not lost between two
+ * timer ticks.
+ * ------------------------------------------------------------------ */
+typedef struct {
+    vdev32_t dev;
+    u32 txhdr_phys;
+    u32 txbuf_phys;
+    u32 rxhdr_phys[VNET32_RX_SLOTS];
+    u32 rxbuf_phys[VNET32_RX_SLOTS];
+    u8  posted[VNET32_RX_SLOTS];
+    u32 rxbytes;                    /* frames received, for the log */
+} vnet32_t;
+
+int  v32_net_attach(vnet32_t *n, vdev32_t *v);
+int  v32_net_tx(vnet32_t *n, const void *frame, u32 len);
+int  v32_net_rx_post_all(vnet32_t *n);
+int  v32_net_rx_poll(vnet32_t *n, void **frame, u32 *len);
+int  v32_net_rx_release(vnet32_t *n, int slot);
+
+/* virtio-console (win9x/serial/vserial9x.c): raw bytes, no header.  The
+ * receive buffer is the caller's own page-locked memory and is named by its
+ * physical address, because that is what the descriptor needs and the driver
+ * is the one that owns the block. */
+int  v32_console_attach(vdev32_t *v);
+int  v32_console_post(vdev32_t *v, u32 rxbuf_phys, u32 len);
+int  v32_console_read(vdev32_t *v, u32 rxbuf_phys, void *dst, u32 max);
+int  v32_console_write(vdev32_t *v, const void *src, u32 len);
 
 /* SCSI command entry: the CDB, an optional data buffer (physical address) and
  * a place for the response */
@@ -164,6 +234,9 @@ void *memset32(void *d, int c, u32 n);
 void *memcpy32(void *d, const void *s, u32 n);
 u32  strlen32(const char *s);
 u64  ticks32(void);
+
+/* read the 6 byte MAC out of the device configuration space (offset 0) */
+void v32_read_mac(vdev32_t *v);
 
 /* the driver's own print/panic, provided by the caller */
 void v9x_log(const char *s);

@@ -1,0 +1,120 @@
+; VNET9X.INF - virtio-net as a Windows 95/98/Me NDIS 4.0 miniport.
+;
+; The structure is the one the in-box 9x network INFs use, and the closest
+; model is on the Windows 98 SE CD: drivers/netlan/olicom/2327/netoce54.inf,
+; an NDIS 4.0 PCI Ethernet driver.  Four things in it are what a 9x NIC's
+; device node needs (see docs/net-9x.md, "how the node is built"):
+;
+;   DevLoader   = *ndis         the NDIS VxD wrapper loads the driver
+;   DeviceVxDs  = VNET9X.SYS    ... and this is the file it loads
+;   NDIS\MajorNdisVersion = 04  the miniport's NDIS level, which is why the
+;                               version bytes in the driver's
+;                               NDIS_MINIPORT_CHARACTERISTICS say 4.0 too
+;   Ndi\Interfaces: LowerRange "ethernet", UpperRange "ndis3,ndis4"
+;                               so that both the NDIS 3.x and the NDIS 4.0
+;                               protocol stacks (the 9x transports) bind
+;
+; The file goes into WINDOWS\SYSTEM (DirID 11), next to NDIS.VXD.
+;
+; Only the legacy (transitional) virtio-net device is claimed: 1af4:1000 with
+; the subsystem id 1af4:0001.  The modern-only device (1af4:1041) has
+; capability-list BARs instead of the 0.9.5 register window this driver
+; drives, and is deliberately not matched.
+
+[version]
+signature  = "$CHICAGO$"
+Class      = Net
+ClassGUID  = {4d36e972-e325-11ce-bfc1-08002be10318}
+provider   = %Virtio9x%
+DriverVer  = 12/23/2026
+
+[Manufacturer]
+%Virtio9x% = Virtio9x
+
+[Virtio9x]
+%Vnet9x.DeviceDesc% = vnet9x.ndi, PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4
+
+[vnet9x.ndi]
+AddReg    = vnet9x.ndi.reg, vnet9x.driver.reg, vnet9x.pci.reg
+CopyFiles = vnet9x.copyfiles
+Description = %Vnet9x.DeviceDesc%
+
+[vnet9x.ndi.reg]
+HKR,Ndi,DeviceID,,"PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4"
+HKR,Ndi,Service,,"VNET9X"
+HKR,,AdapterCFID,,0011AF4
+
+;****************************************************************************
+; the driver values the wrapper reads
+;****************************************************************************
+[vnet9x.driver.reg]
+HKR,,DevLoader,,*ndis
+HKR,,DeviceVxDs,,VNET9X.SYS
+HKR,,DriverDesc,,%Vnet9x.DeviceDesc%
+HKR,,ProviderName,,%Virtio9x%
+
+; NDIS level and the name NDIS uses for this driver in its own log
+HKR,NDIS,MajorNdisVersion,1,04
+HKR,NDIS,MinorNdisVersion,1,00
+HKR,NDIS,LogDriverName,,"VNET9X"
+HKR,NDIS,MajorDriverVersion,1,01
+HKR,NDIS,MinorDriverVersion,1,00
+
+HKR,Ndi,HelpText,,"virtio-net is the virtual Ethernet adapter QEMU and 86Box present as a virtio device. Installing it gives the machine a network adapter with no emulated hardware behind it."
+
+; the two interface levels a 9x transport binds against
+HKR,Ndi\Interfaces,DefLower,,"ethernet"
+HKR,Ndi\Interfaces,LowerRange,,"ethernet"
+HKR,Ndi\Interfaces,DefUpper,,"ndis3,ndis4"
+HKR,Ndi\Interfaces,UpperRange,,"ndis3,ndis4"
+
+HKR,Ndi\Install,ndis3,,"vnet9x.ndis4"
+HKR,Ndi\Install,ndis4,,"vnet9x.ndis4"
+HKR,Ndi\Install,inf,,"VNET9X.INF"
+
+; 802.3, and the value the driver's registry is read for: 1 = this is a
+; Chicago (9x) machine, which is how a driver built for both tells them apart
+HKR,,MediaType,,1
+HKR,,OSType,,7
+HKR,,PlatformType,,1
+
+;****************************************************************************
+; PCI parameters
+;****************************************************************************
+[vnet9x.pci.reg]
+HKR,,AdapterType,,5
+HKR,,BusType,,5
+
+; NetworkAddress: the usual 9x override of the adapter's MAC address.  The
+; driver reads it with NdisReadNetworkAddress and uses it instead of the one
+; the device reports in its configuration space.
+HKR,Ndi\params\NetworkAddress,ParamDesc,,"Network Address"
+HKR,Ndi\params\NetworkAddress,type,,"edit"
+HKR,Ndi\params\NetworkAddress,default,,""
+HKR,Ndi\params\NetworkAddress,LimitText,,12
+HKR,Ndi\params\NetworkAddress,UpperCase,,1
+HKR,Ndi\params\NetworkAddress,optional,,1
+
+;****************************************************************************
+; the file
+;****************************************************************************
+[vnet9x.ndis4]
+CopyFiles = vnet9x.copyfiles
+
+[vnet9x.copyfiles]
+VNET9X.SYS
+
+[DestinationDirs]
+DefaultDestDir      = 11        ; LDID_SYS: WINDOWS\SYSTEM, next to NDIS.VXD
+vnet9x.copyfiles    = 11
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+VNET9X.SYS = 1,,
+
+[Strings]
+Virtio9x          = "virtio9x"
+Vnet9x.DeviceDesc = "virtio9x virtio-net NDIS 4.0 miniport"
+DiskName          = "virtio9x driver disk"

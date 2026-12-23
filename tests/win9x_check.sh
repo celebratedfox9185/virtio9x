@@ -26,6 +26,13 @@ rc=0
 step() { echo "--- $*"; }
 
 if [ "${1:-}" != "--no-build" ]; then
+    # The NDIS miniport needs no DDK at all (the interface header is the
+    # tree's own and its import library is generated), so it is built and
+    # checked in every case - which also means CI covers it fully.
+    step "build the virtio-net NDIS 4.0 miniport (no DDK needed)"
+    bash "$ROOT/tools/build_win9x.sh" net || rc=1
+    python3 "$ROOT/tools/dumppe.py" --check "$BUILD/vnet9x.sys" || rc=1
+
     if [ $have_ddk = 1 ]; then
         step "build against the DDK at $DKROOT"
         bash "$ROOT/tools/build_win9x.sh" scsi || rc=1
@@ -64,6 +71,37 @@ if [ $have_ddk = 1 ] && [ -f "$BUILD/vscsi9x.mpd" ]; then
 elif [ -f "$BUILD/vscsi9x-stub.mpd" ]; then
     python3 "$ROOT/tools/dumppe.py" --check --allow-no-imports \
         "$BUILD/vscsi9x-stub.mpd" || rc=1
+fi
+
+if [ $have_ddk = 1 ]; then
+    step "the import library generator reproduces the DDK's own scsiport.lib"
+    # The generated library is proven against the one Microsoft shipped: build
+    # SCSIPORT.SYS from the symbol list scsiport.lib defines, link the *same*
+    # storage miniport against it, and compare the two images' import tables.
+    python3 "$ROOT/tools/mkimplib.py" --from-lib "$DKROOT/lib/scsiport.lib" \
+        --module SCSIPORT.SYS --out "$BUILD/scsiport-regen.lib" || rc=1
+    cat > "$BUILD/scsiport-regen.lnk" <<EOF
+format windows nt
+name $BUILD/scsiregen.mpd
+option nodefaultlibs, start=_DriverEntry, offset=0x10000
+export DriverEntry=_DriverEntry
+runtime native=4.0
+file $BUILD/w9x-vscsi9x.obj
+file $BUILD/w9x-virtio32.obj
+file $BUILD/w9x-io32.obj
+library $BUILD/scsiport-regen.lib
+EOF
+    "$WATCOM/binl/wlink" @"$BUILD/scsiport-regen.lnk" > /dev/null 2>&1 || rc=1
+    python3 "$ROOT/tools/mpdpost.py" "$BUILD/scsiregen.mpd" > /dev/null || rc=1
+    a=$(python3 "$ROOT/tools/dumppe.py" "$BUILD/vscsi9x.mpd" | sed -n '/imports/,$p')
+    b=$(python3 "$ROOT/tools/dumppe.py" "$BUILD/scsiregen.mpd" | sed -n '/imports/,$p')
+    if [ "$a" = "$b" ] && [ -n "$a" ]; then
+        echo "  the same imports as the image linked against the DDK library"
+    else
+        echo "  ! the import tables differ"
+        diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -10
+        rc=1
+    fi
 fi
 
 step "the port I/O helpers are the decorated, stdcall ones"

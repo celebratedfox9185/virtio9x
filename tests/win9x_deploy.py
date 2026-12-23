@@ -46,9 +46,11 @@ QMP = wi.QMP
 SERIAL = os.path.join(BUILD, "win9x-serial.log")
 
 IOSDIR = "WINDOWS/SYSTEM/IOSUBSYS"
+NETDIR = "WINDOWS/SYSTEM"          # DirID 11: where a 9x NIC driver lives
 STARTUP = "WINDOWS/Start Menu/Programs/StartUp"
 INSTANCE = "0000"
 CLASS = "SCSI"
+CLASS_NET = "Net"
 
 MFILE = f"{DISK}@@{wi.PART_LBA * 512}"
 
@@ -334,6 +336,118 @@ def regfile(path, mpd, instance, cls=CLASS):
     open(path, "w", newline="").write(text)
     return text
 
+def regfile_net(path, driver, instance):
+    """The device node for an NDIS miniport, as REGEDIT4 can import it.
+
+    A network driver's node carries three groups of values, and the in-box 9x
+    INFs on the 98 SE CD are the reference for all three (Intel's netm16b.inf,
+    Olicom's netoce54.inf - the latter an NDIS 4.0 PCI driver, which is the
+    case here):
+
+      DevLoader  = *ndis         the NDIS wrapper loads the driver
+      DeviceVxDs = VNET9X.SYS    ... this file
+      NDIS\MajorNdisVersion = 04 the miniport's NDIS level
+      Ndi\Interfaces: LowerRange "ethernet", UpperRange "ndis3,ndis4"
+                                 what the binding engine matches against
+
+    The Enum entry is written as well, for the same reason the storage
+    miniport's deploy writes one: on this machine CONFIGMG does not turn a
+    detected PCI function into a bound device node on its own (see
+    docs/win9x-plan.md), so the instance and the link back to the class node
+    are written by hand - exactly what SetupX would create from the .INF.
+    """
+    # doubled backslashes: this is REGEDIT4 *text*, where a lone one is an
+    # escape character and an unescaped PCI\VEN_... makes REGEDIT drop the
+    # line without a word
+    ids = ["PCI\\\\VEN_1AF4&DEV_1000&SUBSYS_00011AF4&REV_00",
+           "PCI\\\\VEN_1AF4&DEV_1000&SUBSYS_00011AF4",
+           "PCI\\\\VEN_1AF4&DEV_1000"]
+    base = ("HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\Class"
+            "\\%s\\%s" % (CLASS_NET, instance))
+    text = "REGEDIT4\r\n\r\n[%s]\r\n" % base
+    text += '"MatchingDeviceId"="%s"\r\n' % ids[0]
+    text += '"DriverDesc"="virtio-net NDIS 4.0 miniport (virtio9x)"\r\n'
+    text += '"DevLoader"="*ndis"\r\n'
+    text += '"DeviceVxDs"="%s"\r\n' % driver
+    text += '"ProviderName"="virtio9x"\r\n'
+    text += '"InfPath"="VNET9X.INF"\r\n'
+    text += '"InfSection"="vnet9x.ndi"\r\n'
+    text += '"Mfg"="virtio9x"\r\n'
+    text += '"MediaType"=dword:00000001\r\n'
+    text += '"AdapterType"=dword:00000005\r\n'
+    text += '"BusType"=dword:00000005\r\n'
+    text += '"PlatformType"=dword:00000001\r\n'
+    text += '"ConfigFlags"=dword:00000000\r\n'
+
+    text += "\r\n[%s\\NDIS]\r\n" % base
+    text += '"LogDriverName"="VNET9X"\r\n'
+    text += '"MajorNdisVersion"=hex:04\r\n'
+    text += '"MinorNdisVersion"=hex:00\r\n'
+    text += '"MajorDriverVersion"=hex:01\r\n'
+    text += '"MinorDriverVersion"=hex:00\r\n'
+
+    text += "\r\n[%s\\Ndi]\r\n" % base
+    text += '"DeviceID"="%s"\r\n' % ids[1]
+    text += '"Service"="VNET9X"\r\n'
+
+    text += "\r\n[%s\\Ndi\\Interfaces]\r\n" % base
+    text += '"DefLower"="ethernet"\r\n'
+    text += '"LowerRange"="ethernet"\r\n'
+    text += '"DefUpper"="ndis3,ndis4"\r\n'
+    text += '"UpperRange"="ndis3,ndis4"\r\n'
+
+    text += "\r\n[%s\\Ndi\\Install]\r\n" % base
+    text += '"ndis3"="vnet9x.ndis4"\r\n'
+    text += '"ndis4"="vnet9x.ndis4"\r\n'
+    text += '"inf"="VNET9X.INF"\r\n'
+
+    for i in range(1, len(ids)):
+        text += "\r\n[%s\\CompatibleIDs]\r\n" % base
+        text += '"%s"=""\r\n' % ids[i]
+
+    # the Enum entry: the device instance, with the `Driver` value pointing
+    # back at the class node (the key path takes plain backslashes, the string
+    # values take doubled ones - that is the whole trick)
+    bs = chr(92)
+    esc = bs + bs
+    hwid = ids[0].replace(esc, bs)
+    enum_key = 'HKEY_LOCAL_MACHINE' + bs + 'Enum' + bs + hwid + bs + '0000'
+    text += '\r\n[%s]\r\n' % enum_key
+    text += '"Class"="%s"\r\n' % CLASS_NET
+    text += '"ClassGUID"="{4D36E972-E325-11CE-BFC1-08002BE10318}"\r\n'
+    text += '"Driver"="%s%s%s"\r\n' % (CLASS_NET, esc, instance)
+    text += '"HardwareID"="%s"\r\n' % ids[0]
+    text += '"CompatibleIDs"="%s"\r\n' % ids[-1]
+    text += '"DeviceDesc"="virtio-net controller (virtio9x)"\r\n'
+    text += '"Mfg"="virtio9x"\r\n'
+    text += '"ConfigFlags"=hex:00,00,00,00\r\n'
+    text += '"Capabilities"=hex:00,00,00,00\r\n'
+    open(path, "w", newline="").write(text)
+    return text
+
+
+def install_net(args):
+    """The NDIS side of the deploy: the .SYS into WINDOWS\\SYSTEM, the class
+    node and the Startup .BAT that imports it on the next boot."""
+    drv = os.path.basename(args.install_net).upper()
+    copy_to(args.install_net, f"{NETDIR}/{drv}")
+    reg = os.path.join(BUILD, "VNET9X.REG")
+    regfile_net(reg, drv, args.instance)
+    copy_to(reg, "VNET9X.REG")
+    bat = os.path.join(BUILD, "VNET9X.BAT")
+    open(bat, "w", newline="").write(
+        "@echo off\r\n"
+        "echo V9X-NET: deploy start > COM1\r\n"
+        "copy /y C:\\VNET9X.REG C:\\VNET9X.OK > COM1\r\n"
+        "REGEDIT /S C:\\VNET9X.REG\r\n"
+        "if exist C:\\VNET9X.OK echo V9X-NET: registry imported > COM1\r\n"
+        f"echo V9X-NET: {drv} in {NETDIR} > COM1\r\n")
+    copy_to(bat, f"{STARTUP}/VNET9X.BAT")
+    print("[win9x_deploy] %s -> ::/%s/%s, registry import queued for the "
+          "next boot (StartUp\\VNET9X.BAT)" % (args.install_net, NETDIR, drv))
+    return 0
+
+
 def install(args):
     mpd = os.path.basename(args.install).upper()
     copy_to(args.install, f"{IOSDIR}/{mpd}")
@@ -384,6 +498,13 @@ def start(args):
         cmd += ["-device", "virtio-scsi-pci,id=vs%02d" % i,
                 "-drive", "id=vd%02d,file=%s,format=raw,if=none" % (i, path),
                 "-device", "scsi-hd,drive=vd%02d,bootindex=%d" % (i, 20 + i)]
+    # A virtio-net card may be attached at start-up: it is not a boot device,
+    # and its QEMU option ROM is deliberately left out (romfile=) so that a
+    # firmware that would otherwise try to boot from the network cannot turn
+    # into a surprise boot menu.
+    if args.virtio_net:
+        cmd += ["-netdev", "user,id=net0",
+                "-device", "virtio-net-pci,netdev=net0,romfile="]
     for extra in args.extra or []:
         cmd += extra.split()
     # A virtio disk may *not* be attached at boot: SeaBIOS boots every hard
@@ -476,12 +597,18 @@ def main():
                          "writes, so a hard kill risks its FAT")
     ap.add_argument("--install", metavar="MPD",
                     help="copy a .MPD to IOSUBSYS and queue the registry import")
+    ap.add_argument("--install-net", metavar="SYS",
+                    help="copy a 9x NDIS miniport to WINDOWS/SYSTEM and queue "
+                         "its Net class registry import")
     ap.add_argument("--instance", default=INSTANCE,
                     help="the Services\\Class\\SCSI instance number (default 0000)")
     ap.add_argument("--start", action="store_true")
     ap.add_argument("--virtio-scsi", action="append", metavar="IMG",
                     help="attach a virtio-scsi controller and this disk (a "
                          "missing image is built: MBR + FAT16 + HELLO.TXT)")
+    ap.add_argument("--virtio-net", action="store_true",
+                    help="attach a virtio-net card on QEMU's user-mode "
+                         "network (10.0.2.x), option ROM disabled")
     ap.add_argument("--make-disk", metavar="IMG",
                     help="just build that test disk")
     ap.add_argument("--keys", action="append", metavar="COMBO",
@@ -541,6 +668,8 @@ def main():
         return stop(args)
     if args.install:
         return install(args)
+    if args.install_net:
+        return install_net(args)
     if args.start:
         return start(args)
     if args.serial:

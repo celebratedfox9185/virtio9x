@@ -154,6 +154,17 @@ static u32 arena_alloc(u32 bytes)
 #define DEV_AT(p)   ((volatile u8 *)(v9x_mem) + ((p) - v9x_mem_phys))
 #define LIN(p)      ((u32)(v9x_mem) + ((p) - v9x_mem_phys))
 
+/* the same, for the front ends that live in their own file */
+u32 v32_arena(u32 bytes)
+{
+    return arena_alloc(bytes);
+}
+
+u32 v32_lin(u32 phys)
+{
+    return LIN(phys);
+}
+
 /* ------------------------------------------------------------------ *
  * device discovery
  * ------------------------------------------------------------------ */
@@ -164,13 +175,16 @@ static u8 type_from(u16 vendor, u16 device, u16 subsys)
     if (vendor != 0x1AF4)
         return 0;
     t = subsys & 0x7F;
-    if (t >= 1 && t <= 0x10)
+    if (t >= 1 && t <= 0x40)
         return (u8)t;                   /* subsystem ID carries the type */
     if ((device & 0xFF00) == 0x1000) {
         switch (device & 0x0F) {        /* legacy numbering, as a fallback */
+        case 0:  return VTYPE_NET;
         case 1:  return VTYPE_BLK;
+        case 3:  return VTYPE_CONSOLE;
         case 4:  return VTYPE_SCSI;
         case 5:  return VTYPE_RNG;
+        case 9:  return VTYPE_INPUT;
         default: return 0;
         }
     }
@@ -204,7 +218,12 @@ void v32_scan(void)
                 {
                     u8 t = type_from(vendor, device, subsys);
 
-                    if (t != VTYPE_BLK && t != VTYPE_SCSI && t != VTYPE_RNG)
+                    /* every type a driver in this tree drives.  A device of
+                     * another type is skipped here; scanning it would only
+                     * give it a BAR it may not need */
+                    if (t != VTYPE_NET && t != VTYPE_BLK && t != VTYPE_SCSI &&
+                        t != VTYPE_RNG && t != VTYPE_CONSOLE &&
+                        t != VTYPE_INPUT)
                         continue;
                     if (device < 0x1000 || device > 0x103F)
                         continue;       /* modern only: no legacy window */
@@ -305,17 +324,20 @@ int v32_q_setup(vdev32_t *v, u16 sel, vq32_t *q)
     return 0;
 }
 
-int v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len)
+/* Lay `n` descriptors out as a chain starting at `head` and put it in the
+ * avail ring, then tell the device.  The caller owns the descriptor slots
+ * (v32_submit takes them from the queue's bump pointer, v32_submit_at is given
+ * them), which is what makes it possible to know later which buffer the device
+ * filled. */
+static int post_chain(vdev32_t *v, vq32_t *q, u16 head, vbuf32_t *bufs,
+                      int n)
 {
-    u16 head, i, slot;
+    u16 i, slot;
     u32 desc = LIN(q->base);
     u32 avail = LIN(q->base) + q->avail_off;
-    u32 used = LIN(q->base) + q->used_off;
-    u32 spins;
 
     if (n < 1 || n > 8)
         return -1;
-    head = q->desc_next;
     for (i = 0; i < (u16)n; i++) {
         u16 idx = (u16)((head + i) & (q->num - 1));
         volatile u32 *d = (volatile u32 *)(desc + (u32)idx * 16);
@@ -332,29 +354,91 @@ int v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len)
         *(volatile u16 *)(desc + (u32)idx * 16 + 12) = (u16)flags;
         *(volatile u16 *)(desc + (u32)idx * 16 + 14) = next;
     }
-    q->desc_next = (u16)((head + n) & (q->num - 1));
     slot = (u16)(q->next_idx & (q->num - 1));
     *(volatile u16 *)(avail + 4 + (u32)slot * 2) = head;
     q->next_idx++;
     *(volatile u16 *)(avail + 2) = q->next_idx;
 
     x_outw(v->iobase + VQ_QUEUE_NOTIFY, q->sel);
+    return 0;
+}
+
+int v32_submit_at(vdev32_t *v, vq32_t *q, u16 head, vbuf32_t *bufs, int n)
+{
+    if (post_chain(v, q, head, bufs, n))
+        return -1;
+    /* the descriptors are the caller's, so the bump pointer only has to stay
+     * ahead of them if the same queue is also used for one-shot chains */
+    q->desc_next = (u16)((head + n) & (q->num - 1));
+    return 0;
+}
+
+/* Take the next used entry off the ring, if there is one.  Returns 0 and
+ * fills in the entry's length and the descriptor index it used, or -1 when
+ * nothing has completed.  This is the polling half of the receive path. */
+int v32_poll_used(vdev32_t *v, vq32_t *q, u32 *out_len, u16 *out_id)
+{
+    u32 used = LIN(q->base) + q->used_off;
+    u16 used_idx = *(volatile u16 *)(used + 2);
+
+    if (used_idx == q->last_used)
+        return -1;
+    {
+        u16 elem = (u16)(q->last_used & (q->num - 1));
+        u32 ulen = *(volatile u32 *)(used + 4 + (u32)elem * 8 + 4);
+        u16 uid = *(volatile u16 *)(used + 4 + (u32)elem * 8 + 0);
+        u16 rid = *(volatile u16 *)(used + 4 + (u32)elem * 8 + 2);
+
+        q->last_used++;
+        if (out_len)
+            *out_len = ulen;
+        if (out_id)
+            *out_id = uid;
+        (void)rid;
+    }
+    x_inb(v->iobase + VQ_ISR);          /* acknowledge: we poll */
+    return 0;
+}
+
+int v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len)
+{
+    u16 head, id;
+    u32 used = LIN(q->base) + q->used_off;
+    u32 spins;
+
+    head = q->desc_next;
+    if (post_chain(v, q, head, bufs, n))
+        return -1;
+    q->desc_next = (u16)((head + n) & (q->num - 1));
 
     for (spins = 0; spins < 200000000UL; spins++) {
         u16 used_idx = *(volatile u16 *)(used + 2);
 
         if (used_idx != q->last_used) {
-            u16 elem = (u16)(q->last_used & (q->num - 1));
-            u32 ulen = *(volatile u32 *)(used + 4 + (u32)elem * 8 + 4);
-
-            q->last_used++;
-            if (out_len)
-                *out_len = ulen;
-            x_inb(v->iobase + VQ_ISR);  /* acknowledge: we poll */
-            return 0;
+            if (v32_poll_used(v, q, out_len, &id) == 0)
+                return 0;
         }
     }
     return -2;                          /* timed out */
+}
+
+/* ------------------------------------------------------------------ *
+ * virtio-net device configuration
+ * ------------------------------------------------------------------ */
+void v32_read_mac(vdev32_t *v)
+{
+    u32 lo = x_inl(v->iobase + VQ_CONFIG + 0);
+    u32 hi = x_inl(v->iobase + VQ_CONFIG + 4);
+
+    v->mac[0] = (u8)(lo);
+    v->mac[1] = (u8)(lo >> 8);
+    v->mac[2] = (u8)(lo >> 16);
+    v->mac[3] = (u8)(lo >> 24);
+    v->mac[4] = (u8)(hi);
+    v->mac[5] = (u8)(hi >> 8);
+    v->link_up = 1;
+    if (v->features & (1UL << VNET_F_STATUS))
+        v->link_up = (u8)(x_inw(v->iobase + VQ_CONFIG + 6) & 1);
 }
 
 /* ------------------------------------------------------------------ *
