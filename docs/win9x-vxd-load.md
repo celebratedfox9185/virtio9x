@@ -115,6 +115,15 @@ that experiment spoiled itself once.)
 
 ## The open question, and the state it is in
 
+**The message is not a version check.**  Four copies of the minimal VxD with
+`DDB_SDK_Version` set to 0x040A, 0x0400, 0x0301 and 0x030A were booted in one
+go; the loader said the identical sentence for all four.  So it is not reading
+that field (and probably not our DDB at all) - the wording is a generic "I will
+not take this file" complaint, and it is worth saying so because the text sent
+three earlier rounds looking for a DDK version to change.  (The same file also
+shows the duplicate-device artefact: the four copies had to be given different
+VxD IDs, or the loader stops after the first with `Duplicated device`.)
+
 **The smallest VxD this toolchain can build is rejected too.**
 `win9x/test/minivxd2.c` (`tools/build_win9x.sh minivxd`) is a DDB, the control
 trampoline from `win9x/common/vxdctl.asm`, and one line of COM1 output - no
