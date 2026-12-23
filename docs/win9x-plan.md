@@ -221,4 +221,8 @@ Two things the first attempt taught, both now in the rig:
   - next: read `C:\BOOTLOG.TXT` after a boot with the entry in `[386Enh]` - it
     lists every VxD 9x loaded, which says whether the file is rejected, ignored
     or loaded-but-silent; then check the `_PageAllocate` path (VMM service 83,
-    `vmmsvc.asm`) if the log says the driver ran but found no memory.
+    `vmmsvc.asm`) if the log says the driver ran but found no memory.  Read it
+    after a *clean* shutdown and on a freshly restored disk: a hard-killed 9x
+    leaves the working image's FAT unreadable ("Error reading FAT"), and the
+    last attempt lost its boot log that way (`--restore-base`, deploy, boot,
+    shut down from the Start menu, then read).
