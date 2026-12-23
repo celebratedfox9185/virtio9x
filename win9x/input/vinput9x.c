@@ -1,0 +1,327 @@
+/*
+ * vinput9x.c - virtio-input as a Windows 95/98/Me VxD.
+ *
+ * The 9x side of virtio-input, and the third VxD in this pack that needs
+ * nothing but VMM (so it is a plain LE VxD, no import library).  What it does:
+ *
+ *   * find the virtio-input PCI function, read the device's own name out of
+ *     its configuration window ("QEMU Virtio Mouse", "QEMU Virtio Keyboard")
+ *     and the absolute range of its x/y axes - the same two configuration
+ *     requests a Linux guest makes;
+ *   * set up both queues (0 = events, 1 = the status queue the device expects),
+ *     post an event buffer and keep it posted;
+ *   * poll the event queue from a VMM time-out and print every event on COM1,
+ *     decoded: "EV_KEY BTN_LEFT 1" for a click, "EV_ABS ABS_X 8192" for a
+ *     pointer position, "EV_REL REL_Y -1" for a wheel step.
+ *
+ * So a machine with `-device virtio-mouse-pci` (or virtio-keyboard-pci, or
+ * virtio-tablet-pci) attached and this VxD loaded proves the whole device path
+ * in the guest: PCI discovery, the transport, both queues, the configuration
+ * window, and the event format - and the test drives it by injecting input
+ * events over QEMU's QMP, so nothing has to be typed at a console.
+ *
+ * What is *not* here: feeding those events into 9x's mouse/keyboard (VMOUSE and
+ * the keyboard VxD).  That is the next step and it is a different kind of work
+ * - the 9x virtual device APIs - which is why this file is written as a
+ * complete, testable device driver first: the events, the polling and the
+ * buffers are what that step consumes.  For DOS the same front end feeds an
+ * INT 33h mouse driver.
+ */
+#include "vxd9x.h"
+#include "v9x32.h"
+
+#define VINPUT9X_PAGES      16
+#define VINPUT9X_MEM_SIZE   (VINPUT9X_PAGES * 4096UL)
+#define VINPUT9X_BUF        512         /* an event buffer: up to 64 events */
+#define VINPUT9X_POLL_US    20000UL     /* a fifth of a second: an event queue
+                                           can be polled far faster than the
+                                           serial one, and nothing is lost -
+                                           the device keeps the events */
+#define VINPUT9X_INIT_ORDER 0x000000E0UL
+
+static u8 started;
+static vdev32_t *input;
+static u32 buf_phys;
+static u32 tick_handle;
+static u32 events_seen;
+static u32 keys_seen, moves_seen;
+
+static vinput_event32_t evbuf[64];
+static char devname[132];
+
+/* ------------------------------------------------------------------ *
+ * the COM1 log
+ * ------------------------------------------------------------------ */
+void v9x_log(const char *s)
+{
+    while (*s) {
+        u32 guard = 1000000UL;
+
+        while (!(x_inb(0x3FD) & 0x20) && --guard)
+            ;
+        x_outb(0x3F8, (u8)*s++);
+    }
+}
+
+static void loghex(u32 v, int digits)
+{
+    char b[9];
+    int i;
+
+    for (i = 0; i < digits; i++) {
+        u32 d = (v >> ((digits - 1 - i) * 4)) & 0xF;
+
+        b[i] = (char)(d < 10 ? '0' + d : 'A' + (d - 10));
+    }
+    b[digits] = 0;
+    v9x_log(b);
+}
+
+static void logdec(s32 v)
+{
+    char b[12];
+    int i = 11;
+    u32 u = (v < 0) ? (u32)(-v) : (u32)v;
+
+    b[i] = 0;
+    do {
+        b[--i] = (char)('0' + (u % 10));
+        u /= 10;
+    } while (u && i > 0);
+    if (v < 0)
+        b[--i] = '-';
+    v9x_log(&b[i]);
+}
+
+static const char *evname(u16 type)
+{
+    switch (type) {
+    case VINPUT_EV_SYN: return "EV_SYN";
+    case VINPUT_EV_KEY: return "EV_KEY";
+    case VINPUT_EV_REL: return "EV_REL";
+    case VINPUT_EV_ABS: return "EV_ABS";
+    default:            return "EV_?";
+    }
+}
+
+static const char *codename(u16 type, u16 code)
+{
+    if (type == VINPUT_EV_KEY) {
+        switch (code) {
+        case VINPUT_BTN_LEFT:
+        case VINPUT_BTN_RIGHT:
+        case VINPUT_BTN_MIDDLE:
+            return "BTN";
+        default:
+            return "KEY";
+        }
+    }
+    if (type == VINPUT_EV_REL || type == VINPUT_EV_ABS)
+        return code == 0 ? "X" : (code == 1 ? "Y" : "Z");
+    return "code";
+}
+
+/* ------------------------------------------------------------------ *
+ * the poll: VMM calls this from the time-out (the trampoline is in
+ * win9x/serial/vscon9x_tick.asm, which the serial VxD also links)
+ * ------------------------------------------------------------------ */
+extern u8 Vscon9x_Tick[];
+
+#pragma aux VscOn9x_Poll "_*"
+
+void VscOn9x_Poll(void)
+{
+    int n, i;
+
+    if (!started || !input)
+        return;
+
+    n = v32_input_poll(input, buf_phys, VINPUT9X_BUF, evbuf, 64);
+    for (i = 0; i < n; i++) {
+        events_seen++;
+        if (evbuf[i].type == VINPUT_EV_KEY)
+            keys_seen++;
+        else
+            moves_seen++;
+        v9x_log("VINPUT9X: ");
+        v9x_log(evname(evbuf[i].type));
+        v9x_log(" ");
+        v9x_log(codename(evbuf[i].type, evbuf[i].code));
+        v9x_log(" ");
+        logdec((s32)evbuf[i].value);
+        v9x_log(" (type ");
+        loghex(evbuf[i].type, 4);
+        v9x_log(" code ");
+        loghex(evbuf[i].code, 4);
+        v9x_log(")\r\n");
+    }
+
+    tick_handle = vxd_set_time_out(vxd_cur_vm_handle(), (u32)Vscon9x_Tick,
+                                   VINPUT9X_POLL_US, 0);
+}
+
+/* ------------------------------------------------------------------ *
+ * bring-up
+ * ------------------------------------------------------------------ */
+static int vinput_start(void)
+{
+    vdev32_t *v;
+    u8 *mem;
+    u32 phys = 0;
+    vinput_absinfo32_t abs_x, abs_y;
+    int have_abs = 0;
+
+    if (started)
+        return 0;
+    started = 1;
+
+    v9x_log("\r\nVINPUT9X: virtio-input VxD for Windows 9x\r\n");
+
+    v32_scan();
+    v = v32_find(VTYPE_INPUT, 0);
+    if (!v) {
+        v9x_log("VINPUT9X: no virtio-input device on the PCI bus\r\n");
+        return -1;
+    }
+    input = v;
+
+    mem = (u8 *)vxd_page_alloc(VINPUT9X_PAGES,
+                               PageContig | PageFixed | PageZeroInit, &phys);
+    if (!mem || !phys) {
+        v9x_log("VINPUT9X: no contiguous page locked memory\r\n");
+        return -1;
+    }
+    v9x_mem = mem;
+    v9x_mem_phys = phys;
+    v9x_mem_size = VINPUT9X_MEM_SIZE;
+    vx.arena_next = 0;
+
+    v9x_log("VINPUT9X: at ");
+    loghex(v->bus, 2);
+    v9x_log(":");
+    loghex(v->dev, 2);
+    v9x_log(".");
+    loghex(v->fn, 2);
+    v9x_log(" io ");
+    loghex(v->iobase, 4);
+    v9x_log(" arena ");
+    loghex(phys, 8);
+    v9x_log("\r\n");
+
+    if (v32_setup(v, 0)) {
+        v9x_log("VINPUT9X: transport setup failed\r\n");
+        return -1;
+    }
+    if (v32_input_attach(v) < 0) {
+        v9x_log("VINPUT9X: queue setup failed\r\n");
+        return -1;
+    }
+    v32_ready(v);
+
+    /* the configuration window: what is this device, and how wide is it? */
+    if (v32_input_name(v, devname, sizeof(devname) - 1) > 0) {
+        v9x_log("VINPUT9X: device name \"");
+        v9x_log(devname);
+        v9x_log("\"\r\n");
+    }
+    if (v32_input_absinfo(v, VINPUT_ABS_X, &abs_x) == 0 &&
+        v32_input_absinfo(v, VINPUT_ABS_Y, &abs_y) == 0) {
+        have_abs = 1;
+        v9x_log("VINPUT9X: absolute x ");
+        logdec((s32)abs_x.min);
+        v9x_log("..");
+        logdec((s32)abs_x.max);
+        v9x_log(" y ");
+        logdec((s32)abs_y.min);
+        v9x_log("..");
+        logdec((s32)abs_y.max);
+        v9x_log("\r\n");
+    }
+    v9x_log(have_abs ? "VINPUT9X: a pointer device (absolute)\r\n"
+                     : "VINPUT9X: not a pointer device (no ABS axes)\r\n");
+
+    buf_phys = v32_arena(VINPUT9X_BUF + 16);
+    if (!buf_phys) {
+        v9x_log("VINPUT9X: no room for the event buffer\r\n");
+        return -1;
+    }
+    if (v32_input_post(v, buf_phys, VINPUT9X_BUF)) {
+        v9x_log("VINPUT9X: could not post the event buffer\r\n");
+        return -1;
+    }
+
+    tick_handle = vxd_set_time_out(vxd_cur_vm_handle(), (u32)Vscon9x_Tick,
+                                   VINPUT9X_POLL_US, 0);
+    v9x_log("VINPUT9X: event buffer posted, polling every ");
+    logdec(VINPUT9X_POLL_US);
+    v9x_log(" us\r\nVINPUT9X: result ok=1\r\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * the DDB and the control procedure
+ * ------------------------------------------------------------------ */
+#pragma aux Vxd_Control_Handler "_*"
+
+#pragma data_seg("_LDATA", "LOCKDATA")
+DDB Vinput9x_DDB = {
+    0,                              /* DDB_Next (VMM fills in)          */
+    DDB_SDK_VERSION,                /* DDB_SDK_Version                  */
+    0,                              /* DDB_Req_Device_Number            */
+    1, 0,                           /* DDB_Dev_Major/Minor_Version      */
+    0,                              /* DDB_Flags                        */
+    { 'V','I','N','P','U','T','9','X' },
+    VINPUT9X_INIT_ORDER,            /* DDB_Init_Order                   */
+    (u32)Vxd_Control_Entry,         /* DDB_Control_Proc (VxD procedure) */
+    0, 0, 0, 0, 0,                  /* V86/PM API procs, CSIPs, refdata */
+    0, 0, 0,                        /* service tables                   */
+    0,                              /* DDB_Prev                         */
+    0,                              /* DDB_Size                         */
+    0, 0, 0                         /* reserved                         */
+};
+#pragma data_seg()
+
+u32 Vxd_Control_Handler(u32 hVM, u32 msg, u32 refdata, u32 param)
+{
+    (void)hVM;
+    (void)refdata;
+    (void)param;
+
+    switch (msg) {
+    case SYS_DEVICE_INIT:
+        v9x_log("VINPUT9X: SYS_DEVICE_INIT\r\n");
+        vinput_start();
+        break;
+    case SYS_DEVICE_EXIT:
+        v9x_log("VINPUT9X: SYS_DEVICE_EXIT, events ");
+        logdec((s32)events_seen);
+        v9x_log(" (keys ");
+        logdec((s32)keys_seen);
+        v9x_log(", motion ");
+        logdec((s32)moves_seen);
+        v9x_log(")\r\n");
+        if (tick_handle) {
+            vxd_cancel_time_out(tick_handle);
+            tick_handle = 0;
+        }
+        started = 0;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+#pragma aux DriverEntry "_*"
+
+u32 DriverEntry(u32 hVM, u32 hReg, u32 refdata, u32 cmd)
+{
+    (void)hVM;
+    (void)hReg;
+    (void)refdata;
+    (void)cmd;
+
+    v9x_log("VINPUT9X: DriverEntry\r\n");
+    vinput_start();
+    return 0x00010000UL;
+}

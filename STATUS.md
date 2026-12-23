@@ -163,7 +163,8 @@ segment made of COM1 port numbers said "the frame was overwritten" at a glance.
   virtio-net on slirp: `PKTRESULT info=1 mac=1 send=1 rx=1` - driver_info,
   access_type/get_address, send_pkt, receive by polling the used ring from
   INT 0x1C, and the client upcall (AX=0 for a buffer, AX=1 with the frame).
-  The 9x NDIS miniport is still to do (design in `docs/net-dos.md`).
+  The 9x NDIS miniport is `win9x/net/vnet9x.c` - see the section below and
+  `docs/net-9x.md` for the interface facts it depends on.
 
 ## virtio-serial (DOS) - built, not yet verified (2026-12-23)
 
@@ -295,3 +296,75 @@ it is deliberately not in the suite's default list, so CI stays green.
   unattended `MSBATCH.INF`, driven over QMP).  Win98 SE install works; the
   Windows ME ISO on archive.org advertises a product key that its own setup
   rejects, so ME is parked until a valid key is at hand.
+
+
+## Windows 9x: virtio-net as an NDIS 4.0 miniport (2026-12-23)
+
+`win9x/net/vnet9x.c` is the 9x side of virtio-net, and it is built the way the
+in-box drivers on the Windows 98 SE CD are: a **PE32 image** (subsystem native,
+entry point in place, imports resolved by name from `NDIS.SYS`) that NDIS.VXD
+loads through the device node's `DevLoader=*ndis` + `DeviceVxDs=` pair.
+
+Three things had to be established first, and each one is written up in
+`docs/net-9x.md` with the evidence it came from (the CD's own drivers, read
+with `tools/dumppe.py` and `tools/peimport.py`):
+
+* the wrapper is initialised with `NdisInitializeWrapper` (that is the name the
+  9x DDK's own `ndis.h` declares and the shipping drivers import; the NT-style
+  `NdisMInitializeWrapper` also exists inside `NDIS.VXD`);
+* a received frame goes up through `EthFilterDprIndicateReceive`, whose first
+  argument is the Ethernet filter NDIS created for the adapter - the field at
+  `[miniport_handle + 0xD8]` (both Intel's and CNet's drivers generate that
+  exact `push [eax+0xD8]` at their indication call sites).  On 9x
+  `NdisMIndicateReceivePacket` is a *macro*, not one of the names `NDIS.VXD`
+  resolves, so it cannot be used;
+* the DDK ships **no NDIS import library a Watcom link can read** (its
+  `libndis.lib` is OMF, and neither `llvm-dlltool` nor `lld-link /lib` produces
+  something wlink accepts), so `tools/mkimplib.py` generates one in the layout
+  MSVC's `lib.exe` uses - the layout of the DDK's own `scsiport.lib`, which
+  `tests/win9x_check.sh` now proves by regenerating that library and comparing
+  the imports of the two linked images.
+
+The driver polls (one NDIS timer re-armed from its callback, eight receive
+buffers kept posted, the used ring drained in a loop), so it registers no
+interrupt at all - the same rule the DOS drivers follow.  It answers the OIDs
+an Ethernet stack asks for and serves `MiniportTransferData` from the frame it
+last indicated.
+
+Rig: `tests/win9x_net.sh` (two boots - the Startup `.BAT` imports the node, the
+second boot is the load) with `tests/win9x_deploy.py --install-net` and
+`--virtio-net`.  The guest's networking stack is installed (its registry has
+`ndis.vxd`, `vip.386`, `vnetbios.vxd`, `NetClient`, `NetTrans`), which is what
+makes the test possible at all.
+
+## Windows 9x: the VxD foundation was wrong, and is fixed (2026-12-23)
+
+The reason `vrng9x.vxd` loaded but never printed anything is now known:
+`DDB_Control_Proc` was a **C function**.  VMM calls that field as a VxD
+*procedure* - `ebx` = VM, `eax` = message, `esi` = reference data, `edi` =
+parameter, the answer in `eax`, a plain `ret`, no stack arguments (the DDK's
+own dispatcher ends with `clc / ret`, `INC_WIN98_VMM.INC`) - so the C prologue
+read arguments from a stack VMM never wrote and its `ret 16` popped VMM's
+frame away.  `win9x/common/vxdctl.asm` is the trampoline that bridges the two,
+and every VxD in the tree links it now.  The same VMM services are reachable
+without any import library, with the numbers taken from the DDK's service table
+(`win9x/common/vmmsvc.asm`: `_PageAllocate` 83, `_PageFree` 85, and now
+`Set_Global_Time_Out` 60, `Cancel_Time_Out` 62, `Get_Cur_VM_Handle` 1 - the
+first two landing on the documented numbers is what confirms the count).
+
+Two VxDs use that foundation now:
+
+* **virtio-console** (`win9x/serial/vserial9x.c`, `vscon9x.vxd`): brings the
+  console up, writes `VSCON9X: driver ready` to the host and polls the receive
+  queue from a VMM time-out; what the host sends is logged on COM1 and `PING` is
+  answered `PONG`.  That is both directions with no client program, which is why
+  the VxD is built this way - `tests/win9x_console.sh` drives it through a unix
+  socket chardev (`tests/vcon_peer.py` is the host end).  The INT 2Fh / W32
+  client API is the next step.
+* **virtio-input** (`win9x/input/vinput9x.c`, `vinput9x.vxd`): finds the device,
+  reads its name and the absolute range of its axes out of the configuration
+  window (`QEMU Virtio Mouse`, `0..32767`), posts the event queue and prints
+  every event on COM1 decoded.  `tests/win9x_input.sh` injects the events over
+  QMP (`win9x_deploy.py --input-event abs:x=512 btn:left=1`), because an input
+  device is exactly what a headless rig cannot type at.  Feeding 9x's own
+  pointer (VMOUSE) is the next step; the event path it needs is here.

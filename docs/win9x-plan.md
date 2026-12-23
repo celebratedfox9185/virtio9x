@@ -246,3 +246,48 @@ Two things the first attempt taught, both now in the rig:
     leaves the working image's FAT unreadable ("Error reading FAT"), and the
     last attempt lost its boot log that way (`--restore-base`, deploy, boot,
     shut down from the Start menu, then read).
+
+
+## A VxD's control procedure is not a C function (2026-12-23)
+
+The entropy device loaded and stayed silent, and this is why: `DDB_Control_Proc`
+was set to a C function.  VMM does not call that field as a C function - it is
+a **VxD procedure**:
+
+    ebx = VM handle, eax = system control message, esi = reference data,
+    edi = the message's parameter; the answer goes back in eax, `ret` with no
+    stack arguments (the DDK's own dispatcher ends with `clc / ret` -
+    INC_WIN98_VMM.INC, End_Control_Dispatch)
+
+so a compiled C prologue reads arguments from a stack VMM never wrote, and its
+`ret 16` pops VMM's own frame away.  `win9x/common/vxdctl.asm` is the
+trampoline that bridges the two (it forwards the four registers as normal stack
+arguments to the C handler and returns its value with the carry clear), and
+every VxD in the tree links it.  The C handler is named `Vxd_Control_Handler`
+and carries `#pragma aux ... "_*"`, because the trampoline is assembly and
+cannot spell a `@16` decoration.
+
+The same review turned up the other thing to watch on a VxD: the DDB's
+initialiser stores the trampoline's *offset within its object* (the map file
+shows `0003:00000052  _Vxd_Control_Entry`), which is only correct if the loader
+applies an LE fixup to that field.  `tools/dumple.py` prints the DDB it finds
+and warns when the control procedure does not land inside a plausible object,
+and `tests/win9x_console.sh` is the experiment that settles it on a real boot.
+
+## The VxDs that need no DDK
+
+Three VxDs are built and deployed from this tree, all of them with the same
+shape (a DDB, the trampoline, VMM services only, COM1 logging, a poll from a
+VMM time-out when they need one):
+
+    tools/build_win9x.sh serial      # vscon9x.vxd   virtio-console
+    tools/build_win9x.sh input       # vinput9x.vxd  virtio-input
+    tools/build_win9x.sh rng         # vrng9x.vxd    virtio-rng
+
+and they are installed with plain file operations, because a static VxD needs
+nothing else:
+
+    tests/win9x_deploy.py --inject build/vscon9x.vxd:WINDOWS/SYSTEM/VSCON9X.VXD
+    tests/win9x_deploy.py --system-ini-device VSCON9X.VXD
+
+which is what `tests/win9x_console.sh` and `tests/win9x_input.sh` do.

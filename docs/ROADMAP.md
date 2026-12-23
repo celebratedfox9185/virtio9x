@@ -20,7 +20,7 @@ everything (tools, media, the installed 98 SE image, the QMP tricks, the traps):
 | virtio-blk | **done** (`VBLK.SYS`, DOS drive letter, partitions, BPB) | miniport model chosen, not linked yet |
 | virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | `vscsi9x.c` **links** into `vscsi9x.mpd` (a PE, as a 9x storage driver is - see `win9x-plan.md`); install on the VM not confirmed yet |
 | virtio-rng | **done** (`VRNG.SYS`, `VRNG$` character device) | `vrng9x.vxd` needs no imports - buildable today |
-| virtio-net | **done** (`VNET.SYS`, Crynwr packet driver, ARP round trip verified) | NDIS miniport not started |
+| virtio-net | **done** (`VNET.SYS`, Crynwr packet driver, ARP round trip verified) | `vnet9x.sys`, an **NDIS 4.0 miniport** - builds with no DDK (generated import library), INF and headless deploy rig done; whether 9x's NDIS loads it is the open question (`tests/win9x_net.sh`) |
 | tools | VPROBE, VDIR, VMAP, VNETINFO, SEROUT, I13TST | - |
 | test rigs | headless QEMU + FreeDOS floppy builder, 86Box as conformance target | Win98 SE unattended install in QEMU, headless driver install rig (`tests/win9x_deploy.py`) |
 
@@ -35,7 +35,13 @@ Two findings shape everything below:
   wlink builds it with `format windows nt` and the DDK's COFF import library
   works; the earlier "9x storage needs Microsoft's linker" was a symptom of
   linking the wrong format.  A **VxD** (rng, serial, input) still has to avoid
-  imports, because *that* format has none.
+  imports, because *that* format has none - everything it needs is a VMM
+  service (the numbers are in `win9x/common/vmmsvc.asm`, taken from the DDK's
+  service table), and its `DDB_Control_Proc` must be a VxD *procedure*, not a C
+  function (`win9x/common/vxdctl.asm`; see `docs/win9x-plan.md`).  A **network**
+  miniport is a PE image like the storage one but resolves its imports from
+  `NDIS.SYS`, whose import library the DDK does not ship and
+  `tools/mkimplib.py` therefore generates.
 
 ---
 

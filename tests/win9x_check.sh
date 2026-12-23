@@ -33,6 +33,29 @@ if [ "${1:-}" != "--no-build" ]; then
     bash "$ROOT/tools/build_win9x.sh" net || rc=1
     python3 "$ROOT/tools/dumppe.py" --check "$BUILD/vnet9x.sys" || rc=1
 
+    # The VxDs need no DDK either, and what has to be checked about one is that
+    # its Device Descriptor Block is really in the image and that the entry
+    # point's descriptor is wired to something: tools/dumple.py finds the DDB
+    # and says where its control procedure lands.
+    for vxd in serial input rng; do
+        step "build the $vxd VxD"
+        bash "$ROOT/tools/build_win9x.sh" "$vxd" > "$BUILD/$vxd.build.log" 2>&1 || {
+            rc=1; tail -5 "$BUILD/$vxd.build.log"; continue; }
+        out=$(python3 "$ROOT/tools/dumple.py" "$BUILD/"*."vxd" 2>/dev/null | head -40)
+        case "$vxd" in
+        serial) f="$BUILD/vscon9x.vxd";;
+        input)  f="$BUILD/vinput9x.vxd";;
+        rng)    f="$BUILD/vrng9x.vxd";;
+        esac
+        d=$(python3 "$ROOT/tools/dumple.py" "$f")
+        if printf '%s\n' "$d" | grep -q "DDB '"; then
+            printf '%s\n' "$d" | grep "DDB '" | sed 's/^/  /'
+        else
+            echo "  ! $f: no DDB found in the image"
+            rc=1
+        fi
+    done
+
     if [ $have_ddk = 1 ]; then
         step "build against the DDK at $DKROOT"
         bash "$ROOT/tools/build_win9x.sh" scsi || rc=1

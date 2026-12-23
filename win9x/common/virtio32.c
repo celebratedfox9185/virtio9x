@@ -178,13 +178,17 @@ static u8 type_from(u16 vendor, u16 device, u16 subsys)
     if (t >= 1 && t <= 0x40)
         return (u8)t;                   /* subsystem ID carries the type */
     if ((device & 0xFF00) == 0x1000) {
-        switch (device & 0x0F) {        /* legacy numbering, as a fallback */
-        case 0:  return VTYPE_NET;
-        case 1:  return VTYPE_BLK;
-        case 3:  return VTYPE_CONSOLE;
-        case 4:  return VTYPE_SCSI;
-        case 5:  return VTYPE_RNG;
-        case 9:  return VTYPE_INPUT;
+        /* the legacy PCI numbering (which is *not* the virtio type): net 0,
+         * block 1, console 3, scsi 4, rng 5, 9p 9, input 0x12.  The whole
+         * low byte matters, not just its low nibble: 0x12 is input, and
+         * masking it with 0x0F would read as the block device. */
+        switch (device & 0xFF) {
+        case 0x00: return VTYPE_NET;
+        case 0x01: return VTYPE_BLK;
+        case 0x03: return VTYPE_CONSOLE;
+        case 0x04: return VTYPE_SCSI;
+        case 0x05: return VTYPE_RNG;
+        case 0x12: return VTYPE_INPUT;
         default: return 0;
         }
     }

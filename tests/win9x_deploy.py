@@ -149,10 +149,16 @@ def hive_check(where):
     mtool("mcopy", "-i", MFILE, "-o", "::/WINDOWS/SYSTEM.DAT", out)
     d = open(out, "rb").read()
     print("[hive %s] %d bytes" % (where, len(d)))
-    for pat, what in ((b"VSCSI9X", "class node"), (b"MatchingDeviceId", "MatchingDeviceId"),
-                      (b"PCI\\VEN_1AF4", "PCI id"), (b"SCSI\\0000", "Enum Driver ref"),
-                      (b"Enum\\PCI", "Enum\\PCI branch")):
-        print("    %-22s %d" % (what, d.count(pat)))
+    for pat, what in ((b"VSCSI9X", "SCSI class node"),
+                      (b"VNET9X", "Net class node"),
+                      (b"MatchingDeviceId", "MatchingDeviceId"),
+                      (b"PCI\\VEN_1AF4", "PCI id"),
+                      (b"SCSI\\0000", "Enum Driver ref (scsi)"),
+                      (b"Net\\0000", "Enum Driver ref (net)"),
+                      (b"Enum\\PCI", "Enum\\PCI branch"),
+                      (b"ndis.vxd", "NDIS.VXD (the wrapper is installed)"),
+                      (b"DeviceVxDs", "DeviceVxDs")):
+        print("    %-34s %d" % (what, d.count(pat)))
     return 0
 
 
@@ -189,6 +195,46 @@ def system_ini_device(vxd):
         f.write(data)
     mtool("mcopy", "-i", MFILE, "-o", local, "::/WINDOWS/SYSTEM.INI")
     print("[win9x_deploy] SYSTEM.INI: [386Enh] device=%s" % vxd.upper())
+    return 0
+
+
+def input_event(args):
+    """Push input events into the guest over QMP.
+
+    virtio-input is how a test reaches the guest's input event path without a
+    display: the events a real mouse or keyboard would produce are injected
+    here, the device hands them to the driver through its event queue, and the
+    driver logs them on COM1.  The mini-language is one event per --input-event:
+
+        abs:x=100     abs:y=200      absolute pointer position
+        rel:y=-1      rel:x=5        a wheel step / relative motion
+        btn:left=1    btn:right=0    a button press or release
+        key:a=1       key:enter=0    a key press or release (QEMU qcodes)
+
+    A SYN is not needed: the device adds EV_SYN itself for each report.
+    """
+    evs = []
+    for spec in args.input_event:
+        kind, _, val = spec.partition(":")
+        name, _, num = val.partition("=")
+        down = "true" if num == "1" else "false"
+        if kind == "abs":
+            evs.append('{"type":"abs","data":{"axis":"%s","value":%d}}'
+                       % (name, int(num)))
+        elif kind == "rel":
+            evs.append('{"type":"rel","data":{"axis":"%s","value":%d}}'
+                       % (name, int(num)))
+        elif kind == "btn":
+            evs.append('{"type":"btn","data":{"down":%s,"button":"%s"}}'
+                       % (down, name))
+        elif kind == "key":
+            evs.append('{"type":"key","data":{"down":%s,"key":'
+                       '{"type":"qcode","data":"%s"}}}' % (down, name))
+        else:
+            raise SystemExit("input-event: cannot read %r" % spec)
+    out = qmp('{"execute":"input-send-event","arguments":{"events":[%s]}}'
+              % ",".join(evs))
+    print("[win9x_deploy] input events %s -> %s" % (args.input_event, out))
     return 0
 
 
@@ -505,6 +551,19 @@ def start(args):
     if args.virtio_net:
         cmd += ["-netdev", "user,id=net0",
                 "-device", "virtio-net-pci,netdev=net0,romfile="]
+    if args.virtio_console:
+        # the console the guest driver talks to: a unix socket the test rig
+        # connects to (tests/vcon_peer.py), so both directions are visible
+        if os.path.exists(args.virtio_console):
+            os.unlink(args.virtio_console)
+        cmd += ["-chardev", "socket,id=vcon,path=%s,server=on,wait=off"
+                % args.virtio_console,
+                "-device", "virtio-serial-pci",
+                "-device", "virtserialport,chardev=vcon,name=virtio9x.console"]
+    if args.virtio_input:
+        # the card the input driver drives; the option ROM is off for the same
+        # reason it is off on the network card: nothing should try to boot it
+        cmd += ["-device", "virtio-%s-pci,romfile=" % args.virtio_input]
     for extra in args.extra or []:
         cmd += extra.split()
     # A virtio disk may *not* be attached at boot: SeaBIOS boots every hard
@@ -609,6 +668,15 @@ def main():
     ap.add_argument("--virtio-net", action="store_true",
                     help="attach a virtio-net card on QEMU's user-mode "
                          "network (10.0.2.x), option ROM disabled")
+    ap.add_argument("--virtio-console", metavar="SOCK",
+                    help="attach a virtio-serial controller whose first port "
+                         "is a unix socket at SOCK (tests/vcon_peer.py is the "
+                         "host end of that console)")
+    ap.add_argument("--virtio-input", choices=["mouse", "keyboard", "tablet"],
+                    help="attach that virtio-input device")
+    ap.add_argument("--input-event", action="append", metavar="SPEC",
+                    help="push one input event (abs:x=100, btn:left=1, "
+                         "key:a=1, rel:y=-1)")
     ap.add_argument("--make-disk", metavar="IMG",
                     help="just build that test disk")
     ap.add_argument("--keys", action="append", metavar="COMBO",
@@ -653,6 +721,8 @@ def main():
     if args.make_disk:
         make_scsi_disk(args.make_disk)
         return 0
+    if args.input_event:
+        return input_event(args)
     if args.keys:
         for combo in args.keys:
             print("[win9x_deploy] keys %s -> %s" % (combo, send_keys(combo.split('+'))))

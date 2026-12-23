@@ -35,10 +35,10 @@ compiled and/or linked, not yet verified end to end · **not started**.
 | **virtio-blk** | **done** — `VBLK.SYS`: drive letter, MBR + extended partitions, BPB; through DOS `DIR C:\`, `AH=36h`, file sizes and free clusters all correct | **builds** — `win9x/blk/vblk9x.c` is a SCSIPORT miniport that translates the CDBs 9x sends into virtio-blk requests (INQUIRY/READ CAPACITY answered locally, READ/WRITE/SYNCHRONIZE CACHE to the device), linked into `vblk9x.mpd` with its `.INF`; loaded only as far as the scsi one until the install works |
 | **virtio-scsi** | **done** — `VSCSI.SYS`: targets 0-7, partition table + BPB, same end-to-end test as blk | **builds, installed, not loaded yet** — `win9x/scsi/vscsi9x.c` links into `vscsi9x.mpd` (a PE32, the format a 9x storage driver really is — see `docs/win9x-plan.md`), `vscsi9x.inf` and the headless deploy rig are done; IOS does not pick the port driver up from a hand-written registry node yet |
 | **virtio-rng** | **done** — `VRNG.SYS`, the `VRNG$` character device; `RNGTEST` reads bytes through DOS | **builds and deploys, not verified** — `vrng9x.vxd` (an LE VxD, no imports: VMM services only) loads from `SYSTEM.INI`, but it does not log on COM1 yet; `docs/win9x-plan.md` has the three things learned and the next step |
-| **virtio-net** | **done** — `VNET.SYS`, a Crynwr packet driver on `INT 0x60`; an ARP request through it is answered and delivered (`PKTRESULT info=1 mac=1 send=1 rx=1`), then `VNTTEST` does the same through both queues | **not started** — an NDIS 4 miniport; the DDK's `ndis.h` and samples are unpacked, design notes in `docs/net-dos.md` |
+| **virtio-net** | **done** — `VNET.SYS`, a Crynwr packet driver on `INT 0x60`; an ARP request through it is answered and delivered (`PKTRESULT info=1 mac=1 send=1 rx=1`), then `VNTTEST` does the same through both queues | **builds, deploys, load not confirmed yet** — `vnet9x.sys`, an NDIS 4.0 miniport: a PE32 image whose imports resolve by name from `NDIS.SYS`, with its INF, its own import library (generated — the DDK ships none that wlink can read) and a headless install rig.  `docs/net-9x.md` has the 9x-specific interface facts and the evidence for each |
 | INT 13h hook (`VBLK.SYS /I13`, option ROM) | **done** — fixed 2026-12-23 (a stack collision, an ES/DI clobber in the INT 13h helper, and a wrong segment in the test tool); `tests/run_all.sh i13` reads a sector through INT 13h from a hot-plugged disk and `I13READ.EXE` is the tool | same code |
-| virtio-serial / virtio-console | **one direction verified** — `VIRTCON.SYS` (the `VIRTCON$` byte pipe) comes up against QEMU's virtio-serial and its write reaches the host (a `--serial-file` chardev receives `VIRTCON: driver ready`); host -> guest (the peer's reply, which is what `VSERTEST` waits for) is still unproven, and the boot does not reach AUTOEXEC after the driver's init | **not started** — VxD with the same INT 2Fh API, S-M |
-| virtio-input (absolute mouse, `INT 33h`) | **not started** — S-M | **not started** — or keep PS/2 and only fix DOS, M |
+| virtio-serial / virtio-console | **one direction verified** — `VIRTCON.SYS` (the `VIRTCON$` byte pipe) comes up against QEMU's virtio-serial and its write reaches the host (a `--serial-file` chardev receives `VIRTCON: driver ready`); host -> guest (the peer's reply, which is what `VSERTEST` waits for) is still unproven, and the boot does not reach AUTOEXEC after the driver's init | **builds, deploys** — `vscon9x.vxd`: a VMM-only VxD that brings the console up, greets the host, and polls the receive queue from a VMM time-out (a line the host sends is logged, `PING` is answered `PONG`), which is both directions with no client program; the INT 2Fh / W32 client API is the next step |
+| virtio-input (absolute mouse, `INT 33h`) | **not started** — S-M (the front end exists: `win9x/common/vinput32.c` is the 32-bit one, the 16-bit twin is the next piece) | **builds, deploys** — `vinput9x.vxd`: finds the device, reads its name and absolute axis range out of the configuration window, posts the event queue and prints every event on COM1, so `tests/win9x_input.sh` drives it with QMP-injected mouse/keyboard events.  Feeding 9x's own pointer (VMOUSE) is the next step |
 | virtio-gpu, 2D only | **not started** — present as VESA/VBE from our own INT 10h handler, M | **not started** — DIB-engine display driver (VBEMP as reference), L |
 | virtio-9p / virtio-fs + FAT synthesis layer | **not started** — host directory as a drive letter with VFAT long names, L (RO), XL (RW) | free once the miniport loads, since it is *still just a disk* |
 | virtio-balloon, virtio-snd, virtio-vsock, virtio-gpu/3D | see the reality check in `docs/ROADMAP.md` (balloon: low value; snd: the SB emulation is the work; vsock: host side may not be available here; 3D: a research project) | — |
@@ -71,6 +71,12 @@ tests/run_all.sh                       # or: tests/run_all.sh probe blk
 DDKROOT=~/ddk/win98ddk tools/build_win9x.sh scsi
 tests/win9x_check.sh                   # build + check the PE that came out
 
+# the 9x drivers that need no closed DDK at all (own header, generated imports)
+tools/build_win9x.sh net               # vnet9x.sys     (NDIS 4.0 miniport)
+tools/build_win9x.sh serial            # vscon9x.vxd    (virtio-console)
+tools/build_win9x.sh input             # vinput9x.vxd   (virtio-input)
+tools/build_win9x.sh rng               # build/vrng9x.vxd
+
 # Windows 9x machine: unpack the installed base image, then run the deploy
 tests/win9x_install.py --restore-base  # images/win98se-base.img.xz (git-lfs)
 tests/win9x_deploy.py --install build/vscsi9x.mpd
@@ -93,7 +99,8 @@ note, and is the page to read before a test run.
 | `dos/blk/`, `dos/net/`, `dos/rng/` | the `.SYS` drivers: block device (`VBLK.SYS`/`VSCSI.SYS` from one source), `VNET.SYS` packet driver, `VRNG$` character device |
 | `dos/tools/` | the DOS-side test programs |
 | `win9x/common/` | the 32-bit core (`virtio32.c`) and the port I/O helpers (`io32.asm`) |
-| `win9x/scsi/` | the SCSIPORT miniport (`vscsi9x.c`) and its `.INF` |
+| `win9x/scsi/`, `win9x/blk/`, `win9x/net/` | the miniports: SCSIPORT (`vscsi9x.c`), virtio-blk (`vblk9x.c`), virtio-net as an NDIS 4.0 miniport (`vnet9x.c`, `.inf`, `ndis9x.def`) and their install files |
+| `win9x/serial/`, `win9x/input/`, `win9x/rng/` | the VxDs: virtio-console (`vserial9x.c`), virtio-input (`vinput9x.c`), the entropy device (`vrng9x.c`, the template all three follow) |
 | `win9x/inc/`, `win9x/test/` | 32-bit headers, a minimal VxD used while bringing the toolchain up |
 | `tests/` | the DOS harness and suite, the 9x machine rig, deploy rig and checks |
 | `tools/` | build scripts, CI dependency fetch, the pitfall linter, PE/mpd inspection tools |
@@ -109,6 +116,8 @@ note, and is the page to read before a test run.
 | `docs/ROADMAP.md` | where the pack stands and what is worth building next (tiers 0-3, effort, q35 story) |
 | `docs/win9x-plan.md` | the 9x side in detail: what a 9x storage driver really is, the link recipe, the install, the deploy state |
 | `docs/net-dos.md` | the virtio-net front end, the packet driver API, and the 9x NDIS design |
+| `docs/net-9x.md` | the 9x side of virtio-net in detail: what a 9x NIC driver is, the interface facts and the in-box drivers they were read off, the generated import library, the install, the test |
+| `docs/repo-audit.md` | the state of the repository itself (git/remote, builds, what holds up, what was wrong) |
 | `docs/86box-virtio-bugs.md` | bugs found in the 86Box virtio device family (the second implementation to test against) |
 
 ## CI

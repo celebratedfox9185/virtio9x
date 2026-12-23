@@ -5,6 +5,8 @@
 #   tools/build_win9x.sh scsi       # only the virtio-scsi miniport
 #   tools/build_win9x.sh blk        # only the virtio-blk miniport
 #   tools/build_win9x.sh net        # only the virtio-net NDIS 4.0 miniport
+#   tools/build_win9x.sh serial     # only the virtio-console VxD
+#   tools/build_win9x.sh input      # only the virtio-input VxD
 #   tools/build_win9x.sh rng        # only the entropy VxD
 #
 # The `net` target is the one that needs no DDK at all: the NDIS 4.0 interface
@@ -74,6 +76,14 @@ build_io32() {
     [ -f "$BUILD/w9x-io32.obj" ] && return 0
     echo "  ASM  win9x/common/io32.asm"
     nasm -f obj -o "$BUILD/w9x-io32.obj" "$ROOT/win9x/common/io32.asm"
+}
+
+build_vxdctl() {
+    # the DDB_Control_Proc trampoline every VxD in this tree links: VMM calls
+    # the field as a VxD procedure (registers, plain ret, carry), not as a C
+    # function - see win9x/common/vxdctl.asm
+    echo "  ASM  win9x/common/vxdctl.asm"
+    nasm -f obj -o "$BUILD/w9x-vxdctl.obj" "$ROOT/win9x/common/vxdctl.asm"
 }
 
 build_scsi() {
@@ -191,10 +201,75 @@ EOF
     ls -l "$BUILD/vnet9x.sys"
 }
 
+build_serial() {
+    # virtio-console as a VxD (win9x/serial/vserial9x.c).  Like the entropy
+    # VxD it needs no import library: everything it calls is a VMM service.
+    build_io32
+    build_vxdctl
+    echo "  ASM  win9x/common/vmmsvc.asm"
+    nasm -f obj -o "$BUILD/w9x-vmmsvc.obj" "$ROOT/win9x/common/vmmsvc.asm"
+    echo "  ASM  win9x/serial/vscon9x_tick.asm"
+    nasm -f obj -o "$BUILD/w9x-vscon9x-tick.obj" \
+        "$ROOT/win9x/serial/vscon9x_tick.asm"
+    $CC $CFLAGS -fo="$BUILD/w9x-virtio32s.obj" "$ROOT/win9x/common/virtio32.c"
+    $CC $CFLAGS -fo="$BUILD/w9x-vserial32.obj" "$ROOT/win9x/common/vserial32.c"
+    echo "  CC   win9x/serial/vserial9x.c  (VxD, needs no DDK)"
+    $CC $CFLAGS -I"$ROOT/win9x/inc" -fo="$BUILD/w9x-vserial9x.obj" \
+        "$ROOT/win9x/serial/vserial9x.c"
+    echo "  LINK vscon9x.vxd"
+    wlink format windows vxd static \
+        name "$BUILD/vscon9x.vxd" \
+        option map="$BUILD/vscon9x.map", nodefaultlibs, start=_Vscon9x_DDB \
+        export Vscon9x_DDB=_Vscon9x_DDB \
+        file "$BUILD/w9x-vserial9x.obj" \
+        file "$BUILD/w9x-vserial32.obj" \
+        file "$BUILD/w9x-virtio32s.obj" \
+        file "$BUILD/w9x-vmmsvc.obj" \
+        file "$BUILD/w9x-vxdctl.obj" \
+        file "$BUILD/w9x-vscon9x-tick.obj" \
+        file "$BUILD/w9x-io32.obj" \
+        > "$BUILD/vscon9x.link.log" 2>&1 || { cat "$BUILD/vscon9x.link.log"; return 1; }
+    python3 "$ROOT/tools/dumple.py" "$BUILD/vscon9x.vxd" | head -8
+    ls -l "$BUILD/vscon9x.vxd"
+}
+
+build_input() {
+    # virtio-input as a VxD (win9x/input/vinput9x.c): also VMM-only, and it
+    # shares the time-out trampoline with the console VxD.
+    build_io32
+    build_vxdctl
+    echo "  ASM  win9x/common/vmmsvc.asm"
+    nasm -f obj -o "$BUILD/w9x-vmmsvc.obj" "$ROOT/win9x/common/vmmsvc.asm"
+    echo "  ASM  win9x/serial/vscon9x_tick.asm  (the shared poll trampoline)"
+    nasm -f obj -o "$BUILD/w9x-vscon9x-tick.obj" \
+        "$ROOT/win9x/serial/vscon9x_tick.asm"
+    $CC $CFLAGS -fo="$BUILD/w9x-virtio32i.obj" "$ROOT/win9x/common/virtio32.c"
+    $CC $CFLAGS -fo="$BUILD/w9x-vinput32.obj" "$ROOT/win9x/common/vinput32.c"
+    echo "  CC   win9x/input/vinput9x.c  (VxD, needs no DDK)"
+    $CC $CFLAGS -I"$ROOT/win9x/inc" -fo="$BUILD/w9x-vinput9x.obj" \
+        "$ROOT/win9x/input/vinput9x.c"
+    echo "  LINK vinput9x.vxd"
+    wlink format windows vxd static \
+        name "$BUILD/vinput9x.vxd" \
+        option map="$BUILD/vinput9x.map", nodefaultlibs, start=_Vinput9x_DDB \
+        export Vinput9x_DDB=_Vinput9x_DDB \
+        file "$BUILD/w9x-vinput9x.obj" \
+        file "$BUILD/w9x-vinput32.obj" \
+        file "$BUILD/w9x-virtio32i.obj" \
+        file "$BUILD/w9x-vmmsvc.obj" \
+        file "$BUILD/w9x-vxdctl.obj" \
+        file "$BUILD/w9x-vscon9x-tick.obj" \
+        file "$BUILD/w9x-io32.obj" \
+        > "$BUILD/vinput9x.link.log" 2>&1 || { cat "$BUILD/vinput9x.link.log"; return 1; }
+    python3 "$ROOT/tools/dumple.py" "$BUILD/vinput9x.vxd" | head -8
+    ls -l "$BUILD/vinput9x.vxd"
+}
+
 build_rng() {
     # The entropy VxD needs no imports at all (it calls VMM only, device id 1),
     # so it can be a good old LE VxD built with wlink.
     build_io32
+    build_vxdctl
     echo "  ASM  win9x/common/vmmsvc.asm"
     nasm -f obj -o "$BUILD/w9x-vmmsvc.obj" "$ROOT/win9x/common/vmmsvc.asm"
     $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
@@ -214,6 +289,7 @@ build_rng() {
         file "$BUILD/w9x-vrng9x.obj" \
         file "$BUILD/w9x-virtio32.obj" \
         file "$BUILD/w9x-vmmsvc.obj" \
+        file "$BUILD/w9x-vxdctl.obj" \
         file "$BUILD/w9x-io32.obj" \
         > "$BUILD/vrng9x.link.log" 2>&1 || { cat "$BUILD/vrng9x.link.log"; return 1; }
     ls -l "$BUILD/vrng9x.vxd"
@@ -233,6 +309,12 @@ blk)
 net)
     build_net
     ;;
+serial)
+    build_serial
+    ;;
+input)
+    build_input
+    ;;
 rng)
     [ -f "$ROOT/win9x/rng/vrng9x.c" ] || { echo "  ! win9x/rng/vrng9x.c not written yet"; exit 1; }
     build_rng
@@ -241,6 +323,8 @@ all)
     have_ddk && build_scsi || true
     have_ddk && build_blk || true
     build_net
+    build_serial
+    build_input
     [ -f "$ROOT/win9x/rng/vrng9x.c" ] && build_rng || true
     ;;
 *)

@@ -191,7 +191,11 @@ static int vrng9x_start(void)
  * one boot: the VxD loaded, no control proc was installed, and COM1 stayed
  * silent).
  * ------------------------------------------------------------------ */
-static u32 Vrng9x_Control(u32 hVM, u32 msg, u32 refdata, u32 param);
+/* The handler the trampoline in win9x/common/vxdctl.asm calls.  The name
+ * template keeps the symbol undecorated ("_Vxd_Control_Handler": the trampoline
+ * calls it by that name) while the build's __stdcall convention is still what
+ * makes it pop its arguments. */
+#pragma aux Vxd_Control_Handler "_*"
 
 #pragma data_seg("_LDATA", "LOCKDATA")
 DDB Vrng9x_DDB = {
@@ -203,7 +207,9 @@ DDB Vrng9x_DDB = {
     /* DDB_Name: exactly eight characters, no terminator */
     { 'V','R','N','G','9','X',' ',' ' },
     VRNG9X_INIT_ORDER,              /* DDB_Init_Order                   */
-    (u32)Vrng9x_Control,            /* DDB_Control_Proc                 */
+    (u32)Vxd_Control_Entry,         /* DDB_Control_Proc (the VxD procedure
+                                       trampoline, not a C function - see
+                                       win9x/inc/vxd9x.h) */
     0, 0, 0, 0, 0,                  /* V86/PM API procs, CSIPs, refdata */
     0, 0, 0,                        /* service tables                   */
     0,                              /* DDB_Prev                         */
@@ -212,7 +218,7 @@ DDB Vrng9x_DDB = {
 };
 #pragma data_seg()
 
-static u32 Vrng9x_Control(u32 hVM, u32 msg, u32 refdata, u32 param)
+u32 Vxd_Control_Handler(u32 hVM, u32 msg, u32 refdata, u32 param)
 {
     (void)hVM;
     (void)refdata;

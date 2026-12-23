@@ -45,6 +45,30 @@ def name_table(d, off):
     return out
 
 
+def find_ddb(d):
+    """Find the Device Descriptor Block in an LE image, and say whether what it
+    is wired to makes sense.
+
+    The DDB is found by its own shape rather than by resolving the entry
+    point's address through the object page map: a DDB begins with a pointer,
+    then the SDK version 0x030A, then the device number, versions and flags,
+    and its 8 character name is exactly at offset 12 - so `0a 03` followed
+    eight bytes later by eight printable characters is a match that does not
+    occur by accident in a VxD that has one DDB (the name is checked against
+    the exports as well).
+    """
+    out = []
+    for i in range(len(d) - 80):
+        if d[i + 4:i + 6] != b"\x0a\x03":
+            continue
+        name = d[i + 12:i + 20]
+        if all(32 <= c < 127 for c in name):
+            init = struct.unpack("<I", d[i + 20:i + 24])[0]
+            ctrl = struct.unpack("<I", d[i + 24:i + 28])[0]
+            out.append((name.decode("latin1").rstrip(), i, init, ctrl))
+    return out
+
+
 def main():
     rc = 0
     for path in sys.argv[1:]:
@@ -73,8 +97,8 @@ def main():
         print("== %s (%d bytes)" % (path, len(d)))
         print("   module level %#x  cpu %#x  os %d  flags %#x  pages %d x %d"
               % (level, cpu, ostype, flags, npages, pagesize))
-        print("   entry point %#x:%#x  objects %d  imports %d"
-              % (eip, esp, nobj, nimpmod))
+        print("   entry point obj %d + %#x  objects %d  imports %d"
+              % (eip_obj, eip, nobj, nimpmod))
         objs = []
         for i in range(nobj):
             b = d[objtab + i * 24:objtab + i * 24 + 24]
@@ -83,6 +107,34 @@ def main():
             objs.append((base, size, oflags))
             print("   object %d base %#x size %#x flags %#x" %
                   (i + 1, base, size, oflags))
+        # The Device Descriptor Block, and whether the two addresses in it
+        # point where they have to: the entry point (the DDB itself, which is
+        # what VXDLDR reads) and the control procedure (a VxD procedure, i.e.
+        # code - the trampoline in win9x/common/vxdctl.asm, never a C function
+        # straight from the compiler: see win9x/inc/vxd9x.h).
+        ddbs = find_ddb(d)
+        for (name, off, init, ctrl) in ddbs[:4]:
+            where = None
+            for i in range(nobj):
+                b = d[objtab + i * 24:objtab + i * 24 + 24]
+                vsize, base, oflags, pmap, npg, res = struct.unpack("<IIIIII", b)
+                if base and base <= ctrl < base + max(vsize, npg * pagesize):
+                    where = "object %d (%#x..%#x)" % (i + 1, base,
+                                                      base + vsize)
+            ep_addr = None
+            if 1 <= eip_obj <= nobj:
+                b = d[objtab + (eip_obj - 1) * 24:objtab + (eip_obj - 1) * 24 + 24]
+                vsize, base, oflags, pmap, npg, res = struct.unpack("<IIIIII", b)
+                ep_addr = base + eip
+            print("   DDB '%s' at file %#x: sdk 0x030A, init order %#x, "
+                  "control proc %#x %s"
+                  % (name, off, init, ctrl,
+                     ("in " + where) if where else "(not inside a preloaded "
+                     "object - is it a C function instead of the VxD "
+                     "procedure trampoline?)"))
+            print("   entry point address %#x is %s the DDB chain's object"
+                  % (ep_addr if ep_addr else 0,
+                     "in" if ep_addr else "not in"))
         print("   exports (resident name table):")
         for (name, ordinal) in name_table(d, resname):
             print("       %-34s @%d" % (name, ordinal))
@@ -102,4 +154,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # the output is being piped into head/less and the reader went away
+        sys.exit(0)

@@ -15,6 +15,8 @@ typedef unsigned char       u8;
 typedef unsigned short      u16;
 typedef unsigned int        u32;
 typedef unsigned __int64    u64;
+typedef void                VOID;
+typedef char                *PCHAR;
 
 /* ---------------------------------------------------------------- *
  * Device Descriptor Block (what VMM reads to find a VxD)
@@ -70,8 +72,33 @@ typedef struct _DDB {
 void *vxd_page_alloc(u32 nPages, u32 type, u32 *physOut);
 void  vxd_page_free(u32 linear, u32 nPages, u32 flags);
 
-/* a VxD "control proc" gets (VM handle, message, refdata ptr, param) */
-typedef u32 (__cdecl *vxd_control_fn)(u32 hVM, u32 msg, u32 refdata, u32 param);
+/* VMM time-outs, which is how a plain VxD polls periodically: the callback is
+ * one-shot and re-arms itself.  The service numbers are the position of the
+ * service in the DDK's own VMM table (win9x/common/vmmsvc.asm has them). */
+u32   vxd_set_time_out(u32 hVM, u32 callback, u32 microSeconds, u32 refdata);
+void  vxd_cancel_time_out(u32 handle);
+u32   vxd_cur_vm_handle(void);
+
+/* ------------------------------------------------------------------ *
+ * the control procedure
+ *
+ * VMM does *not* call DDB_Control_Proc as a C function.  It is a VxD
+ * procedure: ebx = VM handle, eax = the system control message, esi =
+ * reference data, edi = the message's parameter, the result in eax and the
+ * carry flag as the success answer - no stack arguments, and a plain `ret`
+ * (the DDK's End_Control_Dispatch ends with `clc / ret`).  A C function is
+ * therefore the wrong shape for the field, which is what a VxD that loads but
+ * never prints looks like.
+ *
+ * win9x/common/vxdctl.asm is the trampoline that bridges the two: it passes
+ * the four registers as stack arguments to Vxd_Control_Handler (which every
+ * VxD in this tree implements, and which carries the "_*" name template so
+ * its symbol stays undecorated while the build's __stdcall convention makes
+ * it pop its arguments), preserves the registers a VxD procedure must
+ * preserve, and returns the handler's value with the carry clear.
+ * ------------------------------------------------------------------ */
+extern u8 Vxd_Control_Entry[];          /* the trampoline (vxdctl.asm) */
+u32 Vxd_Control_Handler(u32 hVM, u32 msg, u32 refdata, u32 param);
 
 /* port I/O (ring 0, so no privilege games required) */
 u8   inb9x(u16 port);

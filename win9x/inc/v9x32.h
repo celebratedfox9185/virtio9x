@@ -17,6 +17,7 @@ typedef unsigned char       u8;
 typedef unsigned short      u16;
 typedef unsigned int        u32;
 typedef unsigned long long  u64;
+typedef signed int          s32;    /* the logs print negative values too */
 
 /* the memory block the driver hands to the transport (see virtio32.c) */
 extern void *v9x_mem;
@@ -202,6 +203,44 @@ int  v32_net_tx(vnet32_t *n, const void *frame, u32 len);
 int  v32_net_rx_post_all(vnet32_t *n);
 int  v32_net_rx_poll(vnet32_t *n, void **frame, u32 *len);
 int  v32_net_rx_release(vnet32_t *n, int slot);
+
+/* ------------------------------------------------------------------ *
+ * virtio-input (win9x/input/vinput9x.c)
+ *
+ * Not a request-response device: it has an event queue (8 byte events:
+ * type / code / value) and a status queue for LED state, and its
+ * configuration space is a selector window (write the selector, read the
+ * answer from offset 8).  The unpacked halves keep the driver out of the
+ * interface details it does not need.
+ * ------------------------------------------------------------------ */
+typedef struct {
+    u16 type;
+    u16 code;
+    u32 value;
+} vinput_event32_t;
+
+typedef struct {
+    u32 min, max, fuzz, flat, res;
+} vinput_absinfo32_t;
+
+#define VINPUT_EV_SYN       0
+#define VINPUT_EV_KEY       1
+#define VINPUT_EV_REL       2
+#define VINPUT_EV_ABS       3
+#define VINPUT_BTN_LEFT     0x110
+#define VINPUT_BTN_RIGHT    0x111
+#define VINPUT_BTN_MIDDLE   0x112
+#define VINPUT_REL_X        0
+#define VINPUT_REL_Y        1
+#define VINPUT_ABS_X        0
+#define VINPUT_ABS_Y        1
+
+int  v32_input_attach(vdev32_t *v);
+int  v32_input_name(vdev32_t *v, char *dst, u32 max);
+int  v32_input_absinfo(vdev32_t *v, u8 axis, vinput_absinfo32_t *info);
+int  v32_input_post(vdev32_t *v, u32 buf_phys, u32 len);
+int  v32_input_poll(vdev32_t *v, u32 buf_phys, u32 buflen,
+                    vinput_event32_t *out, int max);
 
 /* virtio-console (win9x/serial/vserial9x.c): raw bytes, no header.  The
  * receive buffer is the caller's own page-locked memory and is named by its
