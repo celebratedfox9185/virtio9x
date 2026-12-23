@@ -3,6 +3,7 @@
 #
 #   tools/build_win9x.sh            # build everything
 #   tools/build_win9x.sh scsi       # only the virtio-scsi miniport
+#   tools/build_win9x.sh blk        # only the virtio-blk miniport
 #   tools/build_win9x.sh rng        # only the entropy VxD
 #
 # Needs OpenWatcom (WATCOM env var or ~/tools/ow), nasm, and the Windows 9x
@@ -95,6 +96,33 @@ EOF
     ls -l "$BUILD/vscsi9x.mpd"
 }
 
+build_blk() {
+    # virtio-blk, translated to SCSI CDBs for SCSIPORT (the same .MPD recipe as
+    # the scsi miniport - only the CDB handling differs)
+    build_io32
+    have_ddk || { echo "  ! needs the 9x DDK (DDKROOT)"; return 1; }
+    echo "  CC   win9x/common/virtio32.c"
+    $CC $CFLAGS -fo="$BUILD/w9x-virtio32b.obj" "$ROOT/win9x/common/virtio32.c"
+    echo "  CC   win9x/blk/vblk9x.c"
+    $CC $CFLAGS -I"$DDKINC" -fo="$BUILD/w9x-vblk9x.obj" "$ROOT/win9x/blk/vblk9x.c"
+    cat > "$BUILD/vblk9x.lnk" <<EOF
+format windows nt
+name $BUILD/vblk9x.mpd
+option map=$BUILD/vblk9x.map, nodefaultlibs, start=_DriverEntry, offset=0x10000
+export DriverEntry=_DriverEntry
+runtime native=4.0
+file $BUILD/w9x-vblk9x.obj
+file $BUILD/w9x-virtio32b.obj
+file $BUILD/w9x-io32.obj
+library $DDKLIB/scsiport.lib
+EOF
+    echo "  LINK vblk9x.mpd"
+    wlink @"$BUILD/vblk9x.lnk" > "$BUILD/vblk9x.link.log" 2>&1 || {
+        cat "$BUILD/vblk9x.link.log"; return 1; }
+    python3 "$ROOT/tools/mpdpost.py" "$BUILD/vblk9x.mpd"
+    ls -l "$BUILD/vblk9x.mpd"
+}
+
 build_rng() {
     # The entropy VxD needs no imports at all (it calls VMM only, device id 1),
     # so it can be a good old LE VxD built with wlink.
@@ -130,15 +158,20 @@ scsi)
     have_ddk || { echo "  skipping: no DDK"; exit 1; }
     build_scsi
     ;;
+blk)
+    have_ddk || { echo "  skipping: no DDK"; exit 1; }
+    build_blk
+    ;;
 rng)
     [ -f "$ROOT/win9x/rng/vrng9x.c" ] || { echo "  ! win9x/rng/vrng9x.c not written yet"; exit 1; }
     build_rng
     ;;
 all)
     have_ddk && build_scsi || true
+    have_ddk && build_blk || true
     [ -f "$ROOT/win9x/rng/vrng9x.c" ] && build_rng || true
     ;;
 *)
-    echo "usage: $0 [all|scsi|rng]"; exit 2;;
+    echo "usage: $0 [all|scsi|blk|rng]"; exit 2;;
 esac
 echo "=== done ==="

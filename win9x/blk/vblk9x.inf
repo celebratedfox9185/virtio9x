@@ -1,0 +1,57 @@
+; VBLK9X.INF - Windows 95/98/Me installation file for the virtio-blk
+; miniport.
+;
+; Same shape as VSCSI9X.INF (see the notes there): the .MPD is an IOS port
+; driver, the file goes to WINDIR\SYSTEM\IOSUBSYS (DirID 12) and the device
+; node carries DevLoader=*IOS plus PortDriver=<the file>.  The only difference
+; is which function is claimed: virtio-blk's legacy PCI id is 1af4:1001, and
+; its subsystem device id carries the virtio type (2 = block), which is what
+; the SUBSYS_ entries below name.
+
+[Version]
+Signature="$CHICAGO$"
+Class=SCSI
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%Virtio9x%
+DriverVer=12/23/2026,0.1.0.0
+
+[DestinationDirs]
+DefaultDestDir = 12                     ; the IOS drivers directory
+
+[SourceDisksNames]
+1 = %DiskName%,,
+
+[SourceDisksFiles]
+VBLK9X.MPD = 1
+
+[Manufacturer]
+%Virtio9x%=Virtio.Devices
+
+[Virtio.Devices]
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_00021AF4
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_10021AF4
+
+; the modern-only transport (1af4:1042) is deliberately not claimed: its BARs
+; are capability structures, not the 0.9.5 register window this driver drives
+
+[VBLK9X.Install]
+CopyFiles = VBLK9X.Files
+AddReg = IOS.Reg, VBLK9X.Reg
+
+[IOS.Reg]
+HKR,,DevLoader,,*IOS
+HKR,,DontLoadIfConflict,,"Y"
+
+[VBLK9X.Reg]
+HKR,,PortDriver,,VBLK9X.MPD
+HKR,,DriverDesc,,"virtio-blk miniport (virtio9x)"
+HKR,,Mfg,,"virtio9x"
+
+[VBLK9X.Files]
+VBLK9X.MPD
+
+[Strings]
+Virtio9x = "virtio9x"
+DiskName = "virtio9x driver disk"
+VBLK.Desc = "virtio-blk controller (virtio9x)"

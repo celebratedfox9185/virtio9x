@@ -29,6 +29,7 @@ if [ "${1:-}" != "--no-build" ]; then
     if [ $have_ddk = 1 ]; then
         step "build against the DDK at $DKROOT"
         bash "$ROOT/tools/build_win9x.sh" scsi || rc=1
+        bash "$ROOT/tools/build_win9x.sh" blk || rc=1
     else
         step "build against the CI stubs (no DDK)"
         mkdir -p "$BUILD"
@@ -58,6 +59,8 @@ fi
 step "check the 9x side"
 if [ $have_ddk = 1 ] && [ -f "$BUILD/vscsi9x.mpd" ]; then
     python3 "$ROOT/tools/dumppe.py" --check "$BUILD/vscsi9x.mpd" || rc=1
+    [ -f "$BUILD/vblk9x.mpd" ] && { python3 "$ROOT/tools/dumppe.py" --check \
+        "$BUILD/vblk9x.mpd" || rc=1; }
 elif [ -f "$BUILD/vscsi9x-stub.mpd" ]; then
     python3 "$ROOT/tools/dumppe.py" --check --allow-no-imports \
         "$BUILD/vscsi9x-stub.mpd" || rc=1

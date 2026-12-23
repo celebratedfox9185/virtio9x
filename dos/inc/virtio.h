@@ -33,6 +33,7 @@
 #define VTYPE_BLK       2
 #define VTYPE_CONSOLE   3
 #define VTYPE_RNG       4
+#define VTYPE_SERIAL 3          /* virtio-console: two queues, raw bytes */
 #define VTYPE_BALLOON   5
 #define VTYPE_SCSI      8
 #define VTYPE_9P        9
@@ -252,5 +253,17 @@ extern u16 my_ds;
 
 u16 __cdecl seg_ds(void);
 u16 __cdecl seg_cs(void);
+
+/* ------------------------------------------------------------------ *
+ * virtio-console (dos/common/vserial.c)
+ *
+ * Two queues - 0 host->guest, 1 guest->host - and raw bytes: no header and
+ * nothing to negotiate.  The arena has to come from DOS (dos_alloc), like
+ * VNET.SYS's: two 1024-entry rings do not fit in a driver's 64K segment.
+ * ------------------------------------------------------------------ */
+int  __cdecl vserial_init(vdev_t *v, u16 arena_seg, u32 arena_bytes);
+int  __cdecl vserial_write(const void *src, u16 len);
+int  __cdecl vserial_read(void *dst, u16 max);
+vdev_t *__cdecl vserial_device(void);
 
 #endif /* VIRTIO_H */

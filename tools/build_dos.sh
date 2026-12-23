@@ -117,6 +117,13 @@ build_tools() {
         file "$BUILD/rngtest.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
         > "$BUILD/rngtest.link.log" 2>&1 || { cat "$BUILD/rngtest.link.log"; return 1; }
     ls -l "$BUILD/rngtest.exe"
+    echo "  CC   dos/tools/vsertest.c"
+    $CC $CFLAGS -fo="$BUILD/vsertest.obj" "$ROOT/dos/tools/vsertest.c"
+    echo "  LINK vsertest.exe"
+    wlink system dos name "$BUILD/vsertest.exe" option map="$BUILD/vsertest.map" \
+        file "$BUILD/vsertest.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/vsertest.link.log" 2>&1 || { cat "$BUILD/vsertest.link.log"; return 1; }
+    ls -l "$BUILD/vsertest.exe"
     echo "  CC   dos/tools/i13read.c"
     $CC $CFLAGS -fo="$BUILD/i13read.obj" "$ROOT/dos/tools/i13read.c"
     echo "  LINK i13read.exe"
@@ -171,6 +178,36 @@ build_vrng() {
         > "$BUILD/vrng.link.log" 2>&1 || { cat "$BUILD/vrng.link.log"; return 1; }
     check_image_size "$BUILD/vrng.sys"
     ls -l "$BUILD/vrng.sys"
+}
+
+# VIRTCON.SYS - virtio-console as a DOS character device: the front end
+# (dos/common/vserial.c) plus the DOS wrapper (dos/serial/vserial_drv.c +
+# vserial_hdr.asm).  The two rings need ~56K, which is why this driver takes
+# its arena from DOS (dos_alloc) instead of its own 64K segment.
+build_vserial() {
+    echo "  CC   dos/serial/vserial_drv.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vserial_drv.obj" "$ROOT/dos/serial/vserial_drv.c"
+    echo "  ASM  dos/serial/vserial_hdr.asm"
+    nasm -f obj -o "$BUILD/d_vserial_hdr.obj" "$ROOT/dos/serial/vserial_hdr.asm"
+    echo "  CC   dos/common/vserial.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vserial.obj" "$ROOT/dos/common/vserial.c"
+    echo "  LINK vserial.sys"
+    local objs=""
+    for f in $sources_common; do
+        [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
+    done
+    wlink format raw bin \
+        order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
+        name "$BUILD/vserial.sys" \
+        option map="$BUILD/vserial.map", nodefaultlibs \
+        file "$BUILD/d_vserial_hdr.obj" \
+        file "$BUILD/d_asm16.obj" \
+        $objs \
+        file "$BUILD/d_vserial.obj" \
+        file "$BUILD/d_vserial_drv.obj" \
+        > "$BUILD/vserial.link.log" 2>&1 || { cat "$BUILD/vserial.link.log"; return 1; }
+    check_image_size "$BUILD/vserial.sys"
+    ls -l "$BUILD/vserial.sys"
 }
 
 # VNET.SYS - virtio-net packet driver: the front end (dos/common/vnet.c)
@@ -266,6 +303,7 @@ drv)
     build_resident_objs
     build_driver vblk
     build_driver vscsi -DVSCSI_ONLY
+    build_vserial
     ;;
 vblk)
     build_resident_objs
@@ -278,6 +316,10 @@ vscsi)
 vrng)
     build_resident_objs
     build_vrng
+    ;;
+vserial)
+    build_resident_objs
+    build_vserial
     ;;
 vnet)
     build_resident_objs
@@ -302,6 +344,7 @@ all)
     build_driver vblk
     build_driver vscsi -DVSCSI_ONLY
     build_vrng
+    build_vserial
     ;;
 *)
     echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test|nettest]"; exit 2;;

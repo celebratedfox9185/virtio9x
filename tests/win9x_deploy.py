@@ -254,44 +254,41 @@ def multisz(strings):
 def regfile(path, mpd, instance, cls=CLASS):
     """The device node for the miniport, as a .REG REGEDIT4 can import.
 
-    Two halves, and both are needed (this is what an INF's CopyFiles/AddReg and
-    SetupX do together):
+    The value that makes it work is **MatchingDeviceId**: that is what CONFIGMG
+    matches a detected device against, and only a device bound that way gets an
+    Enum entry (whose `Driver` value points back at this class node) - and only
+    then does IOS hear about the node and load the port driver named in
+    `PortDriver`.  The first attempt wrote the *Enum entry's* vocabulary
+    (HardwareID / CompatibleIDs / ClassGUID) into the class node instead: the
+    values landed in the hive, the machine booted, nothing was ever bound, and
+    IOS was never asked to load anything.
 
-      * the port driver values - DevLoader=*IOS and PortDriver=<the .MPD> - are
-        what makes IOS load the file at boot;
-      * the *identity* values (HardwareID/CompatibleIDs/ClassGUID/DeviceDesc)
-        are what CONFIGMG matches a detected PCI function against.  Without
-        them the node is an orphan: IOS never hears about the device, and the
-        driver is simply not loaded (the first attempt here looked exactly like
-        that - the values landed in the hive, the machine booted, and COM1
-        stayed empty).
-
-    A handful of hardware ids is listed, most specific first, because Windows
-    reports them as a list and matches any of them.
+    The remaining values are the cosmetic set the in-box IOS port driver
+    carries, read off the IDE controller's own node
+    (Services\\Class\\hdc\\0000 with DevLoader=*IOS, PortDriver=ESDI_506.pdr,
+    InfPath=MSHDC.INF, MatchingDeviceId=*PNP0600) with tools/dumphive.py.
     """
-    hwids = ["PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00",
-             "PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4",
-             "PCI\\VEN_1AF4&DEV_1004",
-             "PCI\\CC_010000"]
-    text = (
-        "REGEDIT4\r\n"
-        "\r\n"
-        "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\Class"
-        f"\\{cls}\\{instance}]\r\n"
-        '"DevLoader"="*IOS"\r\n'
-        f'"PortDriver"="{mpd}"\r\n'
-        '"DriverDesc"="virtio9x storage miniport"\r\n'
-        '"DeviceDesc"="virtio-scsi controller (virtio9x)"\r\n'
-        '"Mfg"="virtio9x"\r\n'
-        f'"Class"="{cls}"\r\n'
-        '"ClassGUID"="{4D36E97B-E325-11CE-BFC1-08002BE10318}"\r\n'
-        f'"HardwareID"={multisz(hwids)}\r\n'
-        f'"CompatibleIDs"={multisz(hwids)}\r\n'
-        '"ConfigFlags"=dword:00000000\r\n'
-        '"DontLoadIfConflict"="Y"\r\n')
+    ids = ["PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00",
+           "PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4",
+           "PCI\\VEN_1AF4&DEV_1004"]
+    base = ("HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\Class"
+            "\\%s\\%s" % (cls, instance))
+    text = ("REGEDIT4\r\n\r\n[%s]\r\n" % base)
+    text += '"MatchingDeviceId"="%s"\r\n' % ids[0]
+    text += '"DriverDesc"="virtio-scsi miniport (virtio9x)"\r\n'
+    text += '"DevLoader"="*IOS"\r\n'
+    text += '"PortDriver"="%s"\r\n' % mpd
+    text += '"ProviderName"="virtio9x"\r\n'
+    text += '"InfPath"="VSCSI9X.INF"\r\n'
+    text += '"InfSection"="VSCSI9X.Install"\r\n'
+    text += '"Mfg"="virtio9x"\r\n'
+    text += '"ConfigFlags"=dword:00000000\r\n'
+    text += '"DontLoadIfConflict"="Y"\r\n'
+    for i in range(1, len(ids)):
+        text += "\r\n[%s\\CompatibleIDs]\r\n" % base
+        text += '"%s"=""\r\n' % ids[i]
     open(path, "w", newline="").write(text)
     return text
-
 
 def install(args):
     mpd = os.path.basename(args.install).upper()
@@ -432,6 +429,9 @@ def main():
                          "missing image is built: MBR + FAT16 + HELLO.TXT)")
     ap.add_argument("--make-disk", metavar="IMG",
                     help="just build that test disk")
+    ap.add_argument("--keys", action="append", metavar="COMBO",
+                    help="send a keystroke or chord to the guest (e.g. "
+                         "--keys esc --keys ctrl+esc --keys u --keys ret)")
     ap.add_argument("--system-ini-device", metavar="VXD",
                     help="add device=<VXD> to [386Enh] of the guest's "
                          "WINDOWS/SYSTEM.INI (how a static VxD is loaded)")
@@ -466,6 +466,11 @@ def main():
 
     if args.make_disk:
         make_scsi_disk(args.make_disk)
+        return 0
+    if args.keys:
+        for combo in args.keys:
+            print("[win9x_deploy] keys %s -> %s" % (combo, send_keys(combo.split('+'))))
+            time.sleep(2)
         return 0
     if args.system_ini_device:
         return system_ini_device(args.system_ini_device)

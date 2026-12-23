@@ -169,10 +169,26 @@ identity values (`HardwareID`/`CompatibleIDs` as multi-strings of
 `PCI\VEN_1AF4&DEV_1004...`, `ClassGUID`, `DeviceDesc`, `Class`).  COM1 stays
 empty: **IOS still does not load the miniport**.
 
-What a hand written class node does not give is the *device instance link*, and
-that is what SetupX creates when the driver is installed from the INF: the
-Enum entry (with its `Driver` value pointing back at the class node) and
-the port driver's registration.  The next step is therefore to install the
+**The missing value is `MatchingDeviceId`.**  Read out of the machine's own
+hive with `tools/dumphive.py` (`tests/win9x_deploy.py --scan` dumps the tree
+with `REGEDIT /E`), the in-box IDE controller - which *is* a working IOS port
+driver - carries:
+
+    [HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Class\hdc\0000]
+    "DriverDesc"="Standard IDE/ESDI Hard Disk Controller"
+    "DevLoader"="*IOS"
+    "PortDriver"="ESDI_506.pdr"
+    "InfPath"="MSHDC.INF"
+    "MatchingDeviceId"="*PNP0600"
+
+`MatchingDeviceId` is what CONFIGMG matches a detected device against, and only
+a device bound that way gets an Enum entry (whose `Driver` value points back at
+the class node).  The first deploy wrote the *Enum entry's* vocabulary
+(`HardwareID`, `CompatibleIDs`, `ClassGUID`) into the class node instead: the
+values landed in the hive, the machine booted, and nothing was ever bound - so
+IOS was never asked to load anything.  `tests/win9x_miniport.sh` is the
+two-boot acceptance test (import, then load) and `tests/win9x_deploy.py
+--keys/-–stop` drive the guest between them.  The next step is therefore to install the
 driver **once through the GUI** - Device Manager or Add New Hardware with
 `win9x/scsi/vscsi9x.inf` (the rig already drives the guest over QMP; the wizard
 needs a handful of clicks, which QMP's `input-send-event` can do) - and to

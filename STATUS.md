@@ -165,6 +165,22 @@ segment made of COM1 port numbers said "the frame was overwritten" at a glance.
   INT 0x1C, and the client upcall (AX=0 for a buffer, AX=1 with the frame).
   The 9x NDIS miniport is still to do (design in `docs/net-dos.md`).
 
+## virtio-serial (DOS) - built, not yet verified (2026-12-23)
+
+`win9x`-style byte pipe, but on the DOS side: `dos/common/vserial.c` is the
+front end (queues 0/1, raw bytes - no header, nothing to negotiate, one
+receive buffer always posted so an answer can arrive, transmit through a
+bounce buffer), `dos/serial/vserial_drv.c` + `vserial_hdr.asm` are the
+`VIRTCON$` character device, and `dos/tools/vsertest.c` is the round-trip
+tool: it writes a line, waits for the host's answer and prints
+`VSERESULT tx=1 rx=1`.  Both build (`tools/build_dos.sh drv` -> 52,481 bytes,
+13K of headroom - the two rings are ~56K and come from DOS with `dos_alloc`,
+the same trick VNET.SYS uses).
+
+What is missing is the *test rig* side: the harness has no `--role serial` yet
+and no host peer that answers, which is what turns `VSERESULT rx=1` into a
+pass.  Until that exists this driver is "builds", not "verified".
+
 ## Windows 95/98/Me
 
 * **A Windows 98 SE machine installs and boots**: the unattended setup reaches
