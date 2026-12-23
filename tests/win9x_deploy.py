@@ -291,6 +291,27 @@ def regfile(path, mpd, instance, cls=CLASS):
     for i in range(1, len(ids)):
         text += "\r\n[%s\\CompatibleIDs]\r\n" % base
         text += '"%s"=""\r\n' % ids[i]
+    # The Enum entry: a class node alone is not enough.  On this 9x the Enum
+    # tree has no PCI branch at all (the two-boot runs left it untouched), so
+    # CONFIGMG never binds the function on its own - the Enum entry is what
+    # SetupX would create when the INF is installed: the device instance with
+    # its hardware id and a `Driver` value pointing back at the class node.
+    # (the key path takes plain backslashes, the string values take doubled
+    # ones - that is the whole trick)
+    bs = chr(92)
+    esc = bs + bs
+    hwid = ids[0].replace(esc, bs)
+    enum_key = 'HKEY_LOCAL_MACHINE' + bs + 'Enum' + bs + hwid + bs + '0000'
+    text += '\r\n[%s]\r\n' % enum_key
+    text += '"Class"="%s"\r\n' % cls
+    text += '"ClassGUID"="{4D36E97B-E325-11CE-BFC1-08002BE10318}"\r\n'
+    text += '"Driver"="%s%s%s"\r\n' % (cls, esc, instance)
+    text += '"HardwareID"="%s"\r\n' % ids[0]
+    text += '"CompatibleIDs"="%s"\r\n' % ids[-1]
+    text += '"DeviceDesc"="virtio-scsi controller (virtio9x)"\r\n'
+    text += '"Mfg"="virtio9x"\r\n'
+    text += '"ConfigFlags"=hex:00,00,00,00\r\n'
+    text += '"Capabilities"=hex:00,00,00,00\r\n'
     open(path, "w", newline="").write(text)
     return text
 
