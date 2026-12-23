@@ -28,7 +28,7 @@ DEPLOY="python3 $ROOT/tests/win9x_deploy.py"
 VXD="$BUILD/vscon9x.vxd"
 SOCK="$BUILD/vcon.sock"
 WAIT_BOOT=${WAIT_BOOT:-140}
-WAIT_GREET=${WAIT_GREET:-40}
+WAIT_GREET=${WAIT_GREET:-60}
 
 [ -f "$VXD" ] || {
     echo "! $VXD is missing - build it first: tools/build_win9x.sh serial"
@@ -59,42 +59,59 @@ echo "=== 9x virtio-console VxD test: VSCON9X.VXD ==="
 echo "--- restore the base image (the machine is disposable)"
 python3 "$ROOT/tests/win9x_install.py" --restore-base || exit 1
 
-echo "--- deploy the VxD and name it in SYSTEM.INI"
+echo "--- deploy the VxD and register it the way 98 loads static VxDs"
 $DEPLOY --inject "$VXD:WINDOWS/SYSTEM/VSCON9X.VXD" || exit 1
-$DEPLOY --system-ini-device VSCON9X.VXD || exit 1
+$DEPLOY --services-vxd VSCON9X:VSCON9X.VXD || exit 1
 $DEPLOY --geometry || exit 1
 
-echo "--- boot with a virtio-console on a host socket"
+echo "--- boot 1: import the registry (StartUp .BAT)"
+: > "$BUILD/win9x-serial.log"
+$DEPLOY --start > /dev/null || exit 1
+sleep "$WAIT_BOOT"
+stop_guest
+
+# The registry import has to be in the hive before the VxD can be loaded, so
+# the boot that matters is the second one - the same two-boot shape the storage
+# and network drivers need.
+echo "--- boot 2: the VxD loads at boot, with a virtio-console on a host socket"
 : > "$BUILD/win9x-serial.log"
 rm -f "$SOCK"
 $DEPLOY --start --virtio-console "$SOCK" > /dev/null || exit 1
 
-ok_greet=0
-# the host side of the console: wait for the greeting the guest sends
+# Did the driver run at all?  That question is answered on COM1, and it is
+# the one the VxD foundation is judged by: the first line is the driver being
+# called (before that, everything about DDB_Control_Proc and its trampoline is
+# theory).
+ok_driver=0
 for _ in $(seq 1 $((WAIT_GREET / 5))); do
     sleep 5
-    if [ -S "$SOCK" ] && \
-       python3 "$ROOT/tests/vcon_peer.py" --sock "$SOCK" --greet 5 \
-           --greet-text "driver ready" > "$BUILD/vcon-greet.log" 2>&1; then
-        ok_greet=1
+    if grep -aq "VSCON9X" "$BUILD/win9x-serial.log" 2>/dev/null; then
+        ok_driver=1
         break
     fi
-    grep -aq "VSCON9X" "$BUILD/win9x-serial.log" 2>/dev/null && break
 done
-echo "--- host side of the console:"
-cat "$BUILD/vcon-greet.log" 2>/dev/null | head -10
+echo "--- the driver on COM1:"
+tr -d '\r' < "$BUILD/win9x-serial.log" | grep -a "VSCON9X" | head -12
+
+# The greeting is the guest -> host direction, but it is written during boot:
+# a socket chardev only has a reader once this side connects, so the greeting
+# can be gone before there is anyone to receive it.  The round trip below is
+# the real check of both directions.
+> "$BUILD/vcon-greet.log"
+if [ -S "$SOCK" ]; then
+    python3 "$ROOT/tests/vcon_peer.py" --sock "$SOCK" --greet 8 \
+        --greet-text "driver ready" > "$BUILD/vcon-greet.log" 2>&1 || true
+fi
+echo "--- host side of the console (greeting):"
+head -6 "$BUILD/vcon-greet.log" 2>/dev/null
 
 ok_ping=0
-if [ "$ok_greet" = 1 ]; then
-    echo "--- pushing a line into the guest (PING -> PONG)"
-    if python3 "$ROOT/tests/vcon_peer.py" --sock "$SOCK" --send PING \
-            --expect PONG --timeout 60 > "$BUILD/vcon-ping.log" 2>&1; then
-        ok_ping=1
-    fi
-    cat "$BUILD/vcon-ping.log" | head -10
-else
-    echo "--- no greeting: not asking for PONG"
+echo "--- pushing a line into the guest (PING -> PONG)"
+if python3 "$ROOT/tests/vcon_peer.py" --sock "$SOCK" --send PING \
+        --expect PONG --timeout 60 > "$BUILD/vcon-ping.log" 2>&1; then
+    ok_ping=1
 fi
+head -8 "$BUILD/vcon-ping.log" 2>/dev/null
 
 stop_guest
 
@@ -102,13 +119,13 @@ echo "--- what the driver said on COM1"
 tr -d '\r' < "$BUILD/win9x-serial.log" | sed -n '/VSCON9X/,$p' | head -25
 
 echo
-if [ "$ok_greet" = 1 ] && [ "$ok_ping" = 1 ]; then
-    echo "=== PASS: both directions ==="
-elif [ "$ok_greet" = 1 ]; then
-    echo "=== PARTIAL: guest -> host works, host -> guest did not answer ==="
+if [ "$ok_driver" = 1 ] && [ "$ok_ping" = 1 ]; then
+    echo "=== PASS: the VxD ran and both directions work ==="
+elif [ "$ok_driver" = 1 ]; then
+    echo "=== PARTIAL: the VxD ran, the PING round trip did not answer ==="
     exit 1
 else
-    echo "=== FAIL: nothing came back from the guest ==="
+    echo "=== FAIL: the driver said nothing on COM1 ==="
     exit 1
 fi
 exit 0

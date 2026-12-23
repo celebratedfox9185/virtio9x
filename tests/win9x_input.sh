@@ -22,7 +22,7 @@ DEPLOY="python3 $ROOT/tests/win9x_deploy.py"
 VXD="$BUILD/vinput9x.vxd"
 WHAT=${1:-mouse}
 WAIT_BOOT=${WAIT_BOOT:-140}
-WAIT_EVENTS=${WAIT_EVENTS:-30}
+WAIT_EVENTS=${WAIT_EVENTS:-40}
 
 [ -f "$VXD" ] || {
     echo "! $VXD is missing - build it first: tools/build_win9x.sh input"
@@ -51,11 +51,17 @@ echo "=== 9x virtio-input VxD test: VINPUT9X.VXD ($WHAT) ==="
 echo "--- restore the base image"
 python3 "$ROOT/tests/win9x_install.py" --restore-base || exit 1
 
-echo "--- deploy the VxD and name it in SYSTEM.INI"
+echo "--- deploy the VxD and register it the way 98 loads static VxDs"
 $DEPLOY --inject "$VXD:WINDOWS/SYSTEM/VINPUT9X.VXD" || exit 1
-$DEPLOY --system-ini-device VINPUT9X.VXD || exit 1
+$DEPLOY --services-vxd VINPUT9X:VINPUT9X.VXD || exit 1
 
-echo "--- boot with virtio-$WHAT"
+echo "--- boot 1: import the registry (StartUp .BAT)"
+: > "$BUILD/win9x-serial.log"
+$DEPLOY --start > /dev/null || exit 1
+sleep "$WAIT_BOOT"
+stop_guest
+
+echo "--- boot 2: the VxD loads at boot, with virtio-$WHAT"
 : > "$BUILD/win9x-serial.log"
 $DEPLOY --start --virtio-input "$WHAT" > /dev/null || exit 1
 sleep "$WAIT_BOOT"

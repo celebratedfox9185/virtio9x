@@ -20,12 +20,12 @@ the command that checks it.
 | Check | Result |
 |---|---|
 | `tools/build_dos.sh all` | builds: VBLK/VSCSI (`63093` bytes, 2443 headroom), VRNG (`51025`, 14511), VSERIAL (`52627`, 12909) |
-| `tests/run_all.sh` | the six DOS boots - see below, run as part of this audit |
+| `tests/run_all.sh` | **7 passed, 0 failed** (probe, blk, scsi, rng, i13, vnet, pkt) on 2026-12-23 |
 | `bash tests/win9x_check.sh` | `win9x_check: ok` - the SCSI and blk miniports link against the real 98 DDK into PE32 images, the entry point keeps its name, the imports are undecorated, and the CI stub path links without the DDK |
 | `bash tools/build_win9x.sh net` | (added in this round) builds with **no DDK at all**, and `dumppe --check` accepts the image |
 
-The DOS suite result of this audit run is at the bottom of this file, with the
-raw log in `/tmp/dos_suite.log`.
+The DOS suite of this audit run: `=== 7 passed, 0 failed ===` (probe, blk,
+scsi, rng, i13, vnet, pkt), raw log `/tmp/dos_suite.log`.
 
 ## What the tree claims, and what holds up
 
@@ -89,3 +89,21 @@ the loader applies an LE fixup to that field - the test in
     tests/run_all.sh                  (below)
     tests/win9x_check.sh              win9x_check: ok
     git ls-remote upstream            in sync with the local master
+
+
+## What the audit turned up after it had started (same day)
+
+Two findings, both from running things rather than reading them, and both
+written up where they belong:
+
+1. **A static VxD on 98 is loaded from the registry, not SYSTEM.INI.**  Every
+   earlier VxD attempt named the file in `[386Enh]`; `C:\BOOTLOG.TXT` (which
+   lists every VxD the system loads) did not mention it at all.  The hive's 37
+   `StaticVxD` values under `Services\VxD\*` are where they live now -
+   `tests/win9x_deploy.py --services-vxd` writes that form.  See
+   `docs/win9x-plan.md`.
+2. **A 98 boot with the virtio-net device node in the hive fails** with
+   `Windows protection error` before the desktop, while `ndis.vxd` itself loads
+   and initialises successfully and the miniport's `DriverEntry` is never
+   called.  The rig can now bisect it (`--install-net-file`, `--net-no-enum`).
+   See `docs/win9x-plan.md`.

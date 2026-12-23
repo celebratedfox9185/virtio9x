@@ -162,6 +162,48 @@ def hive_check(where):
     return 0
 
 
+def services_vxd(spec):
+    """Register a static VxD the way Windows 98 actually loads them: in the
+    registry, as Services\\VxD\\<name> with a `StaticVxD` file name.
+
+    SYSTEM.INI's [386Enh] `device=` lines are the Windows 3.1/95 way, and this
+    98 SE has long since migrated them: its Services\\VxD\\* keys carry 37
+    `StaticVxD` values (NDIS's is "ndis.vxd,ndis2sup.vxd").  A VxD that is only
+    named in SYSTEM.INI is therefore not loaded at all - which is what
+    tests/win9x_console.sh found when the VxD stayed silent: C:\\BOOTLOG.TXT
+    lists every VxD the system loads, and ours was not in the list.
+
+    Registry edits need a boot to be imported, so this is a two-boot install
+    like the network driver's: a .REG on the disk and a StartUp .BAT that runs
+    REGEDIT /S on it.
+
+        tests/win9x_deploy.py --services-vxd VSCON9X:VSCON9X.VXD
+    """
+    name, _, fname = spec.partition(":")
+    name = name.upper()
+    fname = fname.upper()
+    short = name[:8]
+    reg = os.path.join(BUILD, "V9XVXD.REG")
+    text = ("REGEDIT4\r\n\r\n"
+            "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\VxD"
+            "\\%s]\r\n" % name)
+    text += '"StaticVxD"="%s"\r\n' % fname
+    text += '"Start"=dword:00000000\r\n'
+    open(reg, "w", newline="").write(text)
+    copy_to(reg, "V9XVXD.REG")
+    bat = os.path.join(BUILD, "V9XVXD.BAT")
+    open(bat, "w", newline="").write(
+        "@echo off\r\n"
+        f"echo V9X: registering {short} > COM1\r\n"
+        "copy /y C:\\V9XVXD.REG C:\\V9XVXD.OK > COM1\r\n"
+        "REGEDIT /S C:\\V9XVXD.REG\r\n"
+        f"if exist C:\\V9XVXD.OK echo V9X: {short} registered > COM1\r\n")
+    copy_to(bat, f"{STARTUP}/V9XVXD.BAT")
+    print("[win9x_deploy] Services\\VxD\\%s: StaticVxD=%s, import queued for "
+          "the next boot (StartUp\\V9XVXD.BAT)" % (name, fname))
+    return 0
+
+
 def system_ini_device(vxd):
     """Add `device=<vxd>` to [386Enh] in WINDOWS/SYSTEM.INI.
 
@@ -382,8 +424,8 @@ def regfile(path, mpd, instance, cls=CLASS):
     open(path, "w", newline="").write(text)
     return text
 
-def regfile_net(path, driver, instance):
-    """The device node for an NDIS miniport, as REGEDIT4 can import it.
+def regfile_net(path, driver, instance, with_enum=True):
+    r"""The device node for an NDIS miniport, as REGEDIT4 can import it.
 
     A network driver's node carries three groups of values, and the in-box 9x
     INFs on the 98 SE CD are the reference for all three (Intel's netm16b.inf,
@@ -392,7 +434,7 @@ def regfile_net(path, driver, instance):
 
       DevLoader  = *ndis         the NDIS wrapper loads the driver
       DeviceVxDs = VNET9X.SYS    ... this file
-      NDIS\MajorNdisVersion = 04 the miniport's NDIS level
+      NDIS MajorNdisVersion = 04, the miniport's level
       Ndi\Interfaces: LowerRange "ethernet", UpperRange "ndis3,ndis4"
                                  what the binding engine matches against
 
@@ -453,7 +495,13 @@ def regfile_net(path, driver, instance):
 
     # the Enum entry: the device instance, with the `Driver` value pointing
     # back at the class node (the key path takes plain backslashes, the string
-    # values take doubled ones - that is the whole trick)
+    # values take doubled ones - that is the whole trick).  --net-no-enum
+    # leaves it out, which is one step of the bisection that finds what makes
+    # a 9x boot fail while the node is in the hive: file only, class node,
+    # class node + Enum entry.
+    if not with_enum:
+        open(path, "w", newline="").write(text)
+        return text
     bs = chr(92)
     esc = bs + bs
     hwid = ids[0].replace(esc, bs)
@@ -474,11 +522,21 @@ def regfile_net(path, driver, instance):
 
 def install_net(args):
     """The NDIS side of the deploy: the .SYS into WINDOWS\\SYSTEM, the class
-    node and the Startup .BAT that imports it on the next boot."""
-    drv = os.path.basename(args.install_net).upper()
-    copy_to(args.install_net, f"{NETDIR}/{drv}")
+    node and the Startup .BAT that imports it on the next boot.
+
+    --install-net-file stops after the file copy, and --net-no-enum writes the
+    class node without the Enum entry: a 9x boot that fails with the node in
+    the hive is bisected with those two, because the machine has to boot for
+    anything else to be measurable.
+    """
+    drv = os.path.basename(args.install_net or args.install_net_file).upper()
+    copy_to(args.install_net or args.install_net_file, f"{NETDIR}/{drv}")
+    if args.install_net_file and not args.install_net:
+        print("[win9x_deploy] %s -> ::/%s/%s, no registry node written"
+              % (args.install_net_file, NETDIR, drv))
+        return 0
     reg = os.path.join(BUILD, "VNET9X.REG")
-    regfile_net(reg, drv, args.instance)
+    regfile_net(reg, drv, args.instance, with_enum=not args.net_no_enum)
     copy_to(reg, "VNET9X.REG")
     bat = os.path.join(BUILD, "VNET9X.BAT")
     open(bat, "w", newline="").write(
@@ -635,7 +693,7 @@ def scan(args):
         i = data.find(needle)
         while i >= 0 and hits < 12:
             ctx = data[max(0, i - 60):i + 80]
-            txt = "".join(c if 32 <= c < 127 else "." for c in ctx)
+            txt = "".join(chr(c) if 32 <= c < 127 else "." for c in ctx)
             print("  %-9s %s" % (needle.decode(), txt))
             hits += 1
             i = data.find(needle, i + 1)
@@ -659,6 +717,12 @@ def main():
     ap.add_argument("--install-net", metavar="SYS",
                     help="copy a 9x NDIS miniport to WINDOWS/SYSTEM and queue "
                          "its Net class registry import")
+    ap.add_argument("--install-net-file", metavar="SYS",
+                    help="like --install-net but only the file (no registry "
+                         "node): the first step of the bisection below")
+    ap.add_argument("--net-no-enum", action="store_true",
+                    help="with --install-net: write the class node but not "
+                         "the Enum entry")
     ap.add_argument("--instance", default=INSTANCE,
                     help="the Services\\Class\\SCSI instance number (default 0000)")
     ap.add_argument("--start", action="store_true")
@@ -688,7 +752,12 @@ def main():
                          "Enum entry")
     ap.add_argument("--system-ini-device", metavar="VXD",
                     help="add device=<VXD> to [386Enh] of the guest's "
-                         "WINDOWS/SYSTEM.INI (how a static VxD is loaded)")
+                         "WINDOWS/SYSTEM.INI (the 3.1/95 way; see the note in "
+                         "--services-vxd)")
+    ap.add_argument("--services-vxd", metavar="NAME:FILE",
+                    help="register a static VxD in the registry the way 98 "
+                         "loads them (Services\\VxD\\NAME with "
+                         "StaticVxD=FILE); needs a boot to be imported")
     ap.add_argument("--geometry", action="store_true",
                     help="check the installed volume's BPB geometry "
                          "(16x63, what QEMU's BIOS reports)")
@@ -732,13 +801,15 @@ def main():
         return hive_check(args.hive_check)
     if args.system_ini_device:
         return system_ini_device(args.system_ini_device)
+    if args.services_vxd:
+        return services_vxd(args.services_vxd)
     if args.geometry or args.fix_geometry:
         return geometry(fix=args.fix_geometry)
     if args.stop:
         return stop(args)
     if args.install:
         return install(args)
-    if args.install_net:
+    if args.install_net or args.install_net_file:
         return install_net(args)
     if args.start:
         return start(args)

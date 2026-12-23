@@ -291,3 +291,64 @@ nothing else:
     tests/win9x_deploy.py --system-ini-device VSCON9X.VXD
 
 which is what `tests/win9x_console.sh` and `tests/win9x_input.sh` do.
+
+
+## Installing a VxD on 98: the registry, not SYSTEM.INI (2026-12-23)
+
+Every VxD attempt before this round put `device=<file>` into SYSTEM.INI's
+[386Enh] and copied the file into `WINDOWS\SYSTEM`.  The VxD then did nothing,
+and `C:\BOOTLOG.TXT` - which lists *every* VxD the system loads, with
+`LoadSuccess`/`LoadFailed` for each - did not mention our file at all: it was
+never loaded, not rejected.
+
+The reason is that Windows 98 does not read SYSTEM.INI for this any more.  Its
+own hive carries **37 `StaticVxD` values** under
+`HKLM\System\CurrentControlSet\Services\VxD\<name>` (NDIS's is
+`StaticVxD = "ndis.vxd,ndis2sup.vxd"`), which is where the system's static VxDs
+live once `[386Enh]` has been migrated - and a VxD named only in SYSTEM.INI is
+not in that list, so nothing loads it.  `tests/win9x_deploy.py --services-vxd
+NAME:FILE` writes the registry form (a `.REG` plus the StartUp `.BAT` that
+imports it, so it takes a boot to arrive), and the VxD tests use it.
+
+BOOTLOG.TXT is the file to read first for any "my VxD does nothing" question
+(`mcopy` it off the image and grep for the name), because it separates "not
+loaded" from "loaded and silent" in one step.
+
+## virtio-net on 9x: the boot that failed (2026-12-23)
+
+The first full run of `tests/win9x_net.sh` ended in a **failure with a clear
+shape**, and it is worth writing down because it is the state to continue from:
+
+* **boot 1 is clean**: the StartUp `.BAT` runs at the desktop and says so on
+  COM1 (`V9X-NET: registry imported`, `V9X-NET: VNET9X.SYS in
+  WINDOWS/SYSTEM`), and `C:\VNET9X.OK` is on the disk;
+* **boot 2 never reaches the desktop**: the screen is
+  `Windows protection error.  You need to restart your computer.`, which is why
+  the keyboard-driven shutdown has nothing to drive and the rig has to force the
+  machine down;
+* the hive after boot 2 has the Net class node (`VNET9X` x5), the
+  `MatchingDeviceId`, and the hand-written `Enum` entry with its
+  `Driver="Net\0000"` back-pointer - and **no `Enum\PCI` branch**, i.e. this
+  install still has not enumerated a single PCI function itself (the same
+  observation the storage driver's round made);
+* `BOOTLOG.TXT` shows `ndis.vxd` loading and initialising **successfully**
+  (`SYSCRITINITSUCCESS`, `DEVICEINITSUCCESS`, `INITCOMPLETESUCCESS`) and does
+  not mention `VNET9X` at all.  So the wrapper is up, and the crash happens
+  while the network stack tries to bring the device node up, before the
+  miniport's `DriverEntry` is ever called (its first act is a COM1 banner, and
+  COM1 stays empty).  `VXDLDR` never touched the file: it is not a `StaticVxD`
+  and the crash is not a "damaged VxD file" report.
+
+The next step is the bisection the rig now supports, because it separates the
+three things that were introduced at once:
+
+    tests/win9x_deploy.py --install-net-file build/vnet9x.sys   # file only
+    tests/win9x_deploy.py --install-net build/vnet9x.sys --net-no-enum
+                                                                # + class node
+    tests/win9x_deploy.py --install-net build/vnet9x.sys        # + Enum entry
+
+whichever of the three boots cleanly and whichever produces the protection
+error says whether the trigger is the file itself being picked up by the Net
+class loader, the class node's values, or the `Enum` entry.  (A hand-written
+`Enum` entry is the least likely candidate: the storage driver's deploy wrote
+one too and that machine booted.)

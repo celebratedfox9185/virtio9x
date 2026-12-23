@@ -31,7 +31,9 @@ BUILD="$ROOT/build"
 DEPLOY="python3 $ROOT/tests/win9x_deploy.py"
 SYS="$BUILD/vnet9x.sys"
 WAIT_BOOT=${WAIT_BOOT:-140}          # seconds for a boot to reach the desktop
-WAIT_DRIVER=${WAIT_DRIVER:-120}      # seconds to watch COM1 for the driver
+WAIT_DRIVER=${WAIT_DRIVER:-240}      # seconds to watch COM1 for the driver
+                                     # (a 98 SE boot under TCG takes ~2.5 min, and
+                                     # two VMs at once take longer still)
 
 [ -f "$SYS" ] || {
     echo "! $SYS is missing - build it first:"
