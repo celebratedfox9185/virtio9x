@@ -963,7 +963,25 @@ void __cdecl i13_hook(void)
         }
         buf.seg = bseg;
         buf.off = boff;
+        if (dbg_level) {
+            dbg_puts("    i13 ext ah=");
+            dbg_hex8(ah);
+            dbg_puts(" lba=");
+            dbg_dec(lba);
+            dbg_puts(" n=");
+            dbg_dec(count);
+            dbg_puts(" buf=");
+            dbg_hex16(bseg);
+            dbg_putc(':');
+            dbg_hex16(boff);
+            dbg_nl();
+        }
         rc = disk_io(d, ah == 0x43, lba, buf, count);
+        if (dbg_level) {
+            dbg_puts("    i13 ext done rc=");
+            dbg_dec((u16)(rc ? 1 : 0));
+            dbg_nl();
+        }
         i13_status((u8)(rc ? (ah == 0x43 ? 0x0A : 0x04) : 0), (u8)count);
         return;
     }

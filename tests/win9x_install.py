@@ -75,9 +75,17 @@ def write_mbr_code(disk):
         f.write(code[:446])
 
 
-def restore_base():
-    """Unpack the installed base image into build/win9x.img if it is missing."""
-    if os.path.exists(DISK):
+def restore_base(force=True):
+    """Unpack the installed base image into build/win9x.img.
+
+    With force (the default, and what --restore-base asks for) an existing
+    build/win9x.img is thrown away: "restore" is the operation a test wants
+    after it has broken something, and a silent no-op because the file exists
+    is exactly the wrong behaviour (that cost a boot: a damaged disk was
+    "restored" and then refused every mtools write).  --start/--resume only
+    unpack when the disk is missing.
+    """
+    if os.path.exists(DISK) and not force:
         return DISK
     if not os.path.exists(BASEIMG):
         return None
@@ -252,7 +260,7 @@ def main():
         snapshot_base()
         return 0
     if args.restore_base:
-        return 0 if restore_base() else 1
+        return 0 if restore_base(force=True) else 1
     if args.start or args.resume:
         return start(args)
     if args.stop:

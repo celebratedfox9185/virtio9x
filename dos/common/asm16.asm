@@ -554,22 +554,29 @@ _i13_chs:
 
 ; unsigned i13_ext(unsigned ah_op, unsigned dl, unsigned dapoff)
 ;   DS:SI = disk address packet inside our own data segment
+;
+; ES and DI are saved and restored: this is a C call, and the compiler is
+; allowed to keep the caller's live values in them (the version of this that
+; set ES := DS and zeroed DI "for AH=41/48" made the tool that called it die
+; silently right after the read - the driver's own BIOS probe would have hit
+; the same thing on a machine whose firmware does know the disk).
 global _i13_ext
 _i13_ext:
         push    bp
         mov     bp,sp
+        push    es
         push    si
-        push    ds
-        pop     es              ; INT 13h AH=41h/48h want ES:DI clear-ish
+        push    di
         mov     si,[bp+8]       ; dap offset (our DS)
         mov     dl,[bp+6]       ; drive
         mov     ax,[bp+4]       ; operation
         mov     ah,al
-        xor     di,di
         int     0x13
         sbb     al,al
         and     al,1
+        pop     di
         pop     si
+        pop     es
         pop     bp
         ret
 

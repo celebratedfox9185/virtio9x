@@ -135,6 +135,42 @@ def geometry(fix=False):
     return 0
 
 
+def system_ini_device(vxd):
+    """Add `device=<vxd>` to [386Enh] in WINDOWS/SYSTEM.INI.
+
+    That is how a *static* VxD is loaded on 9x: the file goes into
+    WINDOWS/SYSTEM and SYSTEM.INI names it, no registry involved - which makes
+    it the one 9x driver this rig can install with plain file operations.
+    """
+    local = os.path.join(BUILD, "SYSTEM.INI")
+    mtool("mcopy", "-i", MFILE, "-o", "::/WINDOWS/SYSTEM.INI", local)
+    text = open(local, encoding="latin-1").read()
+    line = "device=" + vxd.upper()
+    if line.lower() in text.lower():
+        print("[win9x_deploy] SYSTEM.INI already names %s" % vxd)
+        return 0
+    # SYSTEM.INI mixes line endings (the [boot] block is LF, the rest CRLF), so
+    # splitting on CRLF alone glued the first section header to the next line -
+    # and the device= line then went into [drivers], where nothing reads it and
+    # the VxD is never loaded.  Normalise everything to CRLF.
+    import re as _re
+    out = []
+    done = False
+    for l in _re.split(r"\r\n|\r|\n", text):
+        out.append(l)
+        if not done and l.strip().lower() == "[386enh]":
+            out.append(line)
+            done = True
+    if not done:
+        out += ["[386Enh]", line]
+    data = "\r\n".join(out)
+    with open(local, "w", newline="") as f:
+        f.write(data)
+    mtool("mcopy", "-i", MFILE, "-o", local, "::/WINDOWS/SYSTEM.INI")
+    print("[win9x_deploy] SYSTEM.INI: [386Enh] device=%s" % vxd.upper())
+    return 0
+
+
 def vmid():
     pf = os.path.join(BUILD, "win9x.pid")
     if not os.path.exists(pf):
@@ -396,6 +432,9 @@ def main():
                          "missing image is built: MBR + FAT16 + HELLO.TXT)")
     ap.add_argument("--make-disk", metavar="IMG",
                     help="just build that test disk")
+    ap.add_argument("--system-ini-device", metavar="VXD",
+                    help="add device=<VXD> to [386Enh] of the guest's "
+                         "WINDOWS/SYSTEM.INI (how a static VxD is loaded)")
     ap.add_argument("--geometry", action="store_true",
                     help="check the installed volume's BPB geometry "
                          "(16x63, what QEMU's BIOS reports)")
@@ -428,6 +467,8 @@ def main():
     if args.make_disk:
         make_scsi_disk(args.make_disk)
         return 0
+    if args.system_ini_device:
+        return system_ini_device(args.system_ini_device)
     if args.geometry or args.fix_geometry:
         return geometry(fix=args.fix_geometry)
     if args.stop:

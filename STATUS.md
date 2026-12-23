@@ -72,6 +72,34 @@ on the way).  Start at `README.md` for the status table and a quick start, and
   B:" prompt (that was the "hang").
 * `VDIR`'s FAT name printing and the entry sizes.
 
+## The INT 13h hook (2026-12-23)
+
+`device=vblk.sys /I13` works now, and `tests/run_all.sh i13` proves it: the
+harness hot-plugs the virtio disk (so the firmware never saw it) and
+`I13READ.EXE` reads a sector through INT 13h - a read that only the driver's
+hook can answer - while `VDIR` still shows DOS's drive letter from the same
+driver.  Three bugs, all in the hook plumbing rather than in virtio:
+
+* **the hook ran on the same stack it was called from.**  The stub did
+  `mov ss, cs / mov sp, _drv_stack_top`, and when the caller was *our own code*
+  (the BIOS fingerprinting at init calls INT 13h) that is the very stack the
+  INT frame and the caller's locals live on: the C hook's frames overwrote
+  them, and the machine jumped to CS=0x03F8 (the COM1 port) and hung.  The
+  hook now has its own 1K stack (`_i13_stack`) plus a re-entry guard, and a
+  nested INT 13h is handed straight to the previous handler.
+* **`i13_ext` clobbered ES and DI** ("ES:DI clear-ish" for AH=41h/48h - which
+  neither call needs): it zeroed DI and set ES := DS without restoring either,
+  so the C caller's live values were destroyed and the tool died right after
+  the read, silently.  Both are saved now.
+* the test tool itself used `seg_cs()` as its *data* segment, so the driver
+  wrote the sector over the program's own code (the Watcom trap at offset 0).
+
+`I13TST.SYS` (the minimal hook-only test driver, `tools/build_dos.sh i13test`)
+was rewritten to the same structure, so the mechanism can still be debugged
+without virtio.  The reproduction lives in the test rigs; the diagnosis came
+from the QEMU monitor (`info registers` + `x/16i`): the CPU sitting at a
+segment made of COM1 port numbers said "the frame was overwritten" at a glance.
+
 ## The pieces
 
 | Path | What it is |
@@ -108,7 +136,8 @@ on the way).  Start at `README.md` for the status table and a quick start, and
 
 ## Open issues (in priority order)
 
-1. **INT 13h hook** (opt-in via `/I13`): hangs the guest.  It also hangs a
+1. ~~**INT 13h hook** (opt-in via `/I13`): hangs the guest.~~ **FIXED** - see
+   "The INT 13h hook" below.  Was: hangs the guest.  It also hangs a
    minimal driver that only hooks INT 13h with no virtio anywhere, so the bug
    is in the hook itself (stub entry / frame handling / chain).  Both chaining
    styles were tried (far jump; vector swap + real `int 0x13`), and the entry

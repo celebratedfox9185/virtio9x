@@ -28,8 +28,9 @@ typedef struct _DDB {
     u16  DDB_Flags;                     /* 10 */
     char DDB_Name[8];                   /* 12 */
     u32  DDB_Init_Order;                /* 20 */
-    u32  DDB_Control_Proc_placeholder;  /* 24 */
-    struct _DDB *unused_ctl;            /* 24 (u32 in the real layout) */
+    u32  DDB_Control_Proc;              /* 24 - VMM calls this for the system
+                                               control messages (SYS_DEVICE_INIT
+                                               and friends); zero means none */
     u32  DDB_V86_API_Proc;              /* 28 */
     u32  DDB_PM_API_Proc;               /* 32 */
     u32  DDB_V86_API_CSIP;              /* 36 */
@@ -49,11 +50,25 @@ typedef struct _DDB {
 #define DDB_DEVICE_ID       (-1)        /* dynamic VxD */
 #define DDB_INIT_ORDER_DYNAMIC 0x80000000UL
 
-/* VxD control message numbers we care about */
-#define DEVICE_INIT_ORDER   0x0008      /* query/set init order */
-#define SYS_DYNAMIC_DEVICE_INIT     0x0001
+/* VxD system control messages (VMM.INC's numbering) */
+#define SYS_CRITICAL_INIT           0x0001
+#define SYS_CRITICAL_EXIT           0x0002
+#define SYS_DEVICE_INIT             0x0003      /* a statically loaded VxD */
+#define SYS_DEVICE_EXIT             0x0004
+#define SYS_DYNAMIC_DEVICE_INIT     0x0001      /* a VxD loaded on demand */
 #define SYS_DYNAMIC_DEVICE_EXIT     0x0002
-#define W32_DEVICEIOCONTROL 0x0023
+#define DEVICE_INIT_ORDER           0x0008      /* query/set init order */
+#define W32_DEVICEIOCONTROL         0x0023
+
+/* _PageAllocate's pType flags (VMM.INC) */
+#define PageContig      0x00000001UL    /* physically contiguous pages */
+#define PageFixed       0x00000010UL    /* locked, never paged out */
+#define PageZeroInit    0x00000080UL    /* hand back zeroed memory */
+
+/* PageAllocate and PageFree, through vmmsvc.asm (VMM services need no import
+ * library: the device id is always 1) */
+void *vxd_page_alloc(u32 nPages, u32 type, u32 *physOut);
+void  vxd_page_free(u32 linear, u32 nPages, u32 flags);
 
 /* a VxD "control proc" gets (VM handle, message, refdata ptr, param) */
 typedef u32 (__cdecl *vxd_control_fn)(u32 hVM, u32 msg, u32 refdata, u32 param);

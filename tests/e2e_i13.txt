@@ -1,0 +1,9 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+A:\serout.exe E2E-I13-START
+rem the virtio disk was hot-plugged, so the firmware never saw it: this read
+rem through INT 13h can only be answered by our own hook
+A:\i13read.exe 80 0
+rem and this proves DOS still gets its drive letter from the same driver
+A:\vdir.exe C
+A:\serout.exe E2E-DONE

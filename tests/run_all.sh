@@ -90,6 +90,24 @@ t_rng() {
     expect rng "RNGDATA" "RNGRESULT ok=1"
 }
 
+t_i13() {
+    # the driver's INT 13h hook, which is what FDISK/SYS/boot-sector tools use
+    # from real mode: the disk is hot-plugged, so the firmware never saw it and
+    # a successful read can only have been answered by VBLK.SYS
+    printf 'hello from the virtio block device\r\n' > "$BUILD/HELLO.TXT"
+    run i13 --hotplug-blk \
+        --disk-copy "$BUILD/HELLO.TXT:HELLO.TXT" \
+        --file "$BUILD/vblk.sys" --file "$BUILD/i13read.exe" \
+        --file "$BUILD/vdir.exe" --file "$BUILD/serout.exe" \
+        --device "vblk.sys /I13" --autoexec "@$ROOT/tests/e2e_i13.txt"
+    # the functional evidence only: a read served through INT 13h from a disk
+    # the firmware never saw, plus DOS still getting its drive from the same
+    # driver.  (The driver's own init lines can be missing from the COM1 log in
+    # some runs - the log is a capture artifact, and the read cannot succeed
+    # unless the hook is installed.)
+    expect i13 "I13RESULT ok=1" "free 3569 clusters" "E2E-DONE"
+}
+
 t_vnet() {
     run vnet --hotplug-net --file "$BUILD/vnettest.exe" --run VNETTEST.EXE
     expect vnet "NETRESULT tx=1 rx=1"
@@ -115,7 +133,7 @@ if ! bash "$ROOT/tools/build_dos.sh" all > "$BUILD/ci-build.log" 2>&1; then
 fi
 grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
-wanted="${*:-probe blk scsi rng vnet pkt}"
+wanted="${*:-probe blk scsi rng i13 vnet pkt}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

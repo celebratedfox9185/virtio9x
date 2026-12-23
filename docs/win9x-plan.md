@@ -205,4 +205,20 @@ Two things the first attempt taught, both now in the rig:
   with IDE) - the same shape, mostly reuse;
 * `vrng9x.vxd` - the entropy device needs **no** imports at all (VMM services
   only, device id 1), so it stays an ordinary LE VxD built with wlink and is
-  the natural next piece after the miniport works.
+  the natural next piece after the miniport works.  It is written and it
+  deploys (`tools/build_win9x.sh rng`, then `tests/win9x_deploy.py --inject
+  build/vrng9x.vxd:WINDOWS/SYSTEM/VRNG9X.VXD` and `--system-ini-device
+  VRNG9X.VXD`), but it does not log on COM1 yet, i.e. it is not verified.  What
+  that took so far, and what is left:
+  - the LE entry point must be the **DDB**, not a function (pointing it at
+    `DriverEntry` makes 9x report the file as damaged), and for a *static* VxD
+    the work then has to happen in `DDB_Control_Proc`'s `SYS_DEVICE_INIT` - the
+    control proc must therefore be in the DDB *initializer* (setting it from an
+    entry point that is never called does nothing);
+  - `SYSTEM.INI` mixes LF and CRLF line endings, so an edit that splits on CRLF
+    only puts `device=` into the wrong section and the VxD is never loaded (that
+    was one full boot cycle); `--system-ini-device` normalises them now;
+  - next: read `C:\BOOTLOG.TXT` after a boot with the entry in `[386Enh]` - it
+    lists every VxD 9x loaded, which says whether the file is rejected, ignored
+    or loaded-but-silent; then check the `_PageAllocate` path (VMM service 83,
+    `vmmsvc.asm`) if the log says the driver ran but found no memory.

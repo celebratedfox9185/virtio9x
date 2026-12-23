@@ -17,7 +17,6 @@ extern u32 t_i13_old;
 extern u8  t_resident_end;
 extern void __cdecl t_int13_stub(void);
 extern u16 t_entry_ss, t_entry_sp;
-extern u16 t_last_ax, t_last_flags;
 u16 my_ds;
 
 void __cdecl tst_request(void);
@@ -32,13 +31,9 @@ static void dump_call(u16 n)
 {
     u16 k;
 
-    if (n > 1) {
-        dbg_puts("  (previous chain returned ax=");
-        dbg_hex16(t_last_ax);
-        dbg_puts(" flags=");
-        dbg_hex16(t_last_flags);
-        dbg_puts(")\n");
-    }
+    /* the stub hands the call to the previous handler with a far jump now, so
+     * there is no "what did the chain return" any more - the caller sees it
+     * directly, which is the point */
     dbg_puts("  [i13 ");
     dbg_dec(n);
     dbg_puts("] frame:");

@@ -96,18 +96,28 @@ EOF
 }
 
 build_rng() {
-    # The entropy VxD needs no imports at all (it calls VMM only), so it can
-    # still be a good old LE VxD built with wlink.
+    # The entropy VxD needs no imports at all (it calls VMM only, device id 1),
+    # so it can be a good old LE VxD built with wlink.
+    build_io32
+    echo "  ASM  win9x/common/vmmsvc.asm"
+    nasm -f obj -o "$BUILD/w9x-vmmsvc.obj" "$ROOT/win9x/common/vmmsvc.asm"
     $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
     echo "  CC   win9x/rng/vrng9x.c  (entropy VxD, needs no DDK)"
-    $CC $CFLAGS -fo="$BUILD/w9x-vrng9x.obj" "$ROOT/win9x/rng/vrng9x.c"
+    $CC $CFLAGS -I"$ROOT/win9x/inc" -fo="$BUILD/w9x-vrng9x.obj" "$ROOT/win9x/rng/vrng9x.c"
+    # A *static* VxD (SYSTEM.INI names it), and the LE entry point points at
+    # the Device Descriptor Block: that is the convention VXDLDR follows - it
+    # reads the entry point and expects a DDB there, links it into VMM's DDB
+    # chain and then calls DDB_Control_Proc with SYS_DEVICE_INIT.  Pointing the
+    # entry point at a function instead makes 9x report the file as damaged
+    # ("A device file that is specified in the SYSTEM.INI file is damaged").
     echo "  LINK vrng9x.vxd"
-    wlink format windows vxd dynamic \
+    wlink format windows vxd static \
         name "$BUILD/vrng9x.vxd" \
-        option map="$BUILD/vrng9x.map", nodefaultlibs \
-        export DriverEntry \
+        option map="$BUILD/vrng9x.map", nodefaultlibs, start=_Vrng9x_DDB \
+        export Vrng9x_DDB=_Vrng9x_DDB \
         file "$BUILD/w9x-vrng9x.obj" \
         file "$BUILD/w9x-virtio32.obj" \
+        file "$BUILD/w9x-vmmsvc.obj" \
         file "$BUILD/w9x-io32.obj" \
         > "$BUILD/vrng9x.link.log" 2>&1 || { cat "$BUILD/vrng9x.link.log"; return 1; }
     ls -l "$BUILD/vrng9x.vxd"

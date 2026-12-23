@@ -22,9 +22,8 @@ DDB Minivxd_DDB = {
 
     DDB_INIT_ORDER_DYNAMIC,         /* DDB_Init_Order                   */
     0,                              /* DDB_Control_Proc                 */
-    0, 0, 0, 0, 0,                  /* V86/PM API procs and CSIPs       */
-
-    0, 0, 0, 0,                     /* service tables                   */
+    0, 0, 0, 0, 0,                  /* V86/PM API procs, CSIPs, refdata */
+    0, 0, 0,                        /* service tables                   */
     0,                              /* DDB_Prev                         */
     0,                              /* DDB_Size                         */
     0, 0, 0                         /* reserved                         */

@@ -59,6 +59,7 @@ global _i13_old
 global _i13_installed
 global _i13_saved_ss
 global _i13_saved_sp
+global _i13_depth
 global _i13_regs
 global _i13_r_ax
 global _i13_r_bx
@@ -96,6 +97,18 @@ _i13_r_flags:   dw 0
 _i13_result:    db 0                    ; 0 chain, 1 handled, 2 handled+error
 _i13_old:       dd 0                    ; previous INT 13h vector
 _i13_installed: dw 0
+_i13_depth:     dw 0                    ; 1 while the hook is running
+
+; The hook gets a stack of its own, and it must NOT be _drv_stack: the hook
+; is also entered from our own code (the BIOS fingerprinting during init calls
+; INT 13h), which runs on _drv_stack - and then "reset SP to the top of the
+; stack" would put the hook's frames right on top of the caller's frame and
+; locals.  That is exactly the bug this comment is here for: it made the
+; machine jump to CS=0x03F8 (the COM1 port) and hang.
+global _i13_stack
+global _i13_stack_top
+_i13_stack:     times 1024 db 0
+_i13_stack_top:
 
 ; ---- our own stack (the C code can be called from anywhere) --------------
 ; 4K: the request path is a deep call chain and the C code is allowed to
@@ -176,10 +189,17 @@ _dev_interrupt:
 ; ------------------------------------------------------------------------
 global _i13_stub
 _i13_stub:
+        ; Re-entry (an INT 13h that arrives while the hook is already running,
+        ; e.g. from an interrupt handler): hand it straight to the previous
+        ; handler with the caller's registers untouched.  Running the C hook
+        ; again would need a register block and a stack per depth for no gain.
+        cmp     word [cs:_i13_depth], 0
+        jne     .chain_raw
+        inc     word [cs:_i13_depth]
+
         ; Copy the caller's registers into our own block.  Nothing is pushed
         ; on the caller's stack, so its IRET frame - which the chained
-        ; handler's iret has to pop - is never disturbed, and it does not
-        ; matter if the caller is our own code using our own stack.
+        ; handler's iret has to pop - is never disturbed.
         mov     [cs:_i13_saved_ss], ss
         mov     [cs:_i13_saved_sp], sp
         mov     [cs:_i13_r_ax], ax
@@ -196,11 +216,12 @@ _i13_stub:
         mov     byte [cs:_i13_result], 0
 
         push    cs
-        pop     ss                      ; run the hook on our own stack
-        mov     sp, _drv_stack_top
+        pop     ss                      ; run the hook on its own stack (not
+        mov     sp, _i13_stack_top      ; _drv_stack: see the note up there)
         push    cs
         pop     ds
         call    _i13_hook               ; fills in the block, sets i13_result
+        dec     word [_i13_depth]
         mov     al, [_i13_result]
         test    al, al
         jz      .chain
@@ -245,6 +266,14 @@ _i13_stub:
         push    word [cs:_i13_old+2]
         push    word [cs:_i13_old]
         mov     ds, [cs:_i13_r_ds]
+        retf
+
+.chain_raw:
+        ; the re-entry path: nothing of ours is live, so the caller's registers
+        ; are simply passed through to the previous handler; its iret returns
+        ; to the caller as usual
+        push    word [cs:_i13_old+2]
+        push    word [cs:_i13_old]
         retf
 
 segment _TEXT ends

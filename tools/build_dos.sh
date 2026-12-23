@@ -117,6 +117,13 @@ build_tools() {
         file "$BUILD/rngtest.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
         > "$BUILD/rngtest.link.log" 2>&1 || { cat "$BUILD/rngtest.link.log"; return 1; }
     ls -l "$BUILD/rngtest.exe"
+    echo "  CC   dos/tools/i13read.c"
+    $CC $CFLAGS -fo="$BUILD/i13read.obj" "$ROOT/dos/tools/i13read.c"
+    echo "  LINK i13read.exe"
+    wlink system dos name "$BUILD/i13read.exe" option map="$BUILD/i13read.map" \
+        file "$BUILD/i13read.obj" file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/i13read.link.log" 2>&1 || { cat "$BUILD/i13read.link.log"; return 1; }
+    ls -l "$BUILD/i13read.exe"
     if [ -f "$ROOT/dos/tools/vnetinfo.c" ]; then
         echo "  CC   dos/tools/vnetinfo.c"
         $CC $CFLAGS -fo="$BUILD/vnetinfo.obj" "$ROOT/dos/tools/vnetinfo.c"
