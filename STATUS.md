@@ -250,7 +250,22 @@ it is deliberately not in the suite's default list, so CI stays green.
   `win98ddk.exe` self-extractor: `inc/{miniport,scsi,scsiport,srb,ndis,
   ntddscsi}.h`, `lib/scsiport.lib`).  It is not redistributable, so it lives
   outside this tree; the build takes `DDKROOT`.
-* **The deploy is one step from working**: the .MPD is in
+* **Tier 0.4, the latest state**: the deploy node is now complete - after the
+  .REG escaping fix the guest's hive carries
+  `MatchingDeviceId = PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00` plus the
+  CompatibleIDs subkey, `DevLoader=*IOS`, `PortDriver=VSCSI9X.MPD` - and a
+  second boot still does **not** bind the device: no `Enum` entry references
+  `SCSI\0000`, and more tellingly the machine's whole `HKLM\Enum` tree has
+  **no PCI branch at all** (branches: ESDI, FLOP, HTREE, INFRARED, MONITOR,
+  Network, Root, SCSI - and `Enum\Root` only holds `*PNP0xxx`).  So this 98 SE
+  install has not enumerated a single PCI function; the next things to check
+  are (a) whether 9x's PCI enumerator is active on this install at all
+  (Device Manager's "PCI bus" node / `PCI.VXD`), (b) the *exact* primary
+  hardware id the enumerator would produce (the `REV_00` byte in particular -
+  a different revision means the long form never matches, and matching may
+  only be done against the primary id), and (c) whether the class key needs
+  `Link`/`Icon` values the way `Class\hdc` has them.
+* The earlier note (before the above): **The deploy is one step from working**: the .MPD is in
   `WINDOWS\SYSTEM\IOSUBSYS`, the registry node is in the hive with the port
   driver values *and* the matching identity values (`HardwareID` etc.), the
   machine boots with a hot-plugged virtio-scsi controller - and COM1 stays
