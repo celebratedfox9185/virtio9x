@@ -96,6 +96,8 @@ patched every candidate difference into a file that was then booted through the
 | `DDB_Control_Proc` set to 0 (no control procedure at all) | still rejected |
 | DDB moved into the *first* object (the code object) | still rejected |
 | VxD ID set to a non-zero value (the LE word at 0xC0 + `DDB_Req_Device_Number`) | still rejected |
+| the whole MZ header + DOS stub replaced by MS's own (wlink's says "This is a Windows VxD dynamic link library", MS's "This program cannot be run in DOS mode", and the `e_cblp`/`e_cp` words differ) | still rejected |
+| `DDB_SDK_Version` set to 0x040A, 0x0400, 0x0301 and 0x030A in four copies, one boot | same message for all four |
 
 and the same differences were patched *into* a known-good in-box file, which
 kept loading:
