@@ -204,6 +204,71 @@ kept loading:
 `Duplicated device: C:\WINDOWS\system\X.VXD` and skip the second - which is how
 that experiment spoiled itself once.)
 
+## After the loader: the VMM service calls that a working VxD needs
+
+The first VxD that loaded immediately found the next layer: the calls it makes
+into VMM, which had never been exercised either.  Three mistakes, each with its
+own diagnostic:
+
+* **The `int 20h` service word is ONE dword: `(device id << 16) | service`.**
+  The DDK's own `VxDCall` macro (C header `INC_WIN98_VMM.H`, MASM
+  `INC_WIN98_VMM.INC` → `GenDD`) emits `int 20h` followed by
+  `@@&P`, and `@@&Procedure = (Device_ID SHL 16) + Num_Services`.
+  `win9x/common/vmmsvc.asm` wrote the service number and the device id as two
+  separate dwords, so VMM saw `(device 0, service n)` - device 0 being the
+  caller - and printed
+
+      Invalid VxD dynamic link call from VINPUT9X(01) + 00001BA8 to device
+      "VINPUT9X", service 53.
+
+  (0x53 is `_PageAllocate` in VMM's service table.)  The offsets in that
+  message are the caller's return address, which put the failing call in
+  `vxd_page_alloc`.
+
+* **The CDecl services are entered as C functions - the DDK wrapper is
+  `VxDJmp`.**  `BASE/VXDWRAPS/VMM/VMM2BZ.ASM` in the Windows 95 DDK is the
+  whole wrapper:
+
+      MakeCDecl _PageAllocate        ; = StartCDecl _PageAllocate
+                                     ;       VxDJmp _PageAllocate
+                                     ;   EndCDecl
+
+  `VxDJmp` sets bit 15 of the service word (`DL_Jmp_Mask` 0x8000): VMM drops
+  the `int 20h` return address and jumps to the service, which therefore sees
+  `[esp] = return`, `[esp+4] = arg1`, ... exactly like a C call.  The same is
+  true of `_PageFree` (VMM2DZ.ASM) and `_MapPhysToLinear` (VMM01Z.ASM).  The
+  other two services this pack uses are *not* CDecl - `Set_Global_Time_Out`
+  and `Cancel_Time_Out` are register wrappers (`VMM15Z.ASM`, `VMM16Z.ASM`:
+  pfnTimeout→ESI, cms→EAX, refData→EDX, handle back in ESI) and stay as they
+  were.  `vmmsvc.asm` now pushes the arguments, puts a trampoline address where
+  the service's `ret` will go, and calls with the jump bit set.
+
+* **`_PageAllocate`'s second argument is a page type, not a flag word.**  The
+  VMM.INC tables (Windows 95 DDK `INC32/VMM.INC`) are
+
+      pType:  PG_VM 0, PG_SYS 1, PG_PRIVATE 3, ...
+      flags (arg 8): PAGEZEROINIT 0x01, PAGEUSEALIGN 0x02, PAGECONTIG 0x04,
+                     PAGEFIXED 0x08, ..., PAGELOCKED 0x80
+
+  and the DDK's own sample call is `_PageAllocate(1, PG_SYS, 0, 0, 0, -1, 0,
+  PageLocked)` (EATPAGES.ASM).  `vxd9x.h` had "contig 1, fixed 0x10, zeroinit
+  0x80" - none of the three - and passed that as the page type, so every
+  allocation failed and the driver reported "no contiguous page locked
+  memory".
+
+Two more things a VxD has to know about the memory it gets, both measured on
+the machine:
+
+* **the linear address is not the physical one**, and ring 0 does *not* see all
+  of physical memory linearly: the modern virtio windows have to be mapped
+  with `_MapPhysToLinear` before they can be touched (writing to the BAR
+  address directly killed the machine).  `v32_map_phys` is the hook in the
+  shared core; the VxD driver installs it before `v32_scan()`;
+* `_PageAllocate` returned a linear address (0xCB5A7000 ...) but wrote nothing
+  back through the `PhysAddr` argument (the 7th), so the drivers take the
+  linear address as the physical one; that the device really reads the rings
+  at those addresses is what the input-event test then shows.
+
 ## The open question (answered above: the DDB_Prev value)
 
 **The message is not a version check.**  Four copies of the minimal VxD with

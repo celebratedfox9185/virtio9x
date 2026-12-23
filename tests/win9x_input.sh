@@ -80,8 +80,10 @@ tr -d '\r' < "$BUILD/win9x-serial.log" | grep -a "VINPUT9X" | head -12
 echo "--- injecting input events"
 case "$WHAT" in
 mouse)
-    for x in 100 512 900; do
-        $DEPLOY --input-event "abs:x=$x" --input-event "abs:y=$x" > /dev/null
+    # virtio-mouse is a *relative* pointer (virtio-tablet is the absolute
+    # one): EV_REL motion and the buttons, which is what the device delivers
+    for x in 5 -3 8; do
+        $DEPLOY --input-event "rel:x=$x" --input-event "rel:y=$x" > /dev/null
         sleep 1
     done
     $DEPLOY --input-event "btn:left=1" > /dev/null

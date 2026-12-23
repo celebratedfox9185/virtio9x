@@ -79,6 +79,13 @@ PE with an exported `DriverEntry` and undecorated imports.
 
 ## Installing on 9x
 
+The class the node lives under is `SCSIAdapter` - not `SCSI` (that is the
+enumerator branch the CD-ROM instances sit in, Enum\SCSI\QEMU____QEMU_DVD-ROM).
+`SCSI.INF` on the 98 SE CD says so in its `[Version]` line (`Class=SCSIAdapter`,
+ClassGUID {4d36e97b-...}), and the in-box IDE port driver's class is `hdc` in
+the same way.  `tests/win9x_deploy.py` wrote the node under
+`Services\Class\SCSI\0000`, which IOS never looks at.
+
 The miniport is an **IOS port driver**, the same kind of thing `SCSIPORT.PDR`
 is.  Microsoft's own 9x INFs on the CD (the Adaptec `asc3550.mpd` one, the
 M-Systems `trueffs.pdr` one) and RDC's `IDENT9X.INF` all say the same two

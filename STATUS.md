@@ -393,3 +393,41 @@ Two separate things, and they must not be conflated:
    0xDD58, or make the post-link pass emit MS's exact stub/header layout, or
    use another producer for the image).  Until one of them lands, the VxDs are
    "MS-shaped but unproven" and nothing here claims one has run.
+
+## Windows 9x: the VxD loader is solved, and so is the layer under it (2026-12-23, evening)
+
+The one open question of the day - *why does 9x refuse every VxD this tree
+builds* - has an answer, and with it the first VxD of the pack runs on the real
+machine (docs/win9x-vxd-load.md has the disassembly and the evidence):
+
+* **`DDB_Prev` must be the dword 0x50726576.**  `'Prev'` as MSVC packs a
+  multi-character constant (first character in the high byte), so the bytes in
+  an in-box VxD are 76 65 72 50.  `tools/vxdpost.py` wrote the ASCII bytes
+  'P','r','e','v' in file order - the value 0x76657250 - and 9x's loader
+  (VMM32.VXD, the check at file offset 0x366C that the message path at 0x364C
+  follows) compares `cmp dword [bx], 0x50726576` and refuses the file with
+  "built with an old beta version of Windows DDK".  With the value written
+  correctly, `build/minivxd2.vxd` loads through `[386Enh] device=` and prints
+  its line on COM1, and the boot continues to the desktop.  (The screenshots of
+  the previous round had been showing a leftover `device=STUBMS.VXD` line, so
+  nothing after it was being tested; `--system-ini-reset` now drops those.)
+* **The VMM service calls under it.**  `win9x/common/vmmsvc.asm` had three
+  mistakes, each now documented with the DDK file it was checked against: the
+  `int 20h` service word is one dword `(device<<16)|service`; `_PageAllocate`,
+  `_PageFree` and `_MapPhysToLinear` are CDecl services the DDK wraps with
+  `VxDJmp` (arguments on the stack, jump bit 0x8000 in the service word);
+  `_PageAllocate`'s pType is `PG_SYS` (1) and its flags (`PageContig` 4,
+  `PageFixed` 8, `PageLocked` 0x80, `PageZeroInit` 1) are the eighth argument.
+  A VxD also has to `_MapPhysToLinear` device MMIO: ring 0 does not see all of
+  physical memory linearly.
+
+**virtio-input on the machine.**  `vinput9x.vxd` now loads and brings the
+device up end to end: `1af4:1052` (virtio-input is modern-only - no legacy I/O
+BAR, so `win9x/common/virtio32.c` gained the virtio 1.0 transport: the
+capability walk for the four windows, the MMIO accessors, VIRTIO_F_VERSION_1 +
+FEATURES_OK, per-queue desc/driver/device addresses, the notify multiplier and
+the ISR ack), both queues set up (num 1024), the configuration window answers
+("QEMU Virtio Mouse"), the event buffer is posted and the poll time-out is
+armed - `VINPUT9X: result ok=1`.  `tests/win9x_input.sh mouse` drives it with
+QMP-injected EV_REL / button events (a virtio-*mouse* is the relative device;
+the absolute one is virtio-tablet).
