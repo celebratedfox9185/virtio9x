@@ -162,12 +162,20 @@ void VscOn9x_Poll(void)
 /* ------------------------------------------------------------------ *
  * bring-up
  * ------------------------------------------------------------------ */
+/* the modern windows are physical addresses; a VxD maps them with VMM's
+ * _MapPhysToLinear before touching them (see v9x32.h) */
+static u32 input_map_phys(u32 phys, u32 bytes)
+{
+    return (u32)vxd_map_phys(phys, bytes, 0);
+}
+
 static int vinput_start(void)
 {
     vdev32_t *v;
     u8 *mem;
     u32 phys = 0;
     vinput_absinfo32_t abs_x, abs_y;
+    u32 pages;
     int have_abs = 0;
 
     if (started)
@@ -176,23 +184,56 @@ static int vinput_start(void)
 
     v9x_log("\r\nVINPUT9X: virtio-input VxD for Windows 9x\r\n");
 
+    v32_map_phys = input_map_phys;
     v32_scan();
     v = v32_find(VTYPE_INPUT, 0);
     if (!v) {
-        v9x_log("VINPUT9X: no virtio-input device on the PCI bus\r\n");
+        v9x_log("VINPUT9X: no virtio-input device on the PCI bus (devices seen: ");
+        logdec((s32)vx.ndev);
+        v9x_log(")\r\n");
         return -1;
     }
     input = v;
 
-    mem = (u8 *)vxd_page_alloc(VINPUT9X_PAGES,
-                               PageContig | PageFixed | PageZeroInit, &phys);
-    if (!mem || !phys) {
+    pages = VINPUT9X_PAGES;
+    mem = (u8 *)vxd_page_alloc(pages,
+                               PageContig | PageFixed | PageLocked | PageZeroInit,
+                               &phys);
+    v9x_log("VINPUT9X: _PageAllocate(16, contig|fixed|locked|zero) -> ");
+    loghex((u32)mem, 8);
+    v9x_log(" phys ");
+    loghex(phys, 8);
+    v9x_log("\r\n");
+    if (!mem) {
+        /* a modern device's rings are addressed individually; one page is
+         * enough when the large allocation fails */
+        pages = 1;
+        phys = 0;
+        mem = (u8 *)vxd_page_alloc(pages,
+                                   PageContig | PageFixed | PageLocked | PageZeroInit,
+                                   &phys);
+        v9x_log("VINPUT9X: _PageAllocate(1, contig|fixed|locked|zero) -> ");
+        loghex((u32)mem, 8);
+        v9x_log(" phys ");
+        loghex(phys, 8);
+        v9x_log("\r\n");
+    }
+    if (!mem) {
         v9x_log("VINPUT9X: no contiguous page locked memory\r\n");
         return -1;
     }
+    if (!phys) {
+        /* _PageAllocate returned a linear address but wrote nothing back
+         * through the PhysAddr argument (arg7).  Either the ...98 VMM does
+         * not fill it in, or ring-0 pages are identity mapped; take the linear
+         * address and let the device tell us which (the ring addresses go to
+         * the device as physical ones). */
+        phys = (u32)mem;
+        v9x_log("VINPUT9X: phys := linear (0 not written back)\r\n");
+    }
     v9x_mem = mem;
     v9x_mem_phys = phys;
-    v9x_mem_size = VINPUT9X_MEM_SIZE;
+    v9x_mem_size = pages * 4096UL;
     vx.arena_next = 0;
 
     v9x_log("VINPUT9X: at ");
@@ -206,6 +247,23 @@ static int vinput_start(void)
     v9x_log(" arena ");
     loghex(phys, 8);
     v9x_log("\r\n");
+    if (v->modern) {
+        /* virtio-input is a modern-only function: no I/O window, the four
+         * capability windows instead */
+        v9x_log("VINPUT9X: modern (virtio 1.0): common ");
+        loghex(v->m_common, 8);
+        v9x_log(" notify ");
+        loghex(v->m_notify, 8);
+        v9x_log(" isr ");
+        loghex(v->m_isr, 8);
+        v9x_log(" device ");
+        loghex(v->m_device, 8);
+        v9x_log(" mult ");
+        loghex(v->m_notify_mult, 4);
+        v9x_log("\r\n");
+    } else {
+        v9x_log("VINPUT9X: legacy (0.9.5) I/O window\r\n");
+    }
 
     if (v32_setup(v, 0)) {
         v9x_log("VINPUT9X: transport setup failed\r\n");

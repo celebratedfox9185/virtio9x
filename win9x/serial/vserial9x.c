@@ -190,7 +190,7 @@ static int vscon_start(void)
     cons = v;
 
     mem = (u8 *)vxd_page_alloc(VSCON9X_PAGES,
-                               PageContig | PageFixed | PageZeroInit, &phys);
+                               PageContig | PageFixed | PageLocked | PageZeroInit, &phys);
     if (!mem || !phys) {
         v9x_log("VSCON9X: no contiguous page locked memory\r\n");
         return -1;

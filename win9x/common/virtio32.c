@@ -21,6 +21,21 @@ void *v9x_mem;                  /* provided by the driver (page locked) */
 u32   v9x_mem_phys;
 u32   v9x_mem_size;
 
+/* see v9x32.h: the VxD drivers map MMIO before using it */
+u32 (*v32_map_phys)(u32 phys, u32 bytes);
+
+/* a tiny hex logger for the bring-up paths (v9x_log is each driver's) */
+static void v32_loghex(u32 v)
+{
+    char b[9];
+    int i;
+
+    for (i = 0; i < 8; i++)
+        b[i] = "0123456789ABCDEF"[(v >> ((7 - i) * 4)) & 0xF];
+    b[8] = 0;
+    v9x_log(b);
+}
+
 /* ------------------------------------------------------------------ *
  * port I/O
  * ------------------------------------------------------------------ */
@@ -30,6 +45,31 @@ u32   v9x_mem_size;
 #pragma aux x_outb = "out dx, al" parm [dx] [al] modify exact []
 #pragma aux x_outw = "out dx, ax" parm [dx] [ax] modify exact []
 #pragma aux x_outl = "out dx, eax" parm [dx] [eax] modify exact []
+
+/* ------------------------------------------------------------------ *
+ * MMIO, for the modern (virtio 1.0) transport
+ *
+ * virtio-input has no legacy (0.9.5) interface at all: QEMU's
+ * virtio-mouse-pci / -tablet-pci / -keyboard-pci are PCI function 1af4:1052
+ * with no I/O BAR (BAR1 = 32-bit memory, BAR4 = 64-bit prefetchable), a
+ * capability list, and the four virtio-pci windows (common, notify, ISR,
+ * device).  These four instructions are the whole of the window access; a VxD
+ * runs in ring 0 over the identity-mapped physical address space, so the
+ * physical address the capability names is directly addressable.
+ * ------------------------------------------------------------------ */
+static u8  mmio_r8(u32 a);
+static u16 mmio_r16(u32 a);
+static u32 mmio_r32(u32 a);
+static void mmio_w8(u32 a, u8 v);
+static void mmio_w16(u32 a, u16 v);
+static void mmio_w32(u32 a, u32 v);
+
+#pragma aux mmio_r8  = "mov al, [eax]"  parm [eax] value [al]  modify exact [al]
+#pragma aux mmio_r16 = "mov ax, [eax]"  parm [eax] value [ax]  modify exact [ax]
+#pragma aux mmio_r32 = "mov eax, [eax]" parm [eax] value [eax] modify exact [eax]
+#pragma aux mmio_w8  = "mov [eax], dl"  parm [eax] [dl]  modify exact []
+#pragma aux mmio_w16 = "mov [eax], dx"  parm [eax] [dx]  modify exact []
+#pragma aux mmio_w32 = "mov [eax], edx" parm [eax] [edx] modify exact []
 
 /* ------------------------------------------------------------------ *
  * PCI configuration (mechanism #1)
@@ -135,13 +175,18 @@ u64 ticks32(void)
 }
 
 /* carve `bytes` out of the caller's page-locked block; returns the physical
- * address (and the linear one is the same for that kind of memory) */
+ * address (and the linear one is the same for that kind of memory).
+ *
+ * Allocations are 16-byte aligned (a descriptor is 16 bytes); the first 512
+ * bytes of the block are the request staging area.  A legacy ring needs a
+ * page-aligned address for its PFN, which v32_q_setup() arranges for itself
+ * by over-allocating and rounding up - so a modern device, whose three ring
+ * addresses are handed over individually and whose 64-entry queues fit in a
+ * single page, can use the block without the page of slack. */
 static u32 arena_alloc(u32 bytes)
 {
     u32 off;
 
-    /* the first 512 bytes of the block are the request staging area, so the
-     * rings start after it */
     if (!vx.arena_next)
         vx.arena_next = 512;
     off = (vx.arena_next + 15) & ~15UL;
@@ -174,10 +219,29 @@ static u8 type_from(u16 vendor, u16 device, u16 subsys)
 
     if (vendor != 0x1AF4)
         return 0;
-    t = subsys & 0x7F;
-    if (t >= 1 && t <= 0x40)
-        return (u8)t;                   /* subsystem ID carries the type */
-    if ((device & 0xFF00) == 0x1000) {
+    /* the legacy numbering puts the *virtio type* in the subsystem id */
+    if (device < 0x1040) {
+        t = subsys & 0x7F;
+        if (t >= 1 && t <= 0x40)
+            return (u8)t;               /* subsystem ID carries the type */
+    }
+    if (device >= 0x1040 && device <= 0x107F) {
+        /* the modern PCI numbering: 1af4:1040 + the virtio device id.  Its
+         * subsystem id is 1af4:1100 on every one of them, so the type can
+         * only come from the function number.  This has to be tested *before*
+         * the legacy branch below: 0x1052 & 0xFF00 is 0x1000 too, so the old
+         * order read every modern device as a legacy one and dropped it. */
+        switch (device) {
+        case 0x1041: return VTYPE_NET;
+        case 0x1042: return VTYPE_BLK;
+        case 0x1043: return VTYPE_CONSOLE;
+        case 0x1044: return VTYPE_RNG;
+        case 0x1048: return VTYPE_SCSI;
+        case 0x1052: return VTYPE_INPUT;
+        default: return 0;
+        }
+    }
+    if (device >= 0x1000 && device <= 0x103F) {
         /* the legacy PCI numbering (which is *not* the virtio type): net 0,
          * block 1, console 3, scsi 4, rng 5, 9p 9, input 0x12.  The whole
          * low byte matters, not just its low nibble: 0x12 is input, and
@@ -193,6 +257,68 @@ static u8 type_from(u16 vendor, u16 device, u16 subsys)
         }
     }
     return 0;
+}
+
+/* a PCI BAR's address: memory BARs only (bit 0 clear); a 64-bit BAR takes
+ * two slots of the BAR array */
+static u32 pci_bar_addr(vdev32_t *v, u8 bar)
+{
+    u32 lo = pci_read32(v->bus, v->dev, v->fn, (u8)(0x10 + 4 * bar));
+
+    if (lo & 1)
+        return 0;                       /* I/O BAR: not a window address */
+    return lo & ~0xFUL;
+}
+
+/* walk the capability list for the four virtio-pci windows */
+static int v32_find_caps(vdev32_t *v)
+{
+    u8 ptr = (u8)(pci_read8(v->bus, v->dev, v->fn, 0x34) & 0xFC);
+    int guard = 0;
+
+    v->m_common = v->m_notify = v->m_isr = v->m_device = 0;
+    v->m_notify_mult = 0;
+    while (ptr && guard++ < 48) {
+        u8 id = pci_read8(v->bus, v->dev, v->fn, ptr);
+        u8 nxt = (u8)(pci_read8(v->bus, v->dev, v->fn, (u8)(ptr + 1)) & 0xFC);
+
+        if (id == 0x09) {               /* vendor specific: a virtio one */
+            u8 type = pci_read8(v->bus, v->dev, v->fn, (u8)(ptr + 3));
+            u8 bar = pci_read8(v->bus, v->dev, v->fn, (u8)(ptr + 4));
+            u32 off = pci_read32(v->bus, v->dev, v->fn, (u8)(ptr + 8));
+            u32 len = pci_read32(v->bus, v->dev, v->fn, (u8)(ptr + 12));
+            u32 base = (bar < 6) ? pci_bar_addr(v, bar) : 0;
+            u32 win;
+
+            if (base) {
+                /* the window's page, mapped through the driver's hook if it
+                 * has one (a VxD: ring 0 does not see all of physical memory
+                 * linearly) */
+                win = (base + off) & ~0xFFFUL;
+                if (v32_map_phys)
+                    win = v32_map_phys(win, len ? ((len + 0xFFFUL) & ~0xFFFUL)
+                                                : 0x1000UL);
+                if (!win)
+                    base = 0;
+                else
+                    base = win - off;
+            }
+            if (base) {
+                switch (type) {
+                case 1: v->m_common = base + off; break;
+                case 2: v->m_notify = base + off;
+                        v->m_notify_mult = pci_read32(v->bus, v->dev,
+                                                      v->fn, (u8)(ptr + 16));
+                        break;
+                case 3: v->m_isr = base + off; break;
+                case 4: v->m_device = base + off; break;
+                default: break;
+                }
+            }
+        }
+        ptr = nxt;
+    }
+    return (v->m_common && v->m_notify && v->m_isr && v->m_device) ? 0 : -1;
 }
 
 void v32_scan(void)
@@ -229,20 +355,40 @@ void v32_scan(void)
                         t != VTYPE_RNG && t != VTYPE_CONSOLE &&
                         t != VTYPE_INPUT)
                         continue;
-                    if (device < 0x1000 || device > 0x103F)
-                        continue;       /* modern only: no legacy window */
-                    v = &vx.dev[vx.ndev];
-                    v->used = 1;
-                    v->type = t;
-                    v->bus = bus;
-                    v->dev = dev;
-                    v->fn = fn;
-                    v->irq = pci_read8(bus, dev, fn, 0x3C);
-                    bar0 = pci_read32(bus, dev, fn, 0x10);
-                    if (!(bar0 & 1) || !(bar0 & 0xFFFC))
-                        continue;       /* no legacy I/O window in BAR0 */
-                    v->iobase = (u16)(bar0 & 0xFFFC);
-                    vx.ndev++;
+                    if (device >= 0x1000 && device <= 0x103F) {
+                        /* legacy (transitional) function: the 0.9.5 window
+                         * in BAR0 */
+                        bar0 = pci_read32(bus, dev, fn, 0x10);
+                        if (!(bar0 & 1) || !(bar0 & 0xFFFC))
+                            continue;   /* no legacy I/O window in BAR0 */
+                        v = &vx.dev[vx.ndev];
+                        v->used = 1;
+                        v->modern = 0;
+                        v->type = t;
+                        v->bus = bus;
+                        v->dev = dev;
+                        v->fn = fn;
+                        v->irq = pci_read8(bus, dev, fn, 0x3C);
+                        v->iobase = (u16)(bar0 & 0xFFFC);
+                        if (v32_find_caps(v))
+                            v->m_common = v->m_notify = v->m_isr = 0;
+                        vx.ndev++;
+                    } else if (device >= 0x1040 && device <= 0x107F) {
+                        /* modern only (virtio 1.0): no I/O BAR at all - the
+                         * device is reached through the capability windows */
+                        v = &vx.dev[vx.ndev];
+                        memset32(v, 0, sizeof(*v));
+                        v->used = 1;
+                        v->modern = 1;
+                        v->type = t;
+                        v->bus = bus;
+                        v->dev = dev;
+                        v->fn = fn;
+                        v->irq = pci_read8(bus, dev, fn, 0x3C);
+                        if (v32_find_caps(v))
+                            continue;
+                        vx.ndev++;
+                    }
                 }
             }
         }
@@ -265,6 +411,10 @@ vdev32_t *v32_find(u8 type, int nth)
 
 void v32_reset(vdev32_t *v)
 {
+    if (v->modern) {
+        mmio_w8(v->m_common + VPCI_COMMON_DEVICE_STATUS, 0);
+        return;
+    }
     x_outb(v->iobase + VQ_STATUS, 0);
 }
 
@@ -281,6 +431,38 @@ int v32_setup(vdev32_t *v, u32 want)
         pci_write16(v->bus, v->dev, v->fn, 0x04, cmd);
     }
 
+    if (v->modern) {
+        u32 host_lo, host_hi, guest_lo, guest_hi;
+
+        v32_reset(v);
+        mmio_w8(v->m_common + VPCI_COMMON_DEVICE_STATUS, VS_ACKNOWLEDGE);
+        mmio_w8(v->m_common + VPCI_COMMON_DEVICE_STATUS,
+                VS_ACKNOWLEDGE | VS_DRIVER);
+
+        mmio_w32(v->m_common + VPCI_COMMON_DEVICE_FEATURE_SELECT, 0);
+        host_lo = mmio_r32(v->m_common + VPCI_COMMON_DEVICE_FEATURE);
+        mmio_w32(v->m_common + VPCI_COMMON_DEVICE_FEATURE_SELECT, 1);
+        host_hi = mmio_r32(v->m_common + VPCI_COMMON_DEVICE_FEATURE);
+        v->host_features = host_lo;
+        v->host_features_hi = host_hi;
+        if (!(host_hi & 1))             /* VIRTIO_F_VERSION_1: mandatory */
+            return -1;
+        guest_lo = host_lo & want;
+        guest_hi = 1;                   /* VIRTIO_F_VERSION_1 */
+        mmio_w32(v->m_common + VPCI_COMMON_GUEST_FEATURE_SELECT, 0);
+        mmio_w32(v->m_common + VPCI_COMMON_GUEST_FEATURE, guest_lo);
+        mmio_w32(v->m_common + VPCI_COMMON_GUEST_FEATURE_SELECT, 1);
+        mmio_w32(v->m_common + VPCI_COMMON_GUEST_FEATURE, guest_hi);
+        v->features = guest_lo;
+        v->features_hi = guest_hi;
+
+        mmio_w8(v->m_common + VPCI_COMMON_DEVICE_STATUS,
+                VS_ACKNOWLEDGE | VS_DRIVER | VS_FEATURES_OK);
+        if (!(mmio_r8(v->m_common + VPCI_COMMON_DEVICE_STATUS) & VS_FEATURES_OK))
+            return -1;                  /* the device rejected our features */
+        return 0;
+    }
+
     v32_reset(v);
     x_outb(v->iobase + VQ_STATUS, VS_ACKNOWLEDGE);
     x_outb(v->iobase + VQ_STATUS, VS_ACKNOWLEDGE | VS_DRIVER);
@@ -294,7 +476,75 @@ int v32_setup(vdev32_t *v, u32 want)
 
 void v32_ready(vdev32_t *v)
 {
-    x_outb(v->iobase + VQ_STATUS, VS_ACKNOWLEDGE | VS_DRIVER | VS_DRIVER_OK);
+    u8 st = VS_ACKNOWLEDGE | VS_DRIVER | VS_DRIVER_OK;
+
+    if (v->modern) {
+        mmio_w8(v->m_common + VPCI_COMMON_DEVICE_STATUS, st | VS_FEATURES_OK);
+        return;
+    }
+    x_outb(v->iobase + VQ_STATUS, st);
+}
+
+/* the queue's doorbell: legacy writes the queue index to the I/O window,
+ * modern writes it to notify_base + queue_notify_off * notify_off_multiplier */
+static void v32_notify(vdev32_t *v, vq32_t *q)
+{
+    if (v->modern) {
+        mmio_w16(v->m_notify + (u32)q->notify_off * v->m_notify_mult,
+                 q->sel);
+        return;
+    }
+    x_outw(v->iobase + VQ_QUEUE_NOTIFY, q->sel);
+}
+
+static void v32_ack_isr(vdev32_t *v)
+{
+    if (v->modern) {
+        (void)mmio_r8(v->m_isr);
+        return;
+    }
+    (void)x_inb(v->iobase + VQ_ISR);
+}
+
+/* the device-specific configuration space (the same offsets in both
+ * transports; only the way in differs) */
+u8 v32_cfg_read8(vdev32_t *v, u32 off)
+{
+    if (v->modern)
+        return mmio_r8(v->m_device + off);
+    return x_inb(v->iobase + VQ_CONFIG + off);
+}
+
+u16 v32_cfg_read16(vdev32_t *v, u32 off)
+{
+    if (v->modern)
+        return mmio_r16(v->m_device + off);
+    return x_inw(v->iobase + VQ_CONFIG + off);
+}
+
+u32 v32_cfg_read32(vdev32_t *v, u32 off)
+{
+    if (v->modern)
+        return mmio_r32(v->m_device + off);
+    return x_inl(v->iobase + VQ_CONFIG + off);
+}
+
+void v32_cfg_write8(vdev32_t *v, u32 off, u8 val)
+{
+    if (v->modern) {
+        mmio_w8(v->m_device + off, val);
+        return;
+    }
+    x_outb(v->iobase + VQ_CONFIG + off, val);
+}
+
+void v32_cfg_write32(vdev32_t *v, u32 off, u32 val)
+{
+    if (v->modern) {
+        mmio_w32(v->m_device + off, val);
+        return;
+    }
+    x_outl(v->iobase + VQ_CONFIG + off, val);
 }
 
 /* ------------------------------------------------------------------ *
@@ -307,6 +557,50 @@ int v32_q_setup(vdev32_t *v, u16 sel, vq32_t *q)
 
     memset32(q, 0, sizeof(*q));
     q->sel = sel;
+    if (v->modern) {
+        /* modern: the device tells us how large its queue can be, we write
+         * that number back (or less) and hand it the three ring addresses */
+        mmio_w16(v->m_common + VPCI_COMMON_QUEUE_SELECT, sel);
+        num = mmio_r16(v->m_common + VPCI_COMMON_QUEUE_SIZE);
+        v9x_log("virtio: modern queue ");
+        v32_loghex(sel);
+        v9x_log(" size ");
+        v32_loghex(num);
+        v9x_log("\r\n");
+        if (num < 2 || num > VQ_MAX_NUM || (num & (num - 1)))
+            return -1;                  /* not a power of two: no ring */
+        q->num = num;
+        avail_off = 16UL * num;
+        used_off = (avail_off + 4 + 2UL * num + 2 + 63UL) & ~63UL;
+        region = used_off + 4 + 8UL * num;
+        q->base = arena_alloc(region);
+        if (!q->base) {
+            v9x_log("virtio: no arena for queue\r\n");
+            return -1;
+        }
+        q->avail_off = (u16)avail_off;
+        q->used_off = (u16)used_off;
+        v9x_log("virtio: ring ");
+        v32_loghex(q->base);
+        v9x_log(" avail ");
+        v32_loghex(q->base + q->avail_off);
+        v9x_log(" used ");
+        v32_loghex(q->base + q->used_off);
+        v9x_log("\r\n");
+        memset32((void *)LIN(q->base), 0, region);
+        mmio_w16(v->m_common + VPCI_COMMON_QUEUE_SIZE, num);
+        mmio_w32(v->m_common + VPCI_COMMON_QUEUE_DESC, q->base);
+        mmio_w32(v->m_common + VPCI_COMMON_QUEUE_DESC + 4, 0);
+        mmio_w32(v->m_common + VPCI_COMMON_QUEUE_DRIVER,
+                 q->base + q->avail_off);
+        mmio_w32(v->m_common + VPCI_COMMON_QUEUE_DRIVER + 4, 0);
+        mmio_w32(v->m_common + VPCI_COMMON_QUEUE_DEVICE,
+                 q->base + q->used_off);
+        mmio_w32(v->m_common + VPCI_COMMON_QUEUE_DEVICE + 4, 0);
+        q->notify_off = mmio_r16(v->m_common + VPCI_COMMON_QUEUE_NOTIFY_OFF);
+        mmio_w16(v->m_common + VPCI_COMMON_QUEUE_ENABLE, 1);
+        return 0;
+    }
     x_outw(v->iobase + VQ_QUEUE_SELECT, sel);
     num = x_inw(v->iobase + VQ_QUEUE_NUM);
     if (num < 2 || num > VQ_MAX_NUM)
@@ -315,15 +609,24 @@ int v32_q_setup(vdev32_t *v, u16 sel, vq32_t *q)
     avail_off = 16UL * num;
     used_off = (avail_off + 4 + 2UL * num + 2 + 4095UL) & ~4095UL;
     region = used_off + 4 + 8UL * num;
-    q->base = arena_alloc(region);
-    if (!q->base)
-        return -1;
+    {   /* the ring region has to be page aligned for the legacy PFN
+         * register: over-allocate one page and round the base up */
+        u32 raw = arena_alloc(region + 4096UL);
+        u32 aligned;
+
+        if (!raw)
+            return -1;
+        aligned = (raw + 0xFFFUL) & ~0xFFFUL;
+        q->base = aligned;
+        if (aligned + region > v9x_mem_phys + v9x_mem_size)
+            return -1;
+        /* the linear address is the physical one for this memory */
+        if ((aligned - v9x_mem_phys) + region > v9x_mem_size)
+            return -1;
+    }
     q->avail_off = (u16)avail_off;
     q->used_off = (u16)used_off;
     memset32((void *)LIN(q->base), 0, region);
-    /* the ring region has to be page aligned for the legacy PFN register */
-    if (q->base & 0xFFF)
-        return -1;
     x_outl(v->iobase + VQ_QUEUE_PFN, q->base >> 12);
     return 0;
 }
@@ -363,7 +666,7 @@ static int post_chain(vdev32_t *v, vq32_t *q, u16 head, vbuf32_t *bufs,
     q->next_idx++;
     *(volatile u16 *)(avail + 2) = q->next_idx;
 
-    x_outw(v->iobase + VQ_QUEUE_NOTIFY, q->sel);
+    v32_notify(v, q);
     return 0;
 }
 
@@ -400,7 +703,7 @@ int v32_poll_used(vdev32_t *v, vq32_t *q, u32 *out_len, u16 *out_id)
             *out_id = uid;
         (void)rid;
     }
-    x_inb(v->iobase + VQ_ISR);          /* acknowledge: we poll */
+    v32_ack_isr(v);                     /* acknowledge: we poll */
     return 0;
 }
 
@@ -431,8 +734,8 @@ int v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len)
  * ------------------------------------------------------------------ */
 void v32_read_mac(vdev32_t *v)
 {
-    u32 lo = x_inl(v->iobase + VQ_CONFIG + 0);
-    u32 hi = x_inl(v->iobase + VQ_CONFIG + 4);
+    u32 lo = v32_cfg_read32(v, 0);
+    u32 hi = v32_cfg_read32(v, 4);
 
     v->mac[0] = (u8)(lo);
     v->mac[1] = (u8)(lo >> 8);
@@ -442,7 +745,7 @@ void v32_read_mac(vdev32_t *v)
     v->mac[5] = (u8)(hi >> 8);
     v->link_up = 1;
     if (v->features & (1UL << VNET_F_STATUS))
-        v->link_up = (u8)(x_inw(v->iobase + VQ_CONFIG + 6) & 1);
+        v->link_up = (u8)(v32_cfg_read16(v, 6) & 1);
 }
 
 /* ------------------------------------------------------------------ *
@@ -452,8 +755,8 @@ int v32_blk_attach(vdev32_t *v)
 {
     if (v32_q_setup(v, 0, &v->q[0]) < 0)
         return -1;
-    v->capacity_lo = x_inl(v->iobase + VQ_CONFIG + 0);
-    v->capacity_hi = x_inl(v->iobase + VQ_CONFIG + 4);
+    v->capacity_lo = v32_cfg_read32(v, 0);
+    v->capacity_hi = v32_cfg_read32(v, 4);
     return 0;
 }
 
@@ -544,15 +847,15 @@ int v32_scsi_attach(vdev32_t *v)
 {
     if (v32_q_setup(v, VSCSI_Q_REQ, &v->q[0]) < 0)
         return -1;
-    v->sense_len = (u16)x_inl(v->iobase + VQ_CONFIG + 20);
-    v->cdb_len = (u16)x_inl(v->iobase + VQ_CONFIG + 24);
+    v->sense_len = (u16)v32_cfg_read32(v, 20);
+    v->cdb_len = (u16)v32_cfg_read32(v, 24);
     if (!v->sense_len || v->sense_len > VSCSI_SENSE_LEN)
         v->sense_len = VSCSI_SENSE_LEN;
     if (!v->cdb_len || v->cdb_len > VSCSI_CDB_LEN)
         v->cdb_len = VSCSI_CDB_LEN;
     /* tell the device how much sense data and how large a CDB we will use */
-    x_outl(v->iobase + VQ_CONFIG + 20, v->sense_len);
-    x_outl(v->iobase + VQ_CONFIG + 24, v->cdb_len);
+    v32_cfg_write32(v, 20, v->sense_len);
+    v32_cfg_write32(v, 24, v->cdb_len);
     return 0;
 }
 

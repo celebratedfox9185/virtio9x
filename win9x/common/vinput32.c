@@ -41,11 +41,18 @@ int v32_input_attach(vdev32_t *v)
     return 0;
 }
 
-/* the configuration window: write the selector, read the size, read the data */
+/* the configuration window: write the selector, read the size, read the data.
+ * Through v32_cfg_read8() so it is the same code for a legacy window and for
+ * a modern device's device-configuration BAR (which is where a virtio-input
+ * device lives: it has no legacy interface at all). */
 static void input_select(vdev32_t *v, u8 select, u8 subsel)
 {
-    x_outb(v->iobase + VQ_CONFIG + 0, select);
-    x_outb(v->iobase + VQ_CONFIG + 1, subsel);
+    /* the offsets below are inside the device configuration space: 0 select,
+     * 1 subsel, 2 size, 8 the 128-byte answer.  They are NOT the legacy I/O
+     * window's VQ_CONFIG (0x14) base - v32_cfg_* adds that for a legacy
+     * device and nothing for a modern one. */
+    v32_cfg_write8(v, 0, select);
+    v32_cfg_write8(v, 1, subsel);
 }
 
 int v32_input_name(vdev32_t *v, char *dst, u32 max)
@@ -53,13 +60,13 @@ int v32_input_name(vdev32_t *v, char *dst, u32 max)
     u32 size, i;
 
     input_select(v, VINPUT_CFG_ID_NAME, 0);
-    size = x_inb(v->iobase + VQ_CONFIG + 2);
+    size = v32_cfg_read8(v, 2);
     if (!size || size > 128)
         size = 128;
     if (size >= max)
         size = max - 1;
     for (i = 0; i < size; i++)
-        dst[i] = (char)x_inb(v->iobase + VQ_CONFIG + 8 + i);
+        dst[i] = (char)v32_cfg_read8(v, 8 + i);
     dst[size] = 0;
     return (int)size;
 }
@@ -69,10 +76,10 @@ int v32_input_absinfo(vdev32_t *v, u8 axis, vinput_absinfo32_t *info)
     u32 i;
 
     input_select(v, VINPUT_CFG_ABS_INFO, axis);
-    if (x_inb(v->iobase + VQ_CONFIG + 2) < sizeof(*info))
+    if (v32_cfg_read8(v, 2) < sizeof(*info))
         return -1;
     for (i = 0; i < sizeof(*info); i++)
-        ((u8 *)info)[i] = x_inb(v->iobase + VQ_CONFIG + 8 + i);
+        ((u8 *)info)[i] = v32_cfg_read8(v, 8 + i);
     return 0;
 }
 

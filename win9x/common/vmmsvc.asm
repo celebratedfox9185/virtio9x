@@ -3,13 +3,21 @@
 ; A VxD calls another VxD's service with
 ;
 ;       int 20h
-;       dd <service number>
-;       dd <device id>
+;       dd (<device id> SHL 16) OR <service number>
 ;
-; the VMM's int 20h handler pops the return address, reads the service number
-; and the device id that follow it, and dispatches; the arguments go in
-; registers (eax, ecx, edx, ebx, esi, edi, ebp, in that order) and the result
-; comes back in eax, with the carry set on failure.
+; ONE dword, not two: the DDK's own VxDCall macro (INC_WIN98_VMM.INC) emits
+; `GenDD` after the `int 20h`, and GenDD is `dd @@&P` where
+; `@@&Procedure = (Device_ID SHL 16) + Num_Services`.  Writing the service
+; number and the device id as two separate dwords - what this file did until
+; the first VxD actually ran - makes VMM read the service number as a
+; (device 0, service n) pair, and it answers with its own diagnostic:
+;
+;   Invalid VxD dynamic link call from VINPUT9X(01) + 00001BA8 to device
+;   "VINPUT9X", service 53.
+;
+; (device 0 = the caller itself, and 0x53 is _PageAllocate).  The arguments go
+; in registers (eax, ecx, edx, ebx, esi, edi, ebp, in that order) and the
+; result comes back in eax, with the carry set on failure.
 ;
 ; VMM's own device id is 1 and its service numbers are fixed by the SDK, so
 ; this needs no import library at all - which is the whole reason the entropy
@@ -18,10 +26,12 @@
 ; below come from the DDK's VMM.INC service table (Begin_Service_Table VMM...,
 ; counted in order).
 %define VMM_DEVICE_ID           1
+%define DL_Jmp_Mask             0x8000  ; VxDJmp: tail-call a CDecl service
 %define SVC_Set_Global_Time_Out 60      ; VMM_Service Set_Global_Time_Out
 %define SVC_Cancel_Time_Out     62      ; VMM_Service Cancel_Time_Out
 %define SVC_PageAllocate        83      ; VMM_Service _PageAllocate
 %define SVC_PageFree            85      ; VMM_Service _PageFree
+%define SVC_MapPhysToLinear     108     ; VMM_Service _MapPhysToLinear
 ; (the numbers are the position of the service in the DDK's own VMM service
 ; table, INC_WIN98_VMM.INC - `Begin_Service_Table VMM` counts from 0, and
 ; PageAllocate/PageFree landing on 83/85 is what confirms the count)
@@ -33,32 +43,53 @@
 [bits 32]
 section _TEXT class=CODE use32
 
-; PVOID vxd_page_alloc(ULONG nPages, ULONG type, ULONG *physOut)
-;   type: PageContig (1) | PageFixed (0x10) -> physically contiguous, fixed
-;   pages; the linear and the physical address both come back (the linear one
-;   as the return value, the physical one through physOut).
+; PVOID vxd_page_alloc(ULONG nPages, ULONG flags, ULONG *physOut)
+;   system pages (PG_SYS) with the flag word in arg8 (PageContig|PageFixed|
+;   PageLocked|PageZeroInit - VMM.INC's values, see win9x/inc/vxd9x.h); the
+;   linear address comes back in eax, the physical one through physOut.
+;
+;   _PageAllocate is one of the services whose DDK wrapper is `MakeCDecl`
+;   (BASE/VXDWRAPS/VMM/VMM2BZ.ASM in the DDK): it is entered with the C
+;   arguments **on the stack** ([esp+4] = arg1 ...), not in registers - the
+;   wrapper is only `VxDJmp _PageAllocate`.  So the eight parameters are
+;   pushed right-to-left and the caller drops them afterwards.
+;   PVOID _PageAllocate(DWORD nPages, DWORD pType, HVM hvm, DWORD AlignMask,
+;                       DWORD minPhys, DWORD maxPhys, PVOID *PhysAddr,
+;                       DWORD flags)
+;   The DDK's wrapper for it is `VxDJmp _PageAllocate`, i.e. the call has the
+;   jump bit (0x8000) set in the service word: VMM drops the int-20h return
+;   address and enters the service as a plain C function, so the stack at
+;   entry is [return][arg1][arg2]...[arg8].  That is what the trampoline below
+;   arranges: the service returns to `pa_tramp`, which drops the eight
+;   arguments and returns to our C caller.
 global _vxd_page_alloc@12
 _vxd_page_alloc@12:
+        push    ebp
+        mov     ebp, esp
         push    ebx
         push    esi
         push    edi
-        push    ebp
 
-        mov     eax, [esp + 20]         ; nPages   (4 saved regs + return)
-        mov     ecx, [esp + 24]         ; type
-        mov     ebp, [esp + 28]         ; &phys
-        xor     edx, edx                ; pData
-        xor     ebx, ebx                ; VaHint
-        xor     esi, esi                ; pOwner (0 = system)
-        xor     edi, edi                ; alignment
+        push    dword [ebp + 12]        ; arg8  flags (PageContig|PageFixed|...)
+        push    dword [ebp + 16]        ; arg7  &phys
+        push    dword -1                ; arg6  maxPhys (-1 = no limit)
+        xor     eax, eax
+        push    eax                     ; arg5  minPhys
+        push    eax                     ; arg4  AlignMask
+        push    eax                     ; arg3  hvm (0 = the system VM)
+        push    dword 1                 ; arg2  pType = PG_SYS
+        push    dword [ebp + 8]         ; arg1  nPages
+        mov     eax, pa_tramp
+        push    eax                     ; where the service returns
         int     20h
-        dd      SVC_PageAllocate
-        dd      VMM_DEVICE_ID
+        dd      (VMM_DEVICE_ID << 16) | SVC_PageAllocate | DL_Jmp_Mask
+pa_tramp:
+        add     esp, 32
 
-        pop     ebp
         pop     edi
         pop     esi
         pop     ebx
+        pop     ebp
         ret     12
 
 ; ULONG vxd_set_time_out(PVOID callback, ULONG centiseconds, ULONG refdata)
@@ -93,8 +124,7 @@ _vxd_set_time_out@12:
         xor     edi, edi
         xor     ebp, ebp
         int     20h
-        dd      SVC_Set_Global_Time_Out
-        dd      VMM_DEVICE_ID
+        dd      (VMM_DEVICE_ID << 16) | SVC_Set_Global_Time_Out
 
         mov     eax, esi                ; the handle is in ESI
         pop     ebp
@@ -120,8 +150,7 @@ _vxd_cancel_time_out@4:
         xor     edi, edi
         xor     ebp, ebp
         int     20h
-        dd      SVC_Cancel_Time_Out
-        dd      VMM_DEVICE_ID
+        dd      (VMM_DEVICE_ID << 16) | SVC_Cancel_Time_Out
 
         pop     ebp
         pop     edi
@@ -129,27 +158,59 @@ _vxd_cancel_time_out@4:
         pop     ebx
         ret     4
 
-; void vxd_page_free(ULONG linear, ULONG nPages, ULONG flags)
-global _vxd_page_free@12
-_vxd_page_free@12:
+; BOOL vxd_page_free(ULONG hMem, ULONG flags)
+;   _PageFree is MakeCDecl as well (VMM2DZ.ASM), and the Win98 DDK header
+;   declares it with two arguments: the handle _PageAllocate returned and the
+;   flags.  Not used by the drivers yet; correct in case one frees its arena.
+global _vxd_page_free@8
+_vxd_page_free@8:
+        push    ebp
+        mov     ebp, esp
         push    ebx
         push    esi
         push    edi
-        push    ebp
 
-        mov     ecx, [esp + 24]         ; nPages
-        mov     eax, [esp + 20]         ; linear
-        mov     edx, [esp + 28]         ; flags
-        xor     ebx, ebx
-        xor     esi, esi
-        xor     edi, edi
-        xor     ebp, ebp
+        xor     eax, eax
+        push    eax                     ; arg2  flags (0)
+        push    dword [ebp + 8]         ; arg1  hMem
+        mov     eax, pf_tramp
+        push    eax
         int     20h
-        dd      SVC_PageFree
-        dd      VMM_DEVICE_ID
+        dd      (VMM_DEVICE_ID << 16) | SVC_PageFree | DL_Jmp_Mask
+pf_tramp:
+        add     esp, 8
 
-        pop     ebp
         pop     edi
         pop     esi
         pop     ebx
+        pop     ebp
+        ret     8
+
+; PVOID vxd_map_phys(ULONG phys, ULONG nBytes, ULONG flags)
+;   A ring-0 VxD does not get all of physical memory identity mapped: device
+;   MMIO and ROM are reached through _MapPhysToLinear, which returns a linear
+;   address for the physical range.  MakeCDecl in the DDK (VMM01Z.ASM), so the
+;   same jump-bit trampoline as _PageAllocate; flags 0.
+global _vxd_map_phys@12
+_vxd_map_phys@12:
+        push    ebp
+        mov     ebp, esp
+        push    ebx
+        push    esi
+        push    edi
+
+        push    dword [ebp + 16]        ; arg3  flags (0)
+        push    dword [ebp + 12]        ; arg2  nBytes
+        push    dword [ebp + 8]         ; arg1  phys
+        mov     eax, mp_tramp
+        push    eax
+        int     20h
+        dd      (VMM_DEVICE_ID << 16) | SVC_MapPhysToLinear | DL_Jmp_Mask
+mp_tramp:
+        add     esp, 12
+
+        pop     edi
+        pop     esi
+        pop     ebx
+        pop     ebp
         ret     12

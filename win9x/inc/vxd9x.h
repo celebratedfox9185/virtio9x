@@ -62,15 +62,38 @@ typedef struct _DDB {
 #define DEVICE_INIT_ORDER           0x0008      /* query/set init order */
 #define W32_DEVICEIOCONTROL         0x0023
 
-/* _PageAllocate's pType flags (VMM.INC) */
-#define PageContig      0x00000001UL    /* physically contiguous pages */
-#define PageFixed       0x00000010UL    /* locked, never paged out */
-#define PageZeroInit    0x00000080UL    /* hand back zeroed memory */
+/* _PageAllocate: the second argument is a page *type* (an enum), and the
+ * flags are the eighth argument.  Both tables are VMM.INC's (the Windows 95
+ * DDK's INC32/VMM.INC, lines 5451 and 1105 - the 98 DDK header declares the
+ * call but ships none of the constants):
+ *
+ *     pType:  PG_VM 0, PG_SYS 1, PG_PRIVATE 3, ...
+ *     flags:  PAGEZEROINIT 0x01, PAGEUSEALIGN 0x02, PAGECONTIG 0x04,
+ *             PAGEFIXED 0x08, ..., PAGELOCKED 0x80
+ *
+ * The earlier constants here (Contig 1, Fixed 0x10, ZeroInit 0x80) were none
+ * of the three, and passing them as the page type made _PageAllocate fail
+ * always - which is what "no contiguous page locked memory" in the first VxD
+ * to run really meant.  The DDK's own sample call (EATPAGES.ASM) is
+ * _PageAllocate(1, PG_SYS, 0, 0, 0, -1, 0, PageLocked). */
+#define PG_VM           0
+#define PG_SYS          1
+#define PageZeroInit    0x00000001UL    /* hand back zeroed pages */
+#define PageUseAlign    0x00000002UL
+#define PageContig      0x00000004UL    /* physically contiguous pages */
+#define PageFixed       0x00000008UL    /* fixed pages */
+#define PageLocked      0x00000080UL    /* locked in memory */
 
-/* PageAllocate and PageFree, through vmmsvc.asm (VMM services need no import
- * library: the device id is always 1) */
-void *vxd_page_alloc(u32 nPages, u32 type, u32 *physOut);
-void  vxd_page_free(u32 linear, u32 nPages, u32 flags);
+/* system pages (PG_SYS), physically contiguous, fixed, locked and zeroed:
+ * `flags` is the _PageAllocate flag word.  *(u32*)physOut gets the physical
+ * address; the linear one comes back as the return value. */
+void *vxd_page_alloc(u32 nPages, u32 flags, u32 *physOut);
+u32   vxd_page_free(u32 hMem, u32 flags);
+
+/* _MapPhysToLinear (VMM): the linear address for a physical range - how a
+ * ring-0 VxD reaches device MMIO (the modern virtio windows) and firmware
+ * ROM. */
+void *vxd_map_phys(u32 phys, u32 nBytes, u32 flags);
 
 /* VMM time-outs, which is how a plain VxD polls periodically: the callback is
  * one-shot and re-arms itself.  The signature is the DDK's own wrapper's

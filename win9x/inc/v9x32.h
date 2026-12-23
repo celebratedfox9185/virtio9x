@@ -65,7 +65,34 @@ void pci_write8(u8 bus, u8 dev, u8 fn, u8 reg, u8 val);
 #define VS_ACKNOWLEDGE      0x01
 #define VS_DRIVER           0x02
 #define VS_DRIVER_OK        0x04
+#define VS_FEATURES_OK      0x08          /* virtio 1.0 only */
 #define VS_FAILED           0x80
+
+/* ------------------------------------------------------------------ *
+ * the modern (virtio 1.0) PCI transport
+ *
+ * virtio-input has no legacy interface (QEMU's virtio-*-pci are 1af4:1052,
+ * BAR1 = 32-bit memory, BAR4 = 64-bit prefetchable, no I/O BAR), so it is
+ * driven through the four capability windows.  `vdev32_t.modern` says which
+ * transport a found device wants; the core hides the difference below the
+ * v32_* API.
+ * ------------------------------------------------------------------ */
+#define VPCI_COMMON_DEVICE_FEATURE_SELECT   0x00
+#define VPCI_COMMON_DEVICE_FEATURE          0x04
+#define VPCI_COMMON_GUEST_FEATURE_SELECT    0x08
+#define VPCI_COMMON_GUEST_FEATURE           0x0C
+#define VPCI_COMMON_MSIX_CONFIG             0x10
+#define VPCI_COMMON_NUM_QUEUES              0x12
+#define VPCI_COMMON_DEVICE_STATUS           0x14
+#define VPCI_COMMON_CONFIG_GENERATION       0x15
+#define VPCI_COMMON_QUEUE_SELECT            0x16
+#define VPCI_COMMON_QUEUE_SIZE              0x18
+#define VPCI_COMMON_QUEUE_MSIX_VECTOR       0x1A
+#define VPCI_COMMON_QUEUE_ENABLE            0x1C
+#define VPCI_COMMON_QUEUE_NOTIFY_OFF        0x1E
+#define VPCI_COMMON_QUEUE_DESC              0x20   /* u64 */
+#define VPCI_COMMON_QUEUE_DRIVER            0x28   /* u64 */
+#define VPCI_COMMON_QUEUE_DEVICE            0x30   /* u64 */
 
 #define VBLK_F_FLUSH        9
 #define VBLK_T_IN           0
@@ -108,6 +135,7 @@ typedef struct {
     u16 last_used;
     u16 next_idx;
     u16 desc_next;
+    u16 notify_off;             /* modern: queue_notify_off for the doorbell */
 } vq32_t;
 
 typedef struct {
@@ -119,11 +147,19 @@ typedef struct {
 typedef struct {
     u8  used;
     u8  type;
+    u8  modern;                 /* 1: virtio 1.0 (modern-only) function */
     u8  bus, dev, fn;
     u8  irq;
-    u16 iobase;
+    u16 iobase;                 /* legacy: the 0.9.5 I/O window (BAR0) */
     u32 host_features;
     u32 features;
+    u32 host_features_hi;       /* modern: device_feature word 1 */
+    u32 features_hi;
+    u32 m_common;               /* modern: the four window addresses */
+    u32 m_notify;
+    u32 m_isr;
+    u32 m_device;
+    u32 m_notify_mult;
     vq32_t q[VQ_MAX_QUEUES];
     u32 capacity_lo, capacity_hi;
     u16 sense_len, cdb_len;
@@ -162,6 +198,20 @@ int  v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len);
  * the used entry's descriptor index (v32_poll_used). */
 int  v32_submit_at(vdev32_t *v, vq32_t *q, u16 head, vbuf32_t *bufs, int n);
 int  v32_poll_used(vdev32_t *v, vq32_t *q, u32 *out_len, u16 *out_id);
+
+/* A modern device's windows are named by *physical* address.  A flat SCSIPORT
+ * miniport can use those directly, but a VxD has to map them with VMM's
+ * _MapPhysToLinear first, so the driver installs this hook before v32_scan()
+ * (0 = leave the addresses as they are). */
+extern u32 (*v32_map_phys)(u32 phys, u32 bytes);
+
+/* the device-specific configuration space, through whichever transport the
+ * device has */
+u8   v32_cfg_read8(vdev32_t *v, u32 off);
+u16  v32_cfg_read16(vdev32_t *v, u32 off);
+u32  v32_cfg_read32(vdev32_t *v, u32 off);
+void v32_cfg_write8(vdev32_t *v, u32 off, u8 val);
+void v32_cfg_write32(vdev32_t *v, u32 off, u32 val);
 
 /* Memory out of the caller's page-locked block, addressed both ways: the
  * device needs the physical address, this CPU the linear one, and on 9x they

@@ -131,7 +131,7 @@ static int vrng9x_start(void)
     v9x_log("\r\n");
 
     mem = (u8 *)vxd_page_alloc(VRNG9X_PAGES,
-                               PageContig | PageFixed | PageZeroInit, &phys);
+                               PageContig | PageFixed | PageLocked | PageZeroInit, &phys);
     if (!mem || !phys) {
         v9x_log("VRNG9X: no contiguous page locked memory\r\n");
         return -1;

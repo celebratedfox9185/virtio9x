@@ -49,7 +49,12 @@ IOSDIR = "WINDOWS/SYSTEM/IOSUBSYS"
 NETDIR = "WINDOWS/SYSTEM"          # DirID 11: where a 9x NIC driver lives
 STARTUP = "WINDOWS/Start Menu/Programs/StartUp"
 INSTANCE = "0000"
-CLASS = "SCSI"
+# The class name is the one the in-box SCSI.INF declares ([Version] Class=);
+# the class node lives at Services\Class\<Class>\<instance> and the Enum
+# instance's Driver value is "<Class>\<instance>".  This was "SCSI" (from the
+# Enum\SCSI branch, which is the *CD-ROM* enumerator) - IOS iterates the
+# SCSIAdapter class, so a node under a class called SCSI was never looked at.
+CLASS = "SCSIAdapter"
 CLASS_NET = "Net"
 
 MFILE = f"{DISK}@@{wi.PART_LBA * 512}"

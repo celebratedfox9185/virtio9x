@@ -1,11 +1,100 @@
-# Why 9x loads none of this pack's VxDs (and what is now known)
+# Why 9x loads none of this pack's VxDs (solved 2026-12-23: DDB_Prev is a value, not a string)
 
-The three Windows 9x VxDs (`vscon9x.vxd`, `vinput9x.vxd`, `vrng9x.vxd`) have
-never run on the test machine.  Every earlier round ended in the same place:
-the file was in `WINDOWS\SYSTEM`, the registry key was in the hive, the machine
-booted - and COM1 stayed empty.  This page is the measurement that finally
-produced a *diagnostic*, the two real bugs found on the way, and the one
-question that is still open.
+> **Resolved 2026-12-23.**  The loader refuses a VxD whose `DDB_Prev` field is
+> not the dword `0x50726576` - `'Prev'` as MSVC packs a multi-character
+> constant.  This tree wrote the ASCII bytes `'P','r','e','v'` in file order
+> (the dword `0x76657250`), which is what a Windows 3.0 beta-DDK VxD looks
+> like, so every file built here was refused with *"built with an old beta
+> version of Windows DDK"*.  With the value written correctly
+> (`tools/vxdpost.py`), `build/minivxd2.vxd` loads through the SYSTEM.INI
+> `device=` line and prints its `SYS_DEVICE_INIT` line on COM1, and the machine
+> goes on to the desktop.  The answer is in "The answer" below; everything
+> after that is the road that led to it and is kept because the measurements
+> are still true.
+
+The three Windows 9x VxDs (`vscon9x.vxd`, `vinput9x.vxd`, `vrng9x.vxd`) did
+not run on the test machine until this was fixed.  Every earlier round ended in
+the same place: the file was in `WINDOWS\SYSTEM`, the registry key was in the
+hive, the machine booted - and COM1 stayed empty.  This page is the measurement
+that produced the *diagnostic* (the loader's own message on the text screen),
+the two real bugs found on the way, and finally the predicate itself.
+
+## The answer
+
+**How the message was found.**  `VMM32.VXD` on this machine is a Win98 *bundle*:
+`MZ` header (a ~64K real-mode/unreal-mode loader in the header area) whose
+`e_lfanew` (0x10000) points at a `W4` bundle directory.  The string *"with an
+old beta version of Windows DDK"* is at file offset 0xDD58 - in the loader's
+message block (strings run 0xC734..0xDF0D, `$`-terminated, DOS `INT 21h/9`
+style, then `MPAD` padding).  The one routine that prints from that block is at
+file 0x4E0E:
+
+        push ds / push bx
+        mov  ax, 0x922
+        mov  ds, ax                  ; the loader's data segment
+        mov  bx, dx                  ; message index
+        add  bx, bx
+        mov  dx, 0x3314
+        add  dx, [bx+0x32C6]         ; 16-bit offset table, file 0xC6E6
+        mov  ah, 9 / int 21h
+
+Table index 31 is our message (`0x1624 + 0x3314`), and `mov dx, 0x1F; call
+0x4E0E` occurs **once** in the loader: file offset 0x3650.  Everything that
+reaches it arrives through one `jc` from one checker:
+
+        0000366C  cmp byte [es:0x1AB1], 0
+                  jz  ok
+        00003674  mov ax, [es:0x1AB2]
+                  cmp [es:0x1ABA], ax          ; is this the file we are loading?
+                  jnz ok
+        0000367F  mov eax, [es:0x1ABE]         ; the DDB's file offset
+                  lea eax, [eax+0x3C]          ; ... + offsetof(DDB_Prev)
+                  sub eax, [es:0x1A9D]         ; relative to the current image
+                  cmp [si+0x28], eax ; jna ok   ; (bounds check)
+        00003695  add bx, ax                   ; bx = loaded image base
+        00003698  cmp dword [bx], 0x50726576
+                  jnz fail (stc)               ; -> message 31, driver not loaded
+
+So the predicate is a single dword: **`DDB_Prev` (DDB + 0x3C) must equal
+0x50726576**.  That constant is `'Prev'` - but as MSVC packs a multi-character
+constant (first character in the most significant byte), so the *bytes* in a
+Microsoft VxD are `76 65 72 50`, not `50 72 65 76`.  Measured on the in-box
+files (`tools/vxdpatch.py --list`):
+
+        FILESEC.VXD   prev 0x50726576   rsv 0x52737631 0x52737632 0x52737633
+        VFD.VXD       prev 0x50726576   rsv 0x52737631 0x52737632 0x52737633
+
+and this tree's files had the byte order reversed (`prev 0x76657250`), because
+`tools/vxdpost.py` wrote `b"Prev"`/`b"Rsv1"..` as ASCII with`d[o:o+4] = val`,
+and `tools/vxdpatch.py` encoded the same assumption in its `_lit()`/`DDB_INIT`
+(its report even said *"differs from MS's own 98 VxDs: 'Prev' literal"* about
+the **in-box** files - the warning was right, the polarity was not).  The
+message text sent four earlier rounds looking for a DDK version; the SDK
+version, target version, object flags, stub, entry table and all the rest were
+never the subject.
+
+**The fix** is in `tools/vxdpost.py` (and `tools/vxdpatch.py`): the four DDB
+initialiser dwords are written as values - `DDB_Prev = 0x50726576`,
+`DDB_Size = 0x50`, `DDB_Reserved1..3 = 0x52737631..33` - not as ASCII.
+`tools/vxdpost.py --verify` now fails a file that has the byte order wrong.
+
+**Verified on the machine (2026-12-23 17:08):** `build/minivxd2.vxd` (the 4.6 KB
+minimal VxD: a DDB, the control trampoline, one COM1 line) deployed to
+`WINDOWS\SYSTEM` and named by `[386Enh] device=MINIVXD2.VXD` in SYSTEM.INI
+loads and prints
+
+        MINIVXD2: SYS_DEVICE_INIT - a wlink-built VxD ran
+
+on COM1, no loader message, and the boot continues to the desktop.
+
+**One rig note from the same session:** the diagnostic screenshots of the
+previous round were showing `C:\WINDOWS\system\STUBMS.VXD` - a leftover
+`device=` line from the MZ-stub experiment, sitting first in `[386Enh]`.  The
+loader stops at the first refusal (`Press a key to continue`), so nothing after
+that line was being tested in those boots.  `tests/win9x_deploy.py
+--system-ini-reset` now drops those stale lines (stubms/sdk0/filesec/minivxd/
+...), and the base image itself is clean.
+
 
 ## How to make Windows 9x say what it thinks
 
@@ -115,7 +204,7 @@ kept loading:
 `Duplicated device: C:\WINDOWS\system\X.VXD` and skip the second - which is how
 that experiment spoiled itself once.)
 
-## The open question, and the state it is in
+## The open question (answered above: the DDB_Prev value)
 
 **The message is not a version check.**  Four copies of the minimal VxD with
 `DDB_SDK_Version` set to 0x040A, 0x0400, 0x0301 and 0x030A were booted in one
