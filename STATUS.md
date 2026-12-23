@@ -250,14 +250,20 @@ it is deliberately not in the suite's default list, so CI stays green.
   `win98ddk.exe` self-extractor: `inc/{miniport,scsi,scsiport,srb,ndis,
   ntddscsi}.h`, `lib/scsiport.lib`).  It is not redistributable, so it lives
   outside this tree; the build takes `DDKROOT`.
-* **Tier 0.4, the newest data point**: the hive dump after boot 1 shows the
-  whole registration *did* land this time - `VSCSI9X` class node,
-  `MatchingDeviceId`, the PCI id and the Enum `Driver` reference (`SCSI\0000`)
-  - and boot 2 still loads nothing, i.e. 9x either discards the hand-written
-  Enum entry at boot (CONFIGMG rebuilds Enum from its own hardware list, and
-  this install enumerates no PCI) or IOS wants something the node still lacks.
-  The test now stops the guest cleanly before reading the hive after boot 2, so
-  the next run says which of the two it is.
+* **Tier 0.4, the newest data point (2026-12-23 13:20)**: the registration is
+  now complete and *survives* a boot - after boot 2 the hive still has the
+  `VSCSI9X` class node (MatchingDeviceId, DevLoader=*IOS, PortDriver=
+  VSCSI9X.MPD), the hand-written Enum entry with `Driver=SCSI\0000`, and the
+  Startup .BAT ran again (its COM1 lines are in the log: "V9X: registry
+  imported", "V9X: VSCSI9X.MPD in WINDOWS/SYSTEM/IOSUBSYS").  IOS still loads
+  nothing.  So the file, the class node and the Enum link are all in place and
+  the remaining unknown is on IOS's side of the contract: what else it wants
+  before it loads a port driver (the "install once through Device Manager and
+  diff the hive" route was the plan for exactly this - it would show what
+  SetupX writes that a hand-written registration does not, e.g. an extra value
+  on the Enum entry or the class key).  Another thing to try is a *simpler*
+  probe: take the working ESDI_506 port driver's node (hdc\0000) and see what
+  a minimal "PortDriver=..." node has that ours lacks.
 * **Tier 0.4, the previous state**: the deploy node is now complete - after the
   .REG escaping fix the guest's hive carries
   `MatchingDeviceId = PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00` plus the
