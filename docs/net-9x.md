@@ -158,3 +158,21 @@ the second boot is when `NDIS.VXD` reads `DevLoader=*ndis` / `DeviceVxDs` and
 loads the driver, which is its first chance to print.  The card is attached with
 `--virtio-net` (QEMU's user-mode network, option ROM disabled), so a driver that
 comes up far enough reports the MAC and link state the device gives it.
+
+## What has been observed on the machine (2026-12-23 18:34)
+
+`tests/win9x_net.sh` PASSes.  Two boots: the first runs the StartUp .BAT that
+imports the `.REG` (Net class node `Services\Class\Net\0000` with
+`DevLoader=*ndis`, `DeviceVxDs=VNET9X.SYS`, the `NDIS\MajorNdisVersion`/`Minor`
+values and the `Ndi` tree, plus an `Enum\PCI\VEN_1AF4&DEV_1000&...\0000`
+instance whose `Driver` is `Net\0000`); on the second `NDIS.VXD` loads the
+driver and it prints
+
+    VNET9X: DriverEntry
+    VNET9X: NdisMRegisterMiniport -> 00000000
+    VNET9X: virtio-net NDIS 4.0 miniport for Windows 9x
+
+i.e. the wrapper accepted the NDIS 4.0 `NDIS_MINIPORT_CHARACTERISTICS` and the
+by-name imports from `NDIS.SYS` resolved.  Not yet seen: the adapter
+initialisation after registration (MiniportInitialize: the PCI function, the
+MAC read from the configuration window, the timer) and any packet traffic.

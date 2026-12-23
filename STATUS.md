@@ -449,3 +449,19 @@ is never reached.  The next honest step is an install through 98's own path
 bus is enumerated - or finding out why this install's PCI enumerator is idle
 (the BIOS PCI interface is there: a DOS probe calling INT 1A/B101 gets
 AL=1, EDX="PCI ", version 2.10).
+
+**virtio-net's NDIS 4.0 miniport loads (2026-12-23 18:34).**  `tests/win9x_net.sh`
+now PASSes: the guest imports the Net class node + Enum entry (StartUp .BAT),
+and on the second boot `NDIS.VXD` loads `WINDOWS\SYSTEM\VNET9X.SYS` and the
+driver runs:
+
+    VNET9X: DriverEntry
+    VNET9X: NdisMRegisterMiniport -> 00000000
+    VNET9X: virtio-net NDIS 4.0 miniport for Windows 9x
+
+So the NDIS side of a 9x NIC works with the same kind of registry node the
+storage driver's install writes - and the class node name it uses (`Net`) is
+the one 98's own INFs use.  What is not yet observed is the adapter
+initialisation after registration (the virtio-net function found, the MAC, the
+poll timer) - the test stops at the driver's entry line, and a boot with
+`--virtio-net` after the install is the next look.
