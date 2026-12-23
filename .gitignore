@@ -6,3 +6,7 @@ build/
 *.err
 build/
 __pycache__/
+
+# scratch: guest memory dumps taken through the QEMU monitor
+*.bin
+!tools/*.bin
