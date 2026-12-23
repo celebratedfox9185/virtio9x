@@ -45,6 +45,7 @@ static u32 buf_phys;
 static u32 tick_handle;
 static u32 events_seen;
 static u32 keys_seen, moves_seen;
+static u32 poll_count;
 
 static vinput_event32_t evbuf[64];
 static char devname[132];
@@ -135,6 +136,20 @@ void VscOn9x_Poll(void)
 
     if (!started || !input)
         return;
+
+    if (poll_count < 4) {
+        const u8 *ring = (const u8 *)v32_lin(input->q[0].base);
+
+        poll_count++;
+        v9x_log("VINPUT9X: poll ");
+        logdec((s32)poll_count);
+        v9x_log(" used_idx ");
+        loghex((u32)(ring[input->q[0].used_off + 2] |
+                     ((u16)ring[input->q[0].used_off + 3] << 8)), 4);
+        v9x_log(" last_used ");
+        logdec((s32)input->q[0].last_used);
+        v9x_log("\r\n");
+    }
 
     n = v32_input_poll(input, buf_phys, VINPUT9X_BUF, evbuf, 64);
     for (i = 0; i < n; i++) {
@@ -310,7 +325,9 @@ static int vinput_start(void)
     tick_handle = vxd_set_time_out((u32)Vscon9x_Tick, VINPUT9X_POLL_CMS, 0);
     v9x_log("VINPUT9X: event buffer posted, polling every ");
     logdec(VINPUT9X_POLL_CMS);
-    v9x_log(" cs\r\nVINPUT9X: result ok=1\r\n");
+    v9x_log(" cs, time-out handle ");
+    loghex(tick_handle, 8);
+    v9x_log("\r\nVINPUT9X: result ok=1\r\n");
     return 0;
 }
 
