@@ -268,9 +268,13 @@ def regfile(path, mpd, instance, cls=CLASS):
     (Services\\Class\\hdc\\0000 with DevLoader=*IOS, PortDriver=ESDI_506.pdr,
     InfPath=MSHDC.INF, MatchingDeviceId=*PNP0600) with tools/dumphive.py.
     """
-    ids = ["PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00",
-           "PCI\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4",
-           "PCI\\VEN_1AF4&DEV_1004"]
+    # note the doubled backslashes: this is the text of a REGEDIT4 file, where
+    # a lone '\' is an escape character - an unescaped PCI\VEN_... makes
+    # REGEDIT drop the line silently, which is exactly how the first attempt at
+    # this lost its MatchingDeviceId
+    ids = ["PCI\\\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00",
+           "PCI\\\\VEN_1AF4&DEV_1004&SUBSYS_00081AF4",
+           "PCI\\\\VEN_1AF4&DEV_1004"]
     base = ("HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\Class"
             "\\%s\\%s" % (cls, instance))
     text = ("REGEDIT4\r\n\r\n[%s]\r\n" % base)

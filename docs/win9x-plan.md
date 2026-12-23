@@ -183,7 +183,11 @@ driver - carries:
 
 `MatchingDeviceId` is what CONFIGMG matches a detected device against, and only
 a device bound that way gets an Enum entry (whose `Driver` value points back at
-the class node).  The first deploy wrote the *Enum entry's* vocabulary
+the class node).  **And it has to be written escaped**: in a REGEDIT4 file a
+lone backslash is an escape character, so `"PCI\VEN_1AF4..."` is syntactically
+invalid and REGEDIT drops the *whole line* without a word - the hive then has
+the node with every value except the one that matters, which is what the first
+two test runs showed.  The .REG text must read `"PCI\\VEN_1AF4..."`.  The first deploy wrote the *Enum entry's* vocabulary
 (`HardwareID`, `CompatibleIDs`, `ClassGUID`) into the class node instead: the
 values landed in the hive, the machine booted, and nothing was ever bound - so
 IOS was never asked to load anything.  `tests/win9x_miniport.sh` is the

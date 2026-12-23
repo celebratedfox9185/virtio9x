@@ -87,6 +87,10 @@ for i in $(seq 1 $((WAIT_DRIVER / 5))); do
     fi
 done
 
+# always leave the machine stopped: a test that ends with a live QEMU keeps
+# the tool that started it waiting for as long as the VM runs
+$DEPLOY --stop --wait 30 > /dev/null 2>&1 || true
+
 echo
 if [ "$ok" = 1 ]; then
     echo "=== the driver ran: what it said ==="
