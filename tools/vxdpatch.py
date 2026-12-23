@@ -31,8 +31,14 @@ The DDB fields the loader cares about, and what MS's own 98 VxDs carry
 
     DDB_SDK_Version        0x040A for the 98 DDK, 0x030A for the 3.10 SDK
     DDB_Req_Device_Number  UNDEFINED_DEVICE_ID (0) unless the VxD has services
-    DDB_Prev/Size/Reserved 'Prev' / 0x50 / 'Rsv1','Rsv2','Rsv3' - the DDK
-                           macro's own initialisers
+    DDB_Prev/Size/Reserved 0x50726576 / 0x50 / 0x52737631..33 - the DDK
+                           macro's own initialisers 'Prev' / 0x50 /
+                           'Rsv1','Rsv2','Rsv3' **as MSVC packs a
+                           multi-character constant** (first char in the high
+                           byte).  DDB_Prev is the field 9x's loader compares
+                           against 0x50726576; writing its ASCII bytes in file
+                           order stores 0x76657250 and gets the driver refused
+                           as "built with an old beta version of Windows DDK".
     LE header 0xC0/0xC2    the VxD ID and the target Windows version (040Ah)
 """
 import argparse
@@ -40,12 +46,15 @@ import struct
 import sys
 
 DDB_END = 0x50                     # sizeof(VxD_Desc_Block) - DDB_Size's value
+# the initialisers as the *values* MSVC writes ('Prev' packs to 0x50726576,
+# i.e. the bytes 76 65 72 50 in the file - see the docstring)
+DDB_PREV = 0x50726576
 DDB_INIT = {
-    60: b"Prev",
+    60: DDB_PREV,
     64: 0x50,
-    68: b"Rsv1",
-    72: b"Rsv2",
-    76: b"Rsv3",
+    68: 0x52737631,
+    72: 0x52737632,
+    76: 0x52737633,
 }
 
 
@@ -268,8 +277,8 @@ class VxD(object):
                            (dd["rsv3"], "Rsv3")))))
         for what, val in (("SDK version", dd["sdk"] == 0x40A),
                           ("DDB size 0x50", dd["size"] == DDB_END),
-                          ("'Prev' literal", dd["prev"] == struct.unpack(
-                              "<I", b"Prev")[0]),
+                          ("'Prev' initialiser (0x50726576, what the loader "
+                           "checks)", dd["prev"] == DDB_PREV),
                           ("win version 0x40A",
                            self.header_fields()["win_version"] == 0x40A)):
             if not val:
@@ -296,8 +305,10 @@ class VxD(object):
 
     @staticmethod
     def _lit(v, expect):
-        b = struct.pack("<I", v)
-        if b == expect.encode():
+        # `expect` is the initialiser's value ('Prev' -> 0x50726576), not its
+        # ASCII bytes: the file holds the dword little-endian, which reads
+        # "verP" forwards for 'Prev' (see the module docstring)
+        if v == int.from_bytes(expect.encode(), "big"):
             return "%r" % expect
         return "%#x" % v
 

@@ -31,13 +31,16 @@ Two things a VxD file has to get right before Windows 9x will load it, and
    file linked without `section _TEXT class=CODE use32` produces; this pass
    cannot repair that, it only refuses it.  See win9x/common/io32.asm.)
 
-2. **The DDB has to carry the fields MS's own VxDs carry.**  The DDK's
-   `Declare_Virtual_Device` expands to a DDB whose SDK version is DDK_VERSION
-   (0x040A for the 98 DDK), whose DDB_Prev/DDB_Size/DDB_Reserved1..3 hold the
-   initialisers 'Prev' / 0x50 / 'Rsv1','Rsv2','Rsv3', and whose device version
-   is DDK_VERSION >> 8 / DDK_VERSION & 0xFF.  Measured on the in-box files,
-   every one of them carries those literals, and none carries the 0x030A this
-   tree used to write.
+2. **The DDB has to carry the fields MS's own VxDs carry - as values, not as
+   ASCII.**  The DDK's `Declare_Virtual_Device` expands to a DDB whose SDK
+   version is DDK_VERSION (0x040A for the 98 DDK), whose
+   DDB_Prev/DDB_Size/DDB_Reserved1..3 hold the initialisers 'Prev'(0x50726576)
+   / 0x50 / 'Rsv1','Rsv2','Rsv3' packed the way MSVC packs a multi-character
+   constant, and whose device version is DDK_VERSION >> 8 / DDK_VERSION & 0xFF.
+   `DDB_Prev` is the one the loader *checks* (see DDB_PREV below): 9x's loader
+   compares its value against 0x50726576 and refuses anything else with
+   "built with an old beta version of Windows DDK", which is what every VxD
+   this tree built used to be told.
 
 The LE header's target Windows version (offset 0xC2) is set to 0x040A as well:
 the in-box VxDs carry 0x0400 or 0x040A, never 0x030A.
@@ -67,6 +70,29 @@ FIX_FLAGS = {0x2043: 0x2063}
 DDB_SDK_98 = 0x040A
 WIN_VERSION_98 = 0x040A
 
+# The DDB initialisers MS's own linker writes, **as the dword values they are**.
+#
+# `DDB_Prev` is not a string in the file: MSVC packs a multi-character constant
+# with the first character in the most significant byte, so `'Prev'` is the
+# *value* 0x50726576 and the four bytes it occupies in the file are
+# 76 65 72 50 ("verP" read forwards).  Writing the ASCII bytes "P","r","e","v"
+# - what this pass used to do - stores 0x76657250, and 9x's loader compares the
+# **value**.  This is the predicate behind "A device file which may be needed to
+# run Windows is built with an old beta version of Windows DDK": in
+# VMM32.VXD's loader (file offset 0x366C, the carry-returning check the message
+# path at 0x364C follows) the test is literally
+#
+#     cmp dword [bx], 0x50726576      ; DDB_Prev == 'Prev'
+#     jnz  refuse                     ; -> message, driver not loaded
+#
+# so a file with the bytes reversed looks like a Windows 3.0 beta DDK VxD and
+# is refused on every boot.  Measured on the in-box 98 VxDs: every one of them
+# carries 0x50726576 / 0x52737631..33 (FILESEC.VXD, VFD.VXD, ...), none carries
+# the ASCII byte order.  See docs/win9x-vxd-load.md.
+DDB_PREV = 0x50726576               # 'Prev' packed by MSVC
+DDB_SIZE = 0x50                     # sizeof(VxD_Desc_Block)
+DDB_RSV = (0x52737631, 0x52737632, 0x52737633)   # 'Rsv1','Rsv2','Rsv3'
+
 
 def analyse(v, verbose=True):
     """Everything this pass checks, as a list of (what, ok, detail)."""
@@ -87,9 +113,12 @@ def analyse(v, verbose=True):
                 "%#06x" % dd["sdk"]))
     out.append(("DDB_Dev version", (dd["major"], dd["minor"]) == (4, 10),
                 "%d.%d" % (dd["major"], dd["minor"])))
-    out.append(("DDB_Prev/DDB_Size/DDB_Reserved", dd["size"] == 0x50 and
-                struct.pack("<I", dd["prev"]) == b"Prev",
-                "prev %#x size %#x" % (dd["prev"], dd["size"])))
+    rsv_ok = (dd.get("rsv1"), dd.get("rsv2"), dd.get("rsv3")) == DDB_RSV
+    out.append(("DDB_Prev/DDB_Size/DDB_Reserved", dd["size"] == DDB_SIZE and
+                dd["prev"] == DDB_PREV and rsv_ok,
+                "prev %#x%s size %#x" %
+                (dd["prev"], "" if dd["prev"] == DDB_PREV else
+                 " (want %#x)" % DDB_PREV, dd["size"])))
     out.append(("LE target Windows version",
                 v.header_fields()["win_version"] == WIN_VERSION_98,
                 "%#06x" % v.header_fields()["win_version"]))
@@ -149,9 +178,13 @@ def fix(v, flags_only=False, metadata_only=False, set_flags=None):
     off = dd["file"]
     struct.pack_into("<H", d, off + 4, DDB_SDK_98)
     d[off + 8], d[off + 9] = 4, 10
-    for o, val in ((60, b"Prev"), (68, b"Rsv1"), (72, b"Rsv2"), (76, b"Rsv3")):
-        d[off + o:off + o + 4] = val
-    struct.pack_into("<I", d, off + 64, 0x50)
+    # the four initialiser dwords, as values (see DDB_PREV above: this is the
+    # field 9x's loader checks, and getting its byte order wrong is what made
+    # every VxD in this tree refuse to load)
+    struct.pack_into("<I", d, off + 60, DDB_PREV)
+    struct.pack_into("<I", d, off + 64, DDB_SIZE)
+    for i, val in enumerate(DDB_RSV):
+        struct.pack_into("<I", d, off + 68 + 4 * i, val)
     if v.header_fields()["win_version"] != WIN_VERSION_98:
         struct.pack_into("<H", d, v.le + 0xC2, WIN_VERSION_98)
         changed.append("LE target Windows version -> %#06x" % WIN_VERSION_98)

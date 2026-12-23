@@ -339,7 +339,8 @@ def system_ini_reset():
     out = []
     dropped = 0
     for l in _re.split(r"\r\n|\r|\n", text):
-        if _re.match(r"(?i)^\s*device\s*=\s*(tst|prb|probe|vscon|vinput)", l):
+        if _re.match(r"(?i)^\s*device\s*=\s*(tst|prb|probe|vscon|vinput|"
+                     r"minivxd|stubms|sdk0|filesec)", l):
             dropped += 1
             continue
         out.append(l)
