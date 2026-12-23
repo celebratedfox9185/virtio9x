@@ -191,10 +191,15 @@ with `device=vserial.sys DEBUG` the log shows
 so the handshake, both queues and the write path all run.  Two things are open
 and they are what "verified" waits for:
 
-* the host peer never sees that "driver ready" line, i.e. the guest -> host
-  bytes do not reach the chardev (the guest side reports the write completed);
-  the next thing to try is `virtserialport` instead of `virtconsole`, and
-  checking with `-trace virtio_serial_*` on the QEMU side;
+* the guest -> host direction **works**: with the chardev replaced by a plain
+  file (`tests/dos_harness.py --role serial --serial-file /tmp/out.txt`) the
+  file receives exactly `VIRTCON: driver ready` - the driver's write reaches
+  QEMU.  What did not work was the *socket* peer, which is a rig problem (it
+  connects to a `server,nowait` socket that QEMU only drains once a client is
+  there, and the guest writes during CONFIG.SYS processing, before the guest
+  even reaches AUTOEXEC), not a driver problem;
+* the host -> guest direction is therefore still unproven - the peer's reply
+  has to arrive while the driver is polling for it;
 * the boot does not get from the driver's INIT to AUTOEXEC.BAT (no
   `E2E-SERIAL-START`), which may be the same cause - or the arena bookkeeping
   (`RH_ENDADDR` = image + arena) telling DOS to release memory it should not.

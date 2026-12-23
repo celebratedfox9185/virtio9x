@@ -208,11 +208,20 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
         elif name == "serial":
             # virtio-console on a host socket: the guest writes to VIRTCON$ and
             # reads what comes back, and --serial-peer answers every line
-            sock = path or os.path.join(BUILD, "v9xserial.sock")
-            if os.path.exists(sock):
-                os.unlink(sock)
-            cmd += ["-device", "virtio-serial-pci"]
-            cmd += ["-chardev", f"socket,id=hv0,path={sock},server,nowait"]
+            if args.serial_file:
+                # one-way: whatever the guest writes lands in a file, which is
+                # the quickest way to tell "the guest never sent it" from "the
+                # peer/socket side lost it"
+                if os.path.exists(args.serial_file):
+                    os.unlink(args.serial_file)
+                cmd += ["-device", "virtio-serial-pci"]
+                cmd += ["-chardev", f"file,id=hv0,path={args.serial_file}"]
+            else:
+                sock = path or os.path.join(BUILD, "v9xserial.sock")
+                if os.path.exists(sock):
+                    os.unlink(sock)
+                cmd += ["-device", "virtio-serial-pci"]
+                cmd += ["-chardev", f"socket,id=hv0,path={sock},server,nowait"]
             # virtconsole is the natural pairing for a guest that does not
             # negotiate MULTIPORT: port 0, queues 0/1, raw bytes.  Whether the
             # host side also needs a virtserialport is still open - the guest
@@ -394,6 +403,10 @@ def main():
     ap.add_argument("--regs", action="store_true",
                     help="ask QEMU for the guest CPU state when the run ends")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--serial-file", metavar="FILE",
+                    help="with role serial: put the host end of the console in "
+                         "this file instead of a socket (a one-way check that "
+                         "the guest's writes reach QEMU at all)")
     ap.add_argument("--serial-peer", action="store_true",
                     help="answer the guest's VIRTCON$ writes (role serial)")
     ap.add_argument("--quiet", action="store_true")
