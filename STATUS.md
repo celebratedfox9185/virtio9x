@@ -337,34 +337,53 @@ second boot is the load) with `tests/win9x_deploy.py --install-net` and
 `ndis.vxd`, `vip.386`, `vnetbios.vxd`, `NetClient`, `NetTrans`), which is what
 makes the test possible at all.
 
-## Windows 9x: the VxD foundation was wrong, and is fixed (2026-12-23)
+## Windows 9x: the VxD foundation, and the load path that is still open
 
-The reason `vrng9x.vxd` loaded but never printed anything is now known:
-`DDB_Control_Proc` was a **C function**.  VMM calls that field as a VxD
-*procedure* - `ebx` = VM, `eax` = message, `esi` = reference data, `edi` =
-parameter, the answer in `eax`, a plain `ret`, no stack arguments (the DDK's
-own dispatcher ends with `clc / ret`, `INC_WIN98_VMM.INC`) - so the C prologue
-read arguments from a stack VMM never wrote and its `ret 16` popped VMM's
-frame away.  `win9x/common/vxdctl.asm` is the trampoline that bridges the two,
-and every VxD in the tree links it now.  The same VMM services are reachable
-without any import library, with the numbers taken from the DDK's service table
-(`win9x/common/vmmsvc.asm`: `_PageAllocate` 83, `_PageFree` 85, and now
-`Set_Global_Time_Out` 60, `Cancel_Time_Out` 62, `Get_Cur_VM_Handle` 1 - the
-first two landing on the documented numbers is what confirms the count).
+Two separate things, and they must not be conflated:
 
-Two VxDs use that foundation now:
+1. **A real bug in the VxD code is fixed.**  `DDB_Control_Proc` was a **C
+   function**; VMM calls that field as a VxD *procedure* (ebx = VM, eax =
+   message, esi = reference data, edi = parameter, the answer in eax, a plain
+   `ret` with no stack arguments - the DDK's own dispatcher ends with
+   `clc / ret`), so a compiled C prologue read arguments from a stack VMM never
+   wrote and its `ret 16` popped VMM's frame away.  `win9x/common/vxdctl.asm`
+   is the trampoline that bridges the two and every VxD here links it;
+   `win9x/inc/vxd9x.h` documents the convention.  The same review took the VMM
+   time-out ABI from the DDK's own wrapper source (`Set_Global_Time_Out` takes
+   three arguments in esi/eax/edx, a delay in **centiseconds**, and returns its
+   handle in esi - not the four arguments and microseconds a plausible
+   prototype would have had).
 
-* **virtio-console** (`win9x/serial/vserial9x.c`, `vscon9x.vxd`): brings the
-  console up, writes `VSCON9X: driver ready` to the host and polls the receive
-  queue from a VMM time-out; what the host sends is logged on COM1 and `PING` is
-  answered `PONG`.  That is both directions with no client program, which is why
-  the VxD is built this way - `tests/win9x_console.sh` drives it through a unix
-  socket chardev (`tests/vcon_peer.py` is the host end).  The INT 2Fh / W32
-  client API is the next step.
-* **virtio-input** (`win9x/input/vinput9x.c`, `vinput9x.vxd`): finds the device,
-  reads its name and the absolute range of its axes out of the configuration
-  window (`QEMU Virtio Mouse`, `0..32767`), posts the event queue and prints
-  every event on COM1 decoded.  `tests/win9x_input.sh` injects the events over
-  QMP (`win9x_deploy.py --input-event abs:x=512 btn:left=1`), because an input
-  device is exactly what a headless rig cannot type at.  Feeding 9x's own
-  pointer (VMOUSE) is the next step; the event path it needs is here.
+2. **The VxDs still do not run on the machine, and the reason is not the
+   driver code - it is the load path.**  The state after this round's
+   experiments, all of it measured:
+
+   * the file is in `WINDOWS\SYSTEM`, the registry key is in the hive
+     (`Services\VxD\VSCON9X` / `VINPUT9X`, `StaticVxD=<file>`, `Start` as a
+     one byte 0), and the classic `[386Enh] device=` line is in SYSTEM.INI as
+     well;
+   * `BootLog=1` is set in `C:\MSDOS.SYS` (so `BOOTLOG.TXT` is written afresh
+     every boot - the file that was there before is a leftover and gave a wrong
+     answer once) and the **fresh** log lists every VxD the system loads, with
+     `LoadSuccess`/`LoadFailed` - and **does not mention ours at all**.  VXDLDR
+     neither loads it nor complains about it;
+   * the machine boots, the StartUp `.BAT` runs (`V9X: ... registered` appears
+     on COM1), and COM1 stays empty of driver output.
+
+   So the open question is what 9x wants in addition to the file and the
+   registry key before VXDLDR will pick a VxD up.  Two concrete next
+   experiments, in the order they are worth doing:
+
+   1. **A control**: copy an in-box VxD that this machine does *not* load
+      (e.g. `VFBACKUP.VXD`) to a new name, patch the 8 byte name inside its DDB
+      to match, register that, and boot.  If it loads, the registry/file/name
+      mechanism works and the difference is inside *our* image (the DDB fields
+      are then the thing to compare against the in-box file, field by field);
+      if it does not load either, the mechanism itself needs the missing piece
+      and the author's own VxDs are the reference for it.
+   2. Read a real DDB properly (`tools/dumple.py` finds ours but not the in-box
+      files' - their SDK word and padding differ, and the page map has to be
+      resolved to read one out of an LE file), and compare every field with
+      ours: the in-box 98 VxDs appear to carry SDK version `0x040A` and a
+      non-zero `DDB_Req_Device_Number`, where this pack writes `0x030A` and 0.
+
