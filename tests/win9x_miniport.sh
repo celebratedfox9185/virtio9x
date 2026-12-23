@@ -38,6 +38,29 @@ fi
 
 [ -f "$MPD" ] || { echo "! $MPD is missing - build it first"; exit 1; }
 
+# Shut the guest down from the keyboard, with retries: the keys land on
+# whatever window has focus, and a missed pass would leave the VM running (and
+# the registry write unflushed).  A forced stop is the last resort and usually
+# leaves the FAT unreadable, so the hive checks below want this to succeed.
+stop_guest() {
+    local pid
+    pid=$(cat "$BUILD/win9x.pid" 2>/dev/null || true)
+    [ -n "$pid" ] || return 0
+    for attempt in 1 2 3; do
+        $DEPLOY --keys esc --keys esc --keys ctrl+esc --keys u --keys ret > /dev/null
+        local n=0
+        while [ $n -lt 12 ]; do
+            sleep 3
+            n=$((n + 1))
+            [ -d "/proc/$pid" ] || { sleep 3; return 0; }
+        done
+        echo "  (shutdown attempt $attempt did not take; retrying)"
+    done
+    echo "  ! the guest did not shut down; forcing"
+    $DEPLOY --stop --wait 10 > /dev/null 2>&1 || true
+    sleep 2
+}
+
 echo "=== 9x miniport test: $NAME ==="
 echo "--- restore the base image (the machine is disposable)"
 python3 "$ROOT/tests/win9x_install.py" --restore-base || exit 1
@@ -52,27 +75,7 @@ echo "--- boot 1: the guest imports the registry (Startup .BAT)"
 $DEPLOY --start --extra "$DEV" > /dev/null || exit 1
 sleep "$WAIT_BOOT"
 
-# Shut the guest down with the keyboard, retrying: the keys land on whatever
-# window has focus, and a missed pass would leave the VM running (and the
-# registry write unflushed - the first version of this script lost a boot to
-# that and reported a false failure).
-pid=$(cat "$BUILD/win9x.pid")
-for attempt in 1 2 3; do
-    $DEPLOY --keys esc --keys esc --keys ctrl+esc --keys u --keys ret > /dev/null
-    n=0
-    while [ $n -lt 12 ]; do
-        sleep 3
-        n=$((n + 1))
-        [ -d "/proc/$pid" ] || break
-    done
-    [ -d "/proc/$pid" ] || break
-    echo "  (shutdown attempt $attempt did not take; retrying)"
-done
-if [ -d "/proc/$pid" ]; then
-    echo "  ! the guest did not shut down; forcing"
-    $DEPLOY --stop --wait 10 > /dev/null
-fi
-sleep 5
+stop_guest
 
 echo "--- what the guest registry says after the import"
 $DEPLOY --hive-check "after boot 1" || true
@@ -90,12 +93,12 @@ for i in $(seq 1 $((WAIT_DRIVER / 5))); do
     fi
 done
 
-echo "--- what the guest registry says after boot 2 (before stopping it)"
+# stop first (a running 9x can leave the FAT mid-flight), then read the hive:
+# the question this answers is whether the Enum entry survived the boot or was
+# discarded, and whether anything got bound
+stop_guest
+echo "--- what the guest registry says after boot 2"
 $DEPLOY --hive-check "after boot 2" || true
-
-# always leave the machine stopped: a test that ends with a live QEMU keeps
-# the tool that started it waiting for as long as the VM runs
-$DEPLOY --stop --wait 30 > /dev/null 2>&1 || true
 
 echo
 if [ "$ok" = 1 ]; then
