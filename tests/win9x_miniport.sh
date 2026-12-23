@@ -74,6 +74,9 @@ if [ -d "/proc/$pid" ]; then
 fi
 sleep 5
 
+echo "--- what the guest registry says after the import"
+$DEPLOY --hive-check "after boot 1" || true
+
 echo "--- boot 2: IOS should load the port driver now"
 : > "$BUILD/win9x-serial.log"
 $DEPLOY --start --extra "$DEV" > /dev/null || exit 1
@@ -86,6 +89,9 @@ for i in $(seq 1 $((WAIT_DRIVER / 5))); do
         break
     fi
 done
+
+echo "--- what the guest registry says after boot 2 (before stopping it)"
+$DEPLOY --hive-check "after boot 2" || true
 
 # always leave the machine stopped: a test that ends with a live QEMU keeps
 # the tool that started it waiting for as long as the VM runs

@@ -135,6 +135,25 @@ def geometry(fix=False):
     return 0
 
 
+def hive_check(where):
+    """Summarise what the guest's registry says about our driver.
+
+    The COM1 log only says whether IOS *loaded* the file; the hive says why it
+    did or did not: is the class node there, is the MatchingDeviceId in it, is
+    there an Enum entry pointing at the class node.  Reading it needs the VM
+    stopped (a running 9x can leave the FAT mid-flight).
+    """
+    out = os.path.join(BUILD, "system.dat")
+    mtool("mcopy", "-i", MFILE, "-o", "::/WINDOWS/SYSTEM.DAT", out)
+    d = open(out, "rb").read()
+    print("[hive %s] %d bytes" % (where, len(d)))
+    for pat, what in ((b"VSCSI9X", "class node"), (b"MatchingDeviceId", "MatchingDeviceId"),
+                      (b"PCI\\VEN_1AF4", "PCI id"), (b"SCSI\\0000", "Enum Driver ref"),
+                      (b"Enum\\PCI", "Enum\\PCI branch")):
+        print("    %-22s %d" % (what, d.count(pat)))
+    return 0
+
+
 def system_ini_device(vxd):
     """Add `device=<vxd>` to [386Enh] in WINDOWS/SYSTEM.INI.
 
@@ -468,6 +487,10 @@ def main():
     ap.add_argument("--keys", action="append", metavar="COMBO",
                     help="send a keystroke or chord to the guest (e.g. "
                          "--keys esc --keys ctrl+esc --keys u --keys ret)")
+    ap.add_argument("--hive-check", metavar="WHEN",
+                    help="summarise what the guest registry says about the "
+                         "driver (VM stopped): class node, MatchingDeviceId, "
+                         "Enum entry")
     ap.add_argument("--system-ini-device", metavar="VXD",
                     help="add device=<VXD> to [386Enh] of the guest's "
                          "WINDOWS/SYSTEM.INI (how a static VxD is loaded)")
@@ -508,6 +531,8 @@ def main():
             print("[win9x_deploy] keys %s -> %s" % (combo, send_keys(combo.split('+'))))
             time.sleep(2)
         return 0
+    if args.hive_check:
+        return hive_check(args.hive_check)
     if args.system_ini_device:
         return system_ini_device(args.system_ini_device)
     if args.geometry or args.fix_geometry:
