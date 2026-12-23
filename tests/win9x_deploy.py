@@ -311,6 +311,17 @@ def install(args):
 
 
 def start(args):
+    # Never leave two machines fighting over the same disk image and QMP
+    # sockets: a previous run that was not stopped turns up later as a stale
+    # socket ("Connection refused") or as a guest that mysteriously dies, which
+    # is how the first version of the miniport test reported a false failure.
+    # Shut anything still running down first.
+    _pid = vmid()
+    if _pid and os.path.exists("/proc/%d" % _pid):
+        print("[win9x_deploy] a VM (pid %d) is still running: stopping it first"
+              % _pid)
+        stop(args)
+
     # The 9x disk is the *only* bootable device: with a virtio-scsi disk
     # attached, SeaBIOS picks the virtio hard disk as its first HDD (virtio is
     # enumerated before IDE) and runs its - empty - boot sector, which is a
