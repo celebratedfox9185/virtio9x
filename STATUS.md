@@ -431,3 +431,21 @@ the ISR ack), both queues set up (num 1024), the configuration window answers
 armed - `VINPUT9X: result ok=1`.  `tests/win9x_input.sh mouse` drives it with
 QMP-injected EV_REL / button events (a virtio-*mouse* is the relative device;
 the absolute one is virtio-tablet).
+
+**The storage miniport: class name corrected, IOS still silent.**  The deploy
+rig had been writing the port-driver node under `Services\Class\SCSI\0000`;
+`SCSI.INF` on the 98 SE CD declares the class `SCSIAdapter`
+(`[Version] Class=SCSIAdapter`, GUID {4d36e97b-...}), and IOS's class is that
+one - `SCSI` is the enumerator branch the CD-ROM instances live in.  The rig
+now writes `SCSIAdapter` (class node and the Enum instance's `Driver` value).
+`tests/win9x_miniport.sh` still ends with an empty COM1 after boot 2: the
+registration is in the hive, the file is in IOSUBSYS, and IOS does not call
+the port driver's entry point.  The remaining suspects are the same as before
+this round - this 98 SE install has enumerated no PCI function at all (its
+`HKLM\Enum` has ROOT\*PNPxxxx, ESDI/FLOP/SCSI device instances and no PCI
+branch), so CONFIGMG has no device instance to start and its `DevLoader=*IOS`
+is never reached.  The next honest step is an install through 98's own path
+(INF + Add New Hardware, or MSBATCH.INF at setup time) on a machine whose PCI
+bus is enumerated - or finding out why this install's PCI enumerator is idle
+(the BIOS PCI interface is there: a DOS probe calling INT 1A/B101 gets
+AL=1, EDX="PCI ", version 2.10).
