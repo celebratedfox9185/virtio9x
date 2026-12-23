@@ -108,6 +108,17 @@ t_i13() {
     expect i13 "I13RESULT ok=1" "free 3569 clusters" "E2E-DONE"
 }
 
+t_serial() {
+    # virtio-console: the guest writes through VIRTCON$, the harness's host
+    # peer answers, and the driver hands the answer back to DOS
+    run serial --role serial --serial-peer \
+        --file "$BUILD/vserial.sys" --file "$BUILD/vsertest.exe" \
+        --file "$BUILD/serout.exe" \
+        --device "vserial.sys" --autoexec "@$ROOT/tests/e2e_ser.txt"
+    expect serial "VIRTCON: virtio-console device driver for DOS" \
+                  "VSERESULT tx=1 rx=1" "E2E-DONE"
+}
+
 t_vnet() {
     run vnet --hotplug-net --file "$BUILD/vnettest.exe" --run VNETTEST.EXE
     expect vnet "NETRESULT tx=1 rx=1"
@@ -133,6 +144,8 @@ if ! bash "$ROOT/tools/build_dos.sh" all > "$BUILD/ci-build.log" 2>&1; then
 fi
 grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
+# serial is not in the default list yet: the driver comes up and
+# writes, but nothing is verified end to end (STATUS.md)
 wanted="${*:-probe blk scsi rng i13 vnet pkt}"
 for t in $wanted; do
     echo "--- $t ---"

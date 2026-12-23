@@ -177,9 +177,36 @@ tool: it writes a line, waits for the host's answer and prints
 13K of headroom - the two rings are ~56K and come from DOS with `dos_alloc`,
 the same trick VNET.SYS uses).
 
-What is missing is the *test rig* side: the harness has no `--role serial` yet
-and no host peer that answers, which is what turns `VSERESULT rx=1` into a
-pass.  Until that exists this driver is "builds", not "verified".
+The rig side exists now (`--role serial` puts virtio-console on a host socket,
+`--serial-peer` answers every line), and the driver *initialises and talks*:
+with `device=vserial.sys DEBUG` the log shows
+
+    VIRTCON: virtio-console at 0:4.0 io=C040
+    VIRTCON: arena 0F6A 68K (image 3290 para)
+    VSERIAL: queues: rx num=1024 tx num=1024
+    VSERIAL: virtio-console ready, 1 port(s), queues 0/1
+    VIRTCON: resident, device VIRTCON$
+    VIRTCON: hello sent
+
+so the handshake, both queues and the write path all run.  Two things are open
+and they are what "verified" waits for:
+
+* the host peer never sees that "driver ready" line, i.e. the guest -> host
+  bytes do not reach the chardev (the guest side reports the write completed);
+  the next thing to try is `virtserialport` instead of `virtconsole`, and
+  checking with `-trace virtio_serial_*` on the QEMU side;
+* the boot does not get from the driver's INIT to AUTOEXEC.BAT (no
+  `E2E-SERIAL-START`), which may be the same cause - or the arena bookkeeping
+  (`RH_ENDADDR` = image + arena) telling DOS to release memory it should not.
+
+Two bugs were found on the way and are fixed: `vdev_scan()` skipped
+`VTYPE_CONSOLE` outright ("not a device we drive"), and the arena came from
+INT 21h AH=48h - which, from a driver's INIT, hands back memory *inside the
+driver's own block* (it returned the driver's own segment, and the two rings
+were written over the driver: the machine hung).  VNET.SYS's pattern - claim
+the memory by moving `RH_ENDADDR` past the image - is the correct one, and is
+what this driver does now.  `tests/run_all.sh serial` runs the unfinished test;
+it is deliberately not in the suite's default list, so CI stays green.
 
 ## Windows 95/98/Me
 

@@ -205,10 +205,77 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
                     "scsi-hd,drive=sd0,bus=scsi0.0,channel=0,scsi-id=0,lun=0"]
         elif name == "rng":
             cmd += ["-device", "virtio-rng-pci"]
+        elif name == "serial":
+            # virtio-console on a host socket: the guest writes to VIRTCON$ and
+            # reads what comes back, and --serial-peer answers every line
+            sock = path or os.path.join(BUILD, "v9xserial.sock")
+            if os.path.exists(sock):
+                os.unlink(sock)
+            cmd += ["-device", "virtio-serial-pci"]
+            cmd += ["-chardev", f"socket,id=hv0,path={sock},server,nowait"]
+            # virtconsole is the natural pairing for a guest that does not
+            # negotiate MULTIPORT: port 0, queues 0/1, raw bytes.  Whether the
+            # host side also needs a virtserialport is still open - the guest
+            # writes are not reaching the chardev yet (see STATUS.md).
+            cmd += ["-device", "virtconsole,chardev=hv0"]
         elif name:
             raise SystemExit("unknown role " + name)
     cmd += args.extra
     return cmd
+
+
+def serial_peer(sockpath, timeout, quiet=False):
+    """Answer whatever the guest writes to VIRTCON$, line by line.
+
+    This is the host half of the virtio-console test: the guest writes a line
+    (VSERTEST), this reads it and replies, and the guest's read is what proves
+    both directions and both virtqueues.  It runs as a thread while QEMU runs.
+    """
+    import socket as _socket
+    import threading
+
+    def run():
+        deadline = time.time() + timeout
+        conn = None
+        while time.time() < deadline and conn is None:
+            try:
+                conn = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                conn.settimeout(max(1.0, deadline - time.time()))
+                conn.connect(sockpath)
+            except OSError:
+                if conn:
+                    conn.close()
+                conn = None
+                time.sleep(0.2)
+        if conn is None:
+            if not quiet:
+                print("[peer] could not connect to %s" % sockpath)
+            return
+        buf = b""
+        try:
+            while time.time() < deadline:
+                try:
+                    data = conn.recv(256)
+                except _socket.timeout:
+                    break
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    line = line.strip()
+                    if not line:
+                        continue
+                    reply = b"V9X-PONG " + line + b"\r\n"
+                    if not quiet:
+                        print("[peer] got %r -> %r" % (line, reply.strip()))
+                    conn.sendall(reply)
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
 
 
 def monitor_cmd(sockpath, command):
@@ -327,6 +394,8 @@ def main():
     ap.add_argument("--regs", action="store_true",
                     help="ask QEMU for the guest CPU state when the run ends")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--serial-peer", action="store_true",
+                    help="answer the guest's VIRTCON$ writes (role serial)")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
     args.extra = [x for e in args.extra for x in e.split()]
@@ -369,6 +438,10 @@ def main():
     cmd = qemu_cmd(args, args.floppy, args.serial, disk_copies)
     if not args.quiet:
         print("[harness] " + " ".join(cmd))
+    if args.serial_peer:
+        # the host half of the virtio-console test: answer VIRTCON$ writes
+        serial_peer(os.path.join(BUILD, "v9xserial.sock"), args.timeout + 30,
+                    args.quiet)
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
     if args.hotplug_net:

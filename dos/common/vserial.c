@@ -66,6 +66,16 @@ int __cdecl vserial_init(vdev_t *v, u16 arena_seg, u32 arena_bytes)
     vsdev = v;
     vs_ready = 1;
     vs_rx_pending = 0;
+    {   /* leave a trail: the handshake and the two queues are where a console
+         * driver can hang, and an empty log says nothing about which */
+        u16 q0n = v->q[0].num, q1n = v->q[1].num;
+
+        dbg_puts(VS_TAG "queues: rx num=");
+        dbg_dec(q0n);
+        dbg_puts(" tx num=");
+        dbg_dec(q1n);
+        dbg_nl();
+    }
 
     if (dbg_level) {
         dbg_puts(VS_TAG "virtio-console ready, ");

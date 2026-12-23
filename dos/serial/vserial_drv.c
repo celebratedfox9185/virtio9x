@@ -40,6 +40,7 @@ extern u8  resident_end;
 static vdev_t *vser;
 static u8 ready;
 static u16 arena_seg;
+static u32 arena_bytes;
 static u8 xbuf[VS_CHUNK];
 
 /* ---- request header accessors (the header lives in DOS's segment) ------ */
@@ -103,7 +104,7 @@ static void drv_init(rmaddr h)
     dbg_nl();
 
     vdev_scan();
-    v = vdev_find_type(VTYPE_SERIAL, 0);
+    v = vdev_find_type(VTYPE_CONSOLE, 0);
     if (!v) {
         dbg_puts(V9X_TAG "no virtio-console device, driver dropped\n");
         rh_done(h, ST_DONE);
@@ -119,28 +120,50 @@ static void drv_init(rmaddr h)
     dbg_hex16(v->iobase);
     dbg_nl();
 
-    arena_seg = dos_alloc(VS_ARENA_PARAS);
-    if (!arena_seg) {
-        dbg_puts(V9X_TAG "no DOS memory for the queues\n");
-        rh_done(h, ST_DONE);
-        return;
+    /* The two queue regions live in extra resident memory this driver
+     * reserved for itself at INIT time - exactly like VNET.SYS: asking DOS for
+     * a block with INT 21h AH=48h from a driver's INIT hands back memory
+     * *inside the driver's own block* (the first attempt here got the driver's
+     * own segment back, wrote two ring regions over itself and hung the
+     * machine).  The way to keep memory past the image is to say so in the
+     * INIT reply, which is what RH_ENDADDR below does. */
+    {
+        u32 num = 1024UL;
+        u32 used_off = (18UL * num + 6UL + 4095UL) & ~4095UL;
+        u32 region = used_off + 4UL + 8UL * num;
+        u16 img_paras = (u16)(((u16)(u32)&resident_end + 15) / 16);
+        u16 arena_paras;
+
+        arena_bytes = 2UL * region + 0x3000UL;      /* + page align slack */
+        arena_paras = (u16)((arena_bytes + 15UL) / 16UL);
+        arena_seg = (u16)(my_ds + img_paras);
+
+        dbg_puts(V9X_TAG "arena ");
+        dbg_hex16(arena_seg);
+        dbg_puts(" ");
+        dbg_dec((u16)(arena_bytes >> 10));
+        dbg_puts("K (image ");
+        dbg_dec(img_paras);
+        dbg_puts(" para)\n");
+
+        if (vserial_init(v, arena_seg, arena_bytes) < 0) {
+            dbg_puts(V9X_TAG "queue setup failed, driver dropped\n");
+            rh_done(h, ST_DONE);
+            return;
+        }
+        vser = v;
+        ready = 1;
+
+        dbg_puts(V9X_TAG "resident, device VIRTCON$\n");
+
+        /* say hello: the host side of the test rig waits for this */
+        vserial_write(V9X_TAG "driver ready\r\n", 22);
+        dbg_puts(V9X_TAG "hello sent\n");
+
+        /* keep the arena: DOS releases everything past this offset */
+        rm_put16(h, RH_ENDADDR, (u16)(my_ds + img_paras + arena_paras));
+        rm_put16(h, (u16)(RH_ENDADDR + 2), 0);
     }
-    if (vserial_init(v, arena_seg, (u32)VS_ARENA_PARAS << 4) < 0) {
-        dbg_puts(V9X_TAG "queue setup failed, driver dropped\n");
-        dos_free(arena_seg);
-        rh_done(h, ST_DONE);
-        return;
-    }
-
-    vser = v;
-    ready = 1;
-    dbg_puts(V9X_TAG "resident, device VIRTCON$\n");
-
-    /* say hello: the host side of the test rig waits for this */
-    vserial_write(V9X_TAG "driver ready\r\n", 22);
-
-    rm_put16(h, RH_ENDADDR, (u16)(u32)&resident_end);
-    rm_put16(h, (u16)(RH_ENDADDR + 2), my_ds);
     rh_done(h, ST_DONE);
 }
 

@@ -31,9 +31,8 @@
 /* virtio device types (1.0 numbering, used by the subsystem ID) */
 #define VTYPE_NET       1
 #define VTYPE_BLK       2
-#define VTYPE_CONSOLE   3
+#define VTYPE_CONSOLE   3          /* virtio-console/serial: two queues, raw bytes */
 #define VTYPE_RNG       4
-#define VTYPE_SERIAL 3          /* virtio-console: two queues, raw bytes */
 #define VTYPE_BALLOON   5
 #define VTYPE_SCSI      8
 #define VTYPE_9P        9
