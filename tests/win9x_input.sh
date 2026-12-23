@@ -52,8 +52,8 @@ echo "--- restore the base image"
 python3 "$ROOT/tests/win9x_install.py" --restore-base || exit 1
 
 echo "--- deploy the VxD and register it the way 98 loads static VxDs"
-$DEPLOY --inject "$VXD:WINDOWS/SYSTEM/VINPUT9X.VXD" || exit 1
-$DEPLOY --services-vxd VINPUT9X:VINPUT9X.VXD || exit 1
+$DEPLOY --boot-log on || exit 1
+$DEPLOY --vxd-deploy VINPUT9X:VINPUT9X.VXD --vxd-deploy-file "$VXD" || exit 1
 
 echo "--- boot 1: import the registry (StartUp .BAT)"
 : > "$BUILD/win9x-serial.log"

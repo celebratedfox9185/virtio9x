@@ -60,8 +60,8 @@ echo "--- restore the base image (the machine is disposable)"
 python3 "$ROOT/tests/win9x_install.py" --restore-base || exit 1
 
 echo "--- deploy the VxD and register it the way 98 loads static VxDs"
-$DEPLOY --inject "$VXD:WINDOWS/SYSTEM/VSCON9X.VXD" || exit 1
-$DEPLOY --services-vxd VSCON9X:VSCON9X.VXD || exit 1
+$DEPLOY --boot-log on || exit 1
+$DEPLOY --vxd-deploy VSCON9X:VSCON9X.VXD --vxd-deploy-file "$VXD" || exit 1
 $DEPLOY --geometry || exit 1
 
 echo "--- boot 1: import the registry (StartUp .BAT)"

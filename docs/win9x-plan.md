@@ -293,26 +293,32 @@ nothing else:
 which is what `tests/win9x_console.sh` and `tests/win9x_input.sh` do.
 
 
-## Installing a VxD on 98: the registry, not SYSTEM.INI (2026-12-23)
+## Installing a VxD on 98: the registry, and reading BOOTLOG.TXT honestly
 
 Every VxD attempt before this round put `device=<file>` into SYSTEM.INI's
-[386Enh] and copied the file into `WINDOWS\SYSTEM`.  The VxD then did nothing,
-and `C:\BOOTLOG.TXT` - which lists *every* VxD the system loads, with
-`LoadSuccess`/`LoadFailed` for each - did not mention our file at all: it was
-never loaded, not rejected.
-
-The reason is that Windows 98 does not read SYSTEM.INI for this any more.  Its
-own hive carries **37 `StaticVxD` values** under
+[386Enh] and copied the file into `WINDOWS\SYSTEM`; the VxD then did nothing.
+Windows 98's own hive carries **37 `StaticVxD` values** under
 `HKLM\System\CurrentControlSet\Services\VxD\<name>` (NDIS's is
-`StaticVxD = "ndis.vxd,ndis2sup.vxd"`), which is where the system's static VxDs
-live once `[386Enh]` has been migrated - and a VxD named only in SYSTEM.INI is
-not in that list, so nothing loads it.  `tests/win9x_deploy.py --services-vxd
-NAME:FILE` writes the registry form (a `.REG` plus the StartUp `.BAT` that
-imports it, so it takes a boot to arrive), and the VxD tests use it.
+`StaticVxD = "ndis.vxd,ndis2sup.vxd"`), which is where the migrated static VxD
+list lives, and the DDK's own INFs install a VxD exactly that way:
 
-BOOTLOG.TXT is the file to read first for any "my VxD does nothing" question
-(`mcopy` it off the image and grep for the name), because it separates "not
-loaded" from "loaded and silent" in one step.
+    HKLM,System\CurrentControlSet\Services\VxD\SMCLIB,StaticVxD,,"SMCLIB.VXD"
+    HKLM,System\CurrentControlSet\Services\VxD\SMCLIB,Start,1,00
+
+(`SRC_SMARTCRD_VXD_BULLTLP3_BULLTLP3.INF`, and HP's scanner INF for `Hpsjvxd`).
+`tests/win9x_deploy.py` writes that form now - `--services-vxd NAME:FILE`, and
+`--vxd-deploy NAME:FILE --vxd-deploy-file F.VXD` for the whole install (file,
+registry key and, belt and braces, the classic [386Enh] line, since a VxD named
+in both places cannot be missed by either loader).
+
+**BOOTLOG.TXT has to be treated with care.**  It is the file that says whether
+9x loaded a VxD (`Loading Vxd = ...`, then `LoadSuccess`/`LoadFailed`), but 9x
+only writes it when `[Options] BootLog=1` is in `C:\MSDOS.SYS`.  Copies taken
+from this image after three different boots were **identical byte for byte**: it
+was a leftover, and reading it as evidence produced a wrong conclusion once
+("VMM never even tried to load our file").  `tests/win9x_deploy.py --boot-log
+on` sets the switch, and both VxD tests use it, so the next boot writes a log
+that can be trusted - the first thing to grep after any "my VxD does nothing".
 
 ## virtio-net on 9x: the boot that failed (2026-12-23)
 
@@ -331,13 +337,12 @@ shape**, and it is worth writing down because it is the state to continue from:
   `Driver="Net\0000"` back-pointer - and **no `Enum\PCI` branch**, i.e. this
   install still has not enumerated a single PCI function itself (the same
   observation the storage driver's round made);
-* `BOOTLOG.TXT` shows `ndis.vxd` loading and initialising **successfully**
-  (`SYSCRITINITSUCCESS`, `DEVICEINITSUCCESS`, `INITCOMPLETESUCCESS`) and does
-  not mention `VNET9X` at all.  So the wrapper is up, and the crash happens
-  while the network stack tries to bring the device node up, before the
-  miniport's `DriverEntry` is ever called (its first act is a COM1 banner, and
-  COM1 stays empty).  `VXDLDR` never touched the file: it is not a `StaticVxD`
-  and the crash is not a "damaged VxD file" report.
+* `BOOTLOG.TXT` (as it turned out, a **leftover** - see the note above; it says
+  `ndis.vxd` loads and initialises successfully, which is true of every boot
+  here, but it is not boot 2's log).  What boot 2 does prove is the screen and
+  the empty COM1: the miniport's `DriverEntry` is never called, since its first
+  act is a COM1 banner.  A `--boot-log on` run is needed for the load list of
+  the failing boot itself, and that is the first thing to do next.
 
 The next step is the bisection the rig now supports, because it separates the
 three things that were introduced at once:

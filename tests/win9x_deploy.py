@@ -162,6 +162,38 @@ def hive_check(where):
     return 0
 
 
+def boot_log(on):
+    """Turn BOOTLOG.TXT on (or off) in the guest's MSDOS.SYS.
+
+    BOOTLOG.TXT is where 9x says which VxDs it loaded (`Loading Vxd = ...`,
+    `LoadSuccess`/`LoadFailed`), which is the first thing to look at when a VxD
+    does nothing.  It is written on every boot only when [Options] BootLog=1, so
+    a leftover file can be badly misleading - the copies taken from this image
+    were identical byte for byte across three different boots.
+    """
+    local = os.path.join(BUILD, "MSDOS.SYS")
+    mtool("mcopy", "-i", MFILE, "-o", "::/MSDOS.SYS", local)
+    text = open(local, encoding="latin-1").read()
+    lines = text.replace("\r\n", "\n").split("\n")
+    out = []
+    seen = False
+    for l in lines:
+        if l.strip().lower().startswith("bootlog="):
+            out.append("BootLog=%d" % (1 if on else 0))
+            seen = True
+        else:
+            out.append(l)
+    if not seen:
+        out.append("BootLog=%d" % (1 if on else 0))
+    text = "\r\n".join(out)
+    if "[options]" not in text.lower():
+        text += "\r\n[Options]\r\nBootLog=%d\r\n" % (1 if on else 0)
+    open(local, "w", newline="").write(text)
+    mtool("mcopy", "-i", MFILE, "-o", local, "::/MSDOS.SYS")
+    print("[win9x_deploy] MSDOS.SYS: BootLog=%d" % (1 if on else 0))
+    return 0
+
+
 def services_vxd(spec):
     """Register a static VxD the way Windows 98 actually loads them: in the
     registry, as Services\\VxD\\<name> with a `StaticVxD` file name.
@@ -201,6 +233,25 @@ def services_vxd(spec):
     copy_to(bat, f"{STARTUP}/V9XVXD.BAT")
     print("[win9x_deploy] Services\\VxD\\%s: StaticVxD=%s, import queued for "
           "the next boot (StartUp\\V9XVXD.BAT)" % (name, fname))
+    return 0
+
+
+def vxd_deploy(args):
+    """Everything a static VxD needs, in one step: the file, the registry key
+    and - belt and braces - the classic [386Enh] device= line.
+
+    The registry is the working path on 98 (see the note in services_vxd), but
+    a VxD that is named in both places cannot be missed by either loader, and
+    finding out which one mattered costs a boot per experiment.
+    """
+    name, _, fname = args.vxd_deploy.partition(":")
+    name = name.upper()
+    fname = fname.upper()
+    copy_to(args.vxd_deploy_file, f"{NETDIR}/{fname}")
+    services_vxd("%s:%s" % (name, fname))
+    system_ini_device(fname)
+    print("[win9x_deploy] %s -> ::/%s/%s, registered in the hive and in "
+          "SYSTEM.INI" % (args.vxd_deploy_file, NETDIR, fname))
     return 0
 
 
@@ -754,6 +805,14 @@ def main():
                     help="add device=<VXD> to [386Enh] of the guest's "
                          "WINDOWS/SYSTEM.INI (the 3.1/95 way; see the note in "
                          "--services-vxd)")
+    ap.add_argument("--vxd-deploy", metavar="NAME:FILE:SYS",
+                    help="the whole static VxD install in one step: NAME:FILE "
+                         "for the registry, with --vxd-deploy-file as the file")
+    ap.add_argument("--vxd-deploy-file", metavar="SYS",
+                    help="the .VXD to copy for --vxd-deploy")
+    ap.add_argument("--boot-log", choices=["on", "off"],
+                    help="set BootLog in the guest's MSDOS.SYS (a fresh "
+                         "BOOTLOG.TXT then lists every VxD it loaded)")
     ap.add_argument("--services-vxd", metavar="NAME:FILE",
                     help="register a static VxD in the registry the way 98 "
                          "loads them (Services\\VxD\\NAME with "
@@ -801,8 +860,12 @@ def main():
         return hive_check(args.hive_check)
     if args.system_ini_device:
         return system_ini_device(args.system_ini_device)
+    if args.boot_log:
+        return boot_log(args.boot_log == "on")
     if args.services_vxd:
         return services_vxd(args.services_vxd)
+    if args.vxd_deploy:
+        return vxd_deploy(args)
     if args.geometry or args.fix_geometry:
         return geometry(fix=args.fix_geometry)
     if args.stop:
