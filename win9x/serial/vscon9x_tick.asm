@@ -20,6 +20,10 @@ _Vscon9x_Tick:
 
         call    _VscOn9x_Poll           ; no arguments, nothing to pop
 
+        xor     eax, eax                ; a time-out callback returns the
+                                        ; handle of a *new* time-out to be
+                                        ; rescheduled, and this one re-arms
+                                        ; itself, so "nothing" is the answer
         pop     ebp
         pop     edi
         pop     esi

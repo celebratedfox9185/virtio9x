@@ -33,10 +33,10 @@
 #define VINPUT9X_PAGES      16
 #define VINPUT9X_MEM_SIZE   (VINPUT9X_PAGES * 4096UL)
 #define VINPUT9X_BUF        512         /* an event buffer: up to 64 events */
-#define VINPUT9X_POLL_US    20000UL     /* a fifth of a second: an event queue
-                                           can be polled far faster than the
-                                           serial one, and nothing is lost -
-                                           the device keeps the events */
+#define VINPUT9X_POLL_CMS   2           /* VMM time-outs are in centiseconds:
+                                           this is 50 polls a second, and
+                                           nothing is lost in between because
+                                           the device queues the events */
 #define VINPUT9X_INIT_ORDER 0x000000E0UL
 
 static u8 started;
@@ -156,8 +156,7 @@ void VscOn9x_Poll(void)
         v9x_log(")\r\n");
     }
 
-    tick_handle = vxd_set_time_out(vxd_cur_vm_handle(), (u32)Vscon9x_Tick,
-                                   VINPUT9X_POLL_US, 0);
+    tick_handle = vxd_set_time_out((u32)Vscon9x_Tick, VINPUT9X_POLL_CMS, 0);
 }
 
 /* ------------------------------------------------------------------ *
@@ -250,11 +249,10 @@ static int vinput_start(void)
         return -1;
     }
 
-    tick_handle = vxd_set_time_out(vxd_cur_vm_handle(), (u32)Vscon9x_Tick,
-                                   VINPUT9X_POLL_US, 0);
+    tick_handle = vxd_set_time_out((u32)Vscon9x_Tick, VINPUT9X_POLL_CMS, 0);
     v9x_log("VINPUT9X: event buffer posted, polling every ");
-    logdec(VINPUT9X_POLL_US);
-    v9x_log(" us\r\nVINPUT9X: result ok=1\r\n");
+    logdec(VINPUT9X_POLL_CMS);
+    v9x_log(" cs\r\nVINPUT9X: result ok=1\r\n");
     return 0;
 }
 

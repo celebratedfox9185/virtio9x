@@ -73,11 +73,13 @@ void *vxd_page_alloc(u32 nPages, u32 type, u32 *physOut);
 void  vxd_page_free(u32 linear, u32 nPages, u32 flags);
 
 /* VMM time-outs, which is how a plain VxD polls periodically: the callback is
- * one-shot and re-arms itself.  The service numbers are the position of the
- * service in the DDK's own VMM table (win9x/common/vmmsvc.asm has them). */
-u32   vxd_set_time_out(u32 hVM, u32 callback, u32 microSeconds, u32 refdata);
+ * one-shot and re-arms itself.  The signature is the DDK's own wrapper's
+ * (BASE/VXDWRAPS/VMM/VMM15Z.ASM): three arguments - the callback, a delay in
+ * *centiseconds* and a reference value - and the handle comes back in ESI,
+ * which is why this helper is assembly.  The service number is the position of
+ * the service in the DDK's VMM table (win9x/common/vmmsvc.asm has it). */
+u32   vxd_set_time_out(u32 callback, u32 centiseconds, u32 refdata);
 void  vxd_cancel_time_out(u32 handle);
-u32   vxd_cur_vm_handle(void);
 
 /* ------------------------------------------------------------------ *
  * the control procedure

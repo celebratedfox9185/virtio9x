@@ -37,7 +37,7 @@
 #define VSCON9X_PAGES       32
 #define VSCON9X_MEM_SIZE    (VSCON9X_PAGES * 4096UL)
 #define VSCON9X_RX_MAX      512
-#define VSCON9X_POLL_US     50000UL     /* the time-out takes microseconds */
+#define VSCON9X_POLL_CMS    5           /* VMM time-outs are in centiseconds */
 #define VSCON9X_INIT_ORDER  0x000000E0UL
 
 static u8 started;
@@ -154,8 +154,7 @@ void VscOn9x_Poll(void)
     }
 
     /* re-arm: the time-out is one-shot */
-    tick_handle = vxd_set_time_out(vxd_cur_vm_handle(), (u32)Vscon9x_Tick,
-                                   VSCON9X_POLL_US, 0);
+    tick_handle = vxd_set_time_out((u32)Vscon9x_Tick, VSCON9X_POLL_CMS, 0);
 }
 
 /* ------------------------------------------------------------------ *
@@ -241,11 +240,10 @@ static int vscon_start(void)
 
     /* the poll: a VMM time-out that re-arms itself (the 9x way; NDIS 4.0 has
      * its own timer, which is what the network miniport uses) */
-    tick_handle = vxd_set_time_out(vxd_cur_vm_handle(), (u32)Vscon9x_Tick,
-                                   VSCON9X_POLL_US, 0);
+    tick_handle = vxd_set_time_out((u32)Vscon9x_Tick, VSCON9X_POLL_CMS, 0);
     v9x_log("VSCON9X: poll every ");
-    logdec(VSCON9X_POLL_US);
-    v9x_log(" us, handle ");
+    logdec(VSCON9X_POLL_CMS);
+    v9x_log(" cs, handle ");
     loghex(tick_handle, 8);
     v9x_log("\r\nVSCON9X: result ok=1\r\n");
     return 0;

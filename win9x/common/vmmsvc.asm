@@ -18,7 +18,6 @@
 ; below come from the DDK's VMM.INC service table (Begin_Service_Table VMM...,
 ; counted in order).
 %define VMM_DEVICE_ID           1
-%define SVC_Get_Cur_VM_Handle   1       ; VMM_Service Get_Cur_VM_Handle
 %define SVC_Set_Global_Time_Out 60      ; VMM_Service Set_Global_Time_Out
 %define SVC_Cancel_Time_Out     62      ; VMM_Service Cancel_Time_Out
 %define SVC_PageAllocate        83      ; VMM_Service _PageAllocate
@@ -40,7 +39,7 @@ _vxd_page_alloc@12:
         push    edi
         push    ebp
 
-        mov     eax, [esp + 20]         ; nPages   (4 returns + 4 args)
+        mov     eax, [esp + 20]         ; nPages   (4 saved regs + return)
         mov     ecx, [esp + 24]         ; type
         mov     ebp, [esp + 28]         ; &phys
         xor     edx, edx                ; pData
@@ -57,36 +56,50 @@ _vxd_page_alloc@12:
         pop     ebx
         ret     12
 
-; ULONG vxd_set_time_out(ULONG hVM, PVOID callback, ULONG microSeconds, ULONG refdata)
+; ULONG vxd_set_time_out(PVOID callback, ULONG centiseconds, ULONG refdata)
 ;   VMM calls the callback when the time is up; it is a one-shot, so the
 ;   callback re-arms it (that is the 9x way of polling periodically - NDIS 4.0
-;   has its own timer, a plain VxD has this one).  Returns 0 on failure, and
-;   otherwise the handle Cancel_Time_Out wants.
-global _vxd_set_time_out@16
-_vxd_set_time_out@16:
+;   has its own timer, which is what the network miniport uses).  Returns 0 on
+;   failure, and otherwise the handle Cancel_Time_Out wants.
+;
+;   Every detail of this one comes from the DDK's own wrapper source
+;   (BASE/VXDWRAPS/VMM/VMM15Z.ASM in the Windows 95 DDK):
+;
+;       mov  edx, [esp+16]   ; ulRefData      -> EDX
+;       mov  eax, [esp+12]   ; cms            -> EAX   (centiseconds, not us!)
+;       mov  esi, [esp+8]    ; pfnTimeout     -> ESI
+;       VxDCall Set_Global_Time_Out
+;       mov  eax, esi        ; the handle comes back in ESI
+;
+;   which is why this helper takes three arguments and reads the result from
+;   ESI - and why the poll interval in the drivers is a number of centiseconds.
+global _vxd_set_time_out@12
+_vxd_set_time_out@12:
         push    ebx
         push    esi
         push    edi
         push    ebp
 
-        mov     eax, [esp + 20]         ; hVM
-        mov     ecx, [esp + 24]         ; callback
-        mov     edx, [esp + 28]         ; microSeconds
-        mov     ebx, [esp + 32]         ; refdata
-        xor     esi, esi
+        mov     esi, [esp + 20]         ; callback
+        mov     eax, [esp + 24]         ; centiseconds
+        mov     edx, [esp + 28]         ; refdata
+        xor     ecx, ecx
+        xor     ebx, ebx
         xor     edi, edi
         xor     ebp, ebp
         int     20h
         dd      SVC_Set_Global_Time_Out
         dd      VMM_DEVICE_ID
 
+        mov     eax, esi                ; the handle is in ESI
         pop     ebp
         pop     edi
         pop     esi
         pop     ebx
-        ret     16
+        ret     12
 
 ; void vxd_cancel_time_out(ULONG handle)
+;   one argument, and the DDK's wrapper (VMM16Z.ASM) puts it in ESI.
 global _vxd_cancel_time_out@4
 _vxd_cancel_time_out@4:
         push    ebx
@@ -94,11 +107,11 @@ _vxd_cancel_time_out@4:
         push    edi
         push    ebp
 
-        mov     eax, [esp + 20]         ; handle
+        mov     esi, [esp + 20]         ; handle
+        xor     eax, eax
         xor     ebx, ebx
         xor     ecx, ecx
         xor     edx, edx
-        xor     esi, esi
         xor     edi, edi
         xor     ebp, ebp
         int     20h
@@ -110,33 +123,6 @@ _vxd_cancel_time_out@4:
         pop     esi
         pop     ebx
         ret     4
-
-; ULONG vxd_cur_vm_handle(void)
-;   the system VM, which is what Set_Global_Time_Out is called for from a
-;   device init: "run this callback after N microseconds, in every VM"
-global _vxd_cur_vm_handle@0
-_vxd_cur_vm_handle@0:
-        push    ebx
-        push    esi
-        push    edi
-        push    ebp
-
-        xor     eax, eax
-        xor     ebx, ebx
-        xor     ecx, ecx
-        xor     edx, edx
-        xor     esi, esi
-        xor     edi, edi
-        xor     ebp, ebp
-        int     20h
-        dd      SVC_Get_Cur_VM_Handle
-        dd      VMM_DEVICE_ID
-
-        pop     ebp
-        pop     edi
-        pop     esi
-        pop     ebx
-        ret
 
 ; void vxd_page_free(ULONG linear, ULONG nPages, ULONG flags)
 global _vxd_page_free@12
