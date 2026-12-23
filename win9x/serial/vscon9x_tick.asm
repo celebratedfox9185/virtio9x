@@ -7,7 +7,9 @@
 ; the poll needs no context at all.  Keeping the trampoline free of register
 ; assumptions is deliberate: it is the one call in the driver whose convention
 ; cannot be read off a calling prototype.
+; 32-bit *code* in the driver's LE code object (see win9x/common/io32.asm).
 [bits 32]
+section _TEXT class=CODE use32
 
 extern  _VscOn9x_Poll                   ; void, stdcall: the driver's poll
 

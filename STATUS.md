@@ -337,53 +337,59 @@ second boot is the load) with `tests/win9x_deploy.py --install-net` and
 `ndis.vxd`, `vip.386`, `vnetbios.vxd`, `NetClient`, `NetTrans`), which is what
 makes the test possible at all.
 
-## Windows 9x: the VxD foundation, and the load path that is still open
+## Windows 9x: the VxD foundation, the two bugs in the file format, and the one
+## question that is still open (2026-12-23)
 
 Two separate things, and they must not be conflated:
 
-1. **A real bug in the VxD code is fixed.**  `DDB_Control_Proc` was a **C
-   function**; VMM calls that field as a VxD *procedure* (ebx = VM, eax =
-   message, esi = reference data, edi = parameter, the answer in eax, a plain
-   `ret` with no stack arguments - the DDK's own dispatcher ends with
-   `clc / ret`), so a compiled C prologue read arguments from a stack VMM never
-   wrote and its `ret 16` popped VMM's frame away.  `win9x/common/vxdctl.asm`
-   is the trampoline that bridges the two and every VxD here links it;
-   `win9x/inc/vxd9x.h` documents the convention.  The same review took the VMM
-   time-out ABI from the DDK's own wrapper source (`Set_Global_Time_Out` takes
-   three arguments in esi/eax/edx, a delay in **centiseconds**, and returns its
-   handle in esi - not the four arguments and microseconds a plausible
-   prototype would have had).
+1. **The VxD code conventions are right.**  `DDB_Control_Proc` is a **VxD
+   procedure**, not a C function (ebx = VM, eax = message, esi = reference
+   data, edi = parameter, the answer in eax, `clc / ret`) and
+   `win9x/common/vxdctl.asm` is the trampoline every VxD here links;
+   `win9x/inc/vxd9x.h` documents it, and the VMM time-out ABI in
+   `win9x/common/vmmsvc.asm` came from the DDK's own wrapper source.
 
-2. **The VxDs still do not run on the machine, and the reason is not the
-   driver code - it is the load path.**  The state after this round's
-   experiments, all of it measured:
+2. **Two real bugs in the file this toolchain produced are fixed, and the
+   loader's own complaint is now known.**  `docs/win9x-vxd-load.md` is the full
+   measurement; the short version:
 
-   * the file is in `WINDOWS\SYSTEM`, the registry key is in the hive
-     (`Services\VxD\VSCON9X` / `VINPUT9X`, `StaticVxD=<file>`, `Start` as a
-     one byte 0), and the classic `[386Enh] device=` line is in SYSTEM.INI as
-     well;
-   * `BootLog=1` is set in `C:\MSDOS.SYS` (so `BOOTLOG.TXT` is written afresh
-     every boot - the file that was there before is a leftover and gave a wrong
-     answer once) and the **fresh** log lists every VxD the system loads, with
-     `LoadSuccess`/`LoadFailed` - and **does not mention ours at all**.  VXDLDR
-     neither loads it nor complains about it;
-   * the machine boots, the StartUp `.BAT` runs (`V9X: ... registered` appears
-     on COM1), and COM1 stays empty of driver output.
+   * **the assembly was in a 16-bit object.**  `nasm -f obj` puts text in a
+     default `__NASMDEFSEG` segment whose attribute stays 16-bit (`[bits 32]`
+     does not change the segment on disk), so wlink emitted an LE object with
+     flags `0x1043` - a type 9x's loader does not know, and *one* such object
+     makes the whole driver invalid.  Every `.asm` now declares
+     `section _TEXT class=CODE use32` and is merged into the C code's object
+     (`0x2045`, the type that holds the DDB in 48 of the 49 usable in-box
+     VxDs).
+   * **wlink's `LOCKDATA` object has no `shared` bit** (`0x2043` where every
+     in-box data object is `0x2023`), and the DDB it writes carries the 3.10
+     SDK version, zero `DDB_Prev`/`DDB_Size`/`DDB_Reserved` and the 3.10
+     target Windows version.  `tools/vxdpost.py` is now the last step of every
+     VxD build (like `tools/mpdpost.py` for the miniport): it writes the object
+     types, the DDB fields and the version MS's own linker writes, and
+     `--verify` checks them for CI.
+   * **`--boot-log on` never worked.**  It appended `BootLog=1` after
+     `MSDOS.SYS`'s padding, outside `[Options]`, so `BOOTLOG.TXT` was never
+     rewritten - the "BOOTLOG does not mention our VxD" conclusion of the
+     previous rounds was read off a leftover file.  The rig inserts the switch
+     inside `[Options]` now and every boot writes a fresh log.
+   * **The loader does complain**, on the text screen at boot: with
+     `device=<file>` in `SYSTEM.INI`'s `[386Enh]`, 9x's real-mode loader says
+     *"A device file which may be needed to run Windows is built with an old
+     beta version of Windows DDK"* (the string is in `VMM32.VXD`) for every
+     file this tree builds.  In-box VxDs (`FILESEC.VXD`, `VFD.VXD`) load
+     through the same arm without a word, and keep loading when patched with
+     any of the candidate differences (SDK version, target version, entry
+     point, entry-table flags, object flags, page alignment, VxD ID, the LE
+     extension fields) - so those are eliminated, one boot each.
 
-   So the open question is what 9x wants in addition to the file and the
-   registry key before VXDLDR will pick a VxD up.  Two concrete next
-   experiments, in the order they are worth doing:
-
-   1. **A control**: copy an in-box VxD that this machine does *not* load
-      (e.g. `VFBACKUP.VXD`) to a new name, patch the 8 byte name inside its DDB
-      to match, register that, and boot.  If it loads, the registry/file/name
-      mechanism works and the difference is inside *our* image (the DDB fields
-      are then the thing to compare against the in-box file, field by field);
-      if it does not load either, the mechanism itself needs the missing piece
-      and the author's own VxDs are the reference for it.
-   2. Read a real DDB properly (`tools/dumple.py` finds ours but not the in-box
-      files' - their SDK word and padding differ, and the page map has to be
-      resolved to read one out of an LE file), and compare every field with
-      ours: the in-box 98 VxDs appear to carry SDK version `0x040A` and a
-      non-zero `DDB_Req_Device_Number`, where this pack writes `0x030A` and 0.
-
+   **The one open question: wlink's VxD output itself is refused.**
+   `win9x/test/minivxd2.c` (`tools/build_win9x.sh minivxd`) is the smallest
+   VxD this toolchain builds - a DDB, the control trampoline and one COM1
+   line, 4.6 KB, no driver code - and 9x rejects it with the same message after
+   `vxdpost --fix` gave it the same shape as an in-box file.  So the subject is
+   the LE wlink emits, not this pack's drivers; `docs/win9x-vxd-load.md` lists
+   the next three moves (read the predicate out of `VMM32.VXD` at file offset
+   0xDD58, or make the post-link pass emit MS's exact stub/header layout, or
+   use another producer for the image).  Until one of them lands, the VxDs are
+   "MS-shaped but unproven" and nothing here claims one has run.

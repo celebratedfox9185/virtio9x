@@ -26,7 +26,12 @@
 ; table, INC_WIN98_VMM.INC - `Begin_Service_Table VMM` counts from 0, and
 ; PageAllocate/PageFree landing on 83/85 is what confirms the count)
 
+; 32-bit *code*: `use32` and class CODE, so this lands in the same LE object
+; as the rest of the driver's code.  nasm's default segment for -f obj is a
+; 16-bit `__NASMDEFSEG` and 9x refuses a VxD with an object type it does not
+; know - see the note in win9x/common/io32.asm.
 [bits 32]
+section _TEXT class=CODE use32
 
 ; PVOID vxd_page_alloc(ULONG nPages, ULONG type, ULONG *physOut)
 ;   type: PageContig (1) | PageFixed (0x10) -> physically contiguous, fixed

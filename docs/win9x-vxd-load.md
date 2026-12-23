@@ -1,0 +1,170 @@
+# Why 9x loads none of this pack's VxDs (and what is now known)
+
+The three Windows 9x VxDs (`vscon9x.vxd`, `vinput9x.vxd`, `vrng9x.vxd`) have
+never run on the test machine.  Every earlier round ended in the same place:
+the file was in `WINDOWS\SYSTEM`, the registry key was in the hive, the machine
+booted - and COM1 stayed empty.  This page is the measurement that finally
+produced a *diagnostic*, the two real bugs found on the way, and the one
+question that is still open.
+
+## How to make Windows 9x say what it thinks
+
+Three things had to be true before the machine would tell us anything.
+
+**1. A VxD has to be named in the right place.**  Windows 98 keeps its static
+VxD list in the registry (`HKLM\System\CurrentControlSet\Services\VxD\<name>`
+with a `StaticVxD` value) and loads those during the real-mode phase - the
+`BOOTLOG.TXT` lines `Loading Vxd = ...` name exactly the `StaticVxD` strings.
+`SYSTEM.INI`'s `[386Enh] device=` lines still work *as well* (`device=FILESEC.VXD`
+loads `FILESEC.VXD` on this machine), and they are the arm to experiment with:
+one boot, no registry import, and **the real-mode loader prints its complaint
+on the text screen** before Windows starts - which no headless run had ever
+looked at.
+
+**2. BOOTLOG.TXT has to be a fresh log.**  `--boot-log on` in
+`tests/win9x_deploy.py` used to append `BootLog=1` to the *end* of `MSDOS.SYS`,
+after the padding comment block - outside `[Options]`, where 98 ignores it.  So
+the file never changed: three boots in a row produced byte-identical logs, and
+the conclusion "BOOTLOG does not mention our VxD" was read off a leftover.  It
+now inserts the switch inside `[Options]` (as `[Options]`'s first line) and
+`build/BOOTLOG.TXT` is rewritten by every boot.
+
+**3. The screen has to be looked at.**  `tests/win9x_deploy.py --shot` over QMP
+plus `-snapshot` on the QEMU command line makes a diagnostic boot cheap and
+safe: the disk is not written, a hard kill does not dirty the FAT, and the
+loader's message is one PNG away.  This is the loop the experiments below ran
+in: deploy a file, boot for ~60 s, screenshot, kill.
+
+## What the loader said
+
+    A device file which may be needed to run Windows is built
+    with an old beta version of Windows DDK.
+
+    Contact the software provider for a newer version of the device file.
+    C:\WINDOWS\system\PRB000K.VXD
+    Press a key to continue_
+
+That string is in `VMM32.VXD` (file offset 0xDD58): the complaint comes from
+VMM's loader, not from `WININIT.EXE` (which has no such text).  It appears for
+*every* file this tree builds - the console, input and entropy VxDs and every
+patched variant of them - and never for an in-box VxD.
+
+## Two real bugs, found on the way
+
+**The assembly was in a 16-bit object.**  `nasm -f obj` puts code into its
+default segment `__NASMDEFSEG`, and `[bits 32]` does *not* change that
+segment's attribute on disk (`use32` does).  wlink therefore emitted an LE
+object with flags `0x1043` - 16-bit, non-executable, writable - and 9x's
+loader only knows eight object flag combinations (measured across the 50 in-box
+VxDs in this machine's `WINDOWS\SYSTEM`):
+
+    0x2005 0x2015 0x2045 0x2023 0x1005 0xa005 0xa045 0xa055
+
+and "a driver is invalid if even one of its objects falls outside the
+descriptions in this list" (G. Chappell, *Dynamic VxD Loading*, the only
+public description of VXDLDR's checks).  Every `.asm` in `win9x/` now starts
+with `section _TEXT class=CODE use32`, so its text is merged into the C code's
+object (flags `0x2045`).
+
+**wlink's data object has no `shared` bit.**  A `LOCKDATA` segment becomes an
+LE object with flags `0x2043` - preload, writable, 32-bit, *without* the
+`shared data` bit (0x20) that every in-box data object carries (`0x2023`).
+`tools/vxdpost.py --fix` (run by the build after the link, like
+`tools/mpdpost.py` for the miniport) sets the bit (`0x2063`), writes the DDB
+fields MS's own linker writes - `DDB_SDK_Version` = 0x040A, device version
+4.10, and the `DDB_Prev`/`DDB_Size`/`DDB_Reserved1..3` initialisers `'Prev'`,
+0x50, `'Rsv1'`, `'Rsv2'`, `'Rsv3'` - and the LE target Windows version 0x040A.
+`tools/vxdpost.py --verify` prints all of that and is meant to be used in CI.
+
+## What was measured, and eliminated
+
+`tools/vxdpatch.py --list` reads an LE properly (entry table + object page map,
+so the DDB is found where the loader looks, not by scanning), and the same tool
+patched every candidate difference into a file that was then booted through the
+`[386Enh]` arm.  Each line is one boot of the real machine:
+
+| Changed in our VxD | Result |
+|---|---|
+| DDB `SDK_Version` 0x030A -> 0x040A, device 4.10, `Prev`/`Size`/`Rsv` literals | still rejected |
+| LE target Windows version 0x030A -> 0x040A | still rejected |
+| object flags 0x2043 -> 0x2063 (`shared data`, the in-box data type) | still rejected |
+| object flags forced to 0x2045 (`preload code`, the type that holds the DDB in 48 of 49 in-box VxDs) | still rejected |
+| LE entry point (0x18/0x1C) zeroed, like MS's files | still rejected |
+| entry-table bundle flags byte 0x01 -> 0x03 (what MS's linker writes) | still rejected |
+| first physical page padded to a 0x1000 boundary (MS's are 0x200-aligned) | still rejected |
+| resource-table offset (0x50) zeroed (wlink writes the name-table offset there) | still rejected |
+| `DDB_Control_Proc` set to 0 (no control procedure at all) | still rejected |
+| DDB moved into the *first* object (the code object) | still rejected |
+| VxD ID set to a non-zero value (the LE word at 0xC0 + `DDB_Req_Device_Number`) | still rejected |
+
+and the same differences were patched *into* a known-good in-box file, which
+kept loading:
+
+| Changed in `FILESEC.VXD` | Result |
+|---|---|
+| `DDB_SDK_Version` -> 0x030A, `DDB_Init_Order` -> 0xE0 | loads |
+| `DDB_SDK_Version` -> 0x0400 | loads |
+| LE target Windows version -> 0x030A | loads |
+| LE fields 0x84/0x88/0x8C/0xB8/0xBC zeroed | loads |
+| entry-table bundle flags byte -> 0x01 | loads |
+| VxD ID changed | loads |
+
+(One artefact worth knowing: two VxDs with the same VxD ID make the loader say
+`Duplicated device: C:\WINDOWS\system\X.VXD` and skip the second - which is how
+that experiment spoiled itself once.)
+
+## The open question, and the state it is in
+
+**The smallest VxD this toolchain can build is rejected too.**
+`win9x/test/minivxd2.c` (`tools/build_win9x.sh minivxd`) is a DDB, the control
+trampoline from `win9x/common/vxdctl.asm`, and one line of COM1 output - no
+virtio code, no globals, 4.6 KB - and after `vxdpost --fix` its LE has the same
+shape as an in-box file (two objects, `0x2045`/`0x2063`, SDK 0x040A, DDB in
+object 2).  It is rejected with the same message.
+
+So the subject is **wlink's VxD output as such**, not this pack's drivers, and
+the next steps are in that order:
+
+1. **Find the predicate.**  The message lives in `VMM32.VXD` at file offset
+   0xDD58; VMM32 is a 9x bundle rather than a plain LE, so the next move is to
+   locate the code that references that string (search the code objects for
+   the string's linear address) and read what it compares.  Every field a VxD's
+   LE header has has now been eliminated by experiment except the ones wlink
+   writes in a way MS's linker does not (the MZ stub's text and `e_cblp/e_cp`
+   are the obvious remaining candidates - `tools/vxdpatch.py --list` prints
+   both).
+2. **Or bypass the question**: patch the LE that wlink wrote into the exact
+   byte layout MS's linker produces (the differences are now enumerable: stub,
+   0x94, fixup-section size, the trailing "loader" area), or assemble the LE
+   with a small tool from the same objects.
+3. **Or use a different producer** for the VxD image (the DDK's own tools are
+   not in this tree because they are not redistributable, but the DDK is on the
+   machine that built the test image).
+
+Until one of those lands, `build/*.vxd` are "MS-shaped but unproven": the shape
+checks pass, the loader still refuses them, and no result in `STATUS.md` should
+claim a 9x VxD has run.
+
+## Rigs and tools that came out of this round
+
+* `tests/win9x_deploy.py`
+  * `--services-vxd NAME:FILE` may be repeated: one `.REG` and one StartUp
+    `.BAT` for a whole set of VxDs, so one boot registers many (the load
+    experiments need a matrix, not one driver per boot).
+  * `--system-ini-interface VXD` names a VxD in `[386Enh]` only, and
+    `--system-ini-reset` takes the lines an earlier run added back out (the
+    `device=` arm of an experiment has to be reproducible).
+  * `--vxd-file LOCAL:DEST` copies a file without registering it.
+  * `--boot-log on` now really sets `BootLog` (see above).
+* `tools/vxdpatch.py` - read an LE VxD the way the loader does (entry table ->
+  object page map -> DDB), print the DDB and the load-time relocations, and
+  patch individual header/DDB fields for experiments (`--zero-eip`,
+  `--entry-flags`, `--vxd-id`, `--control-proc`, `--init-order`,
+  `--align-pages`, `--name`, ...).
+* `tools/vxdpost.py` - the post-link pass the build runs, plus `--verify` for
+  CI: the object types, the DDB fields and the target Windows version.
+* `tools/dumple.py` still finds the DDB by scanning for the SDK-version word;
+  `tools/vxdpatch.py --list` is the authoritative reader (it uses the entry
+  table and the page map), and the two agree on every file checked here.
+* A diagnostic boot recipe: `--start --extra=-snapshot`, wait ~55 s, `--shot`,
+  and a key press between messages (`Press a key to continue`).

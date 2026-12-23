@@ -14,7 +14,16 @@
 ; The helpers are what the DOS ones are: in/out with the port in DX, which is
 ; also what the 16-bit Watcom compiler cannot express and why they are
 ; assembly here too.
+; The section has to say it is code and 32-bit, and it has to be named the
+; way the C compiler's code segment is: nasm's own default segment for the OMF
+; format is a 16-bit `__NASMDEFSEG`, `[bits 32]` does not change the segment's
+; attribute on disk, and Windows 9x refuses to load a VxD that owns an object
+; of a type it does not know (16-bit, non-executable, writable - which is what
+; the default segment turns into).  With `use32` + class CODE this file's text
+; is merged into the same LE object as the rest of the driver's code, which is
+; also what an in-box VxD looks like (tools/vxdpatch.py --list).
 [bits 32]
+section _TEXT class=CODE use32
 
 global _x_inb@4, _x_inw@4, _x_inl@4
 global _x_outb@8, _x_outw@8, _x_outl@8

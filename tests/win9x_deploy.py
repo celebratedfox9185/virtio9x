@@ -174,28 +174,47 @@ def boot_log(on):
     local = os.path.join(BUILD, "MSDOS.SYS")
     mtool("mcopy", "-i", MFILE, "-o", "::/MSDOS.SYS", local)
     text = open(local, encoding="latin-1").read()
-    lines = text.replace("\r\n", "\n").split("\n")
+    import re as _re
+    lines = _re.split(r"\r\n|\r|\n", text)
+    val = "BootLog=%d" % (1 if on else 0)
     out = []
-    seen = False
+    in_opts = False
+    done = False
     for l in lines:
-        if l.strip().lower().startswith("bootlog="):
-            out.append("BootLog=%d" % (1 if on else 0))
-            seen = True
-        else:
+        s = l.strip()
+        if s.startswith("[") and s.endswith("]"):
+            # a new section starts: if BootLog was not found, put it at the end
+            # of the [Options] section we are leaving - 98 reads the switch
+            # only from inside that section (a BootLog= appended after the
+            # file's padding, which is what this used to do, is not inside any
+            # section and is ignored, so BOOTLOG.TXT was never rewritten and
+            # every "BOOTLOG says nothing" conclusion was read off a leftover)
+            if in_opts and not done:
+                out.append(val)
+                done = True
+            in_opts = s.lower() == "[options]"
             out.append(l)
-    if not seen:
-        out.append("BootLog=%d" % (1 if on else 0))
+            if in_opts and not done:
+                out.append(val)
+                done = True
+            continue
+        if in_opts and s.lower().startswith("bootlog="):
+            out.append(val)
+            done = True
+            continue
+        out.append(l)
+    if not done:
+        out.insert(0, val)
+        out.insert(0, "[Options]")
     text = "\r\n".join(out)
-    if "[options]" not in text.lower():
-        text += "\r\n[Options]\r\nBootLog=%d\r\n" % (1 if on else 0)
     open(local, "w", newline="").write(text)
     mtool("mcopy", "-i", MFILE, "-o", local, "::/MSDOS.SYS")
-    print("[win9x_deploy] MSDOS.SYS: BootLog=%d" % (1 if on else 0))
+    print("[win9x_deploy] MSDOS.SYS: BootLog=%d (inside [Options])" % (1 if on else 0))
     return 0
 
 
 def services_vxd(spec):
-    """Register a static VxD the way Windows 98 actually loads them: in the
+    """Register static VxDs the way Windows 98 actually loads them: in the
     registry, as Services\\VxD\\<name> with a `StaticVxD` file name.
 
     SYSTEM.INI's [386Enh] `device=` lines are the Windows 3.1/95 way, and this
@@ -210,29 +229,54 @@ def services_vxd(spec):
     REGEDIT /S on it.
 
         tests/win9x_deploy.py --services-vxd VSCON9X:VSCON9X.VXD
+
+    The flag may be given several times in one run: every entry then goes into
+    *one* .REG (and one StartUp .BAT), so a single boot can put a whole set of
+    VxDs into the hive - which is what the load experiments in
+    docs/win9x-vxd-load.md do (a control plus several variants, and BOOTLOG.TXT
+    of the next boot says which of them the loader accepted).
     """
-    name, _, fname = spec.partition(":")
-    name = name.upper()
-    fname = fname.upper()
-    short = name[:8]
+    return vxd_registry([spec])
+
+
+def vxd_registry(specs, legacy_ini=()):
+    """Write the Services\\VxD keys for `specs` (each "NAME:FILE") and the
+    StartUp .BAT that imports them, as one .REG.
+
+    `Start` is written as the one byte binary zero the DDK's own INFs use
+    (`HKLM,System\\CurrentControlSet\\Services\\VxD\\SMCLIB,Start,1,00`), not as
+    a dword: the in-box keys on this machine carry the byte form.
+    """
     reg = os.path.join(BUILD, "V9XVXD.REG")
-    text = ("REGEDIT4\r\n\r\n"
-            "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services\\VxD"
-            "\\%s]\r\n" % name)
-    text += '"StaticVxD"="%s"\r\n' % fname
-    text += '"Start"=dword:00000000\r\n'
+    text = "REGEDIT4\r\n"
+    names = []
+    for spec in specs:
+        name, _, fname = spec.partition(":")
+        name = name.upper()
+        fname = fname.upper()
+        names.append(name)
+        text += ("\r\n[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Services"
+                 "\\VxD\\%s]\r\n" % name)
+        text += '"StaticVxD"="%s"\r\n' % fname
+        text += '"Start"=hex:00\r\n'
     open(reg, "w", newline="").write(text)
     copy_to(reg, "V9XVXD.REG")
     bat = os.path.join(BUILD, "V9XVXD.BAT")
-    open(bat, "w", newline="").write(
-        "@echo off\r\n"
-        f"echo V9X: registering {short} > COM1\r\n"
-        "copy /y C:\\V9XVXD.REG C:\\V9XVXD.OK > COM1\r\n"
-        "REGEDIT /S C:\\V9XVXD.REG\r\n"
-        f"if exist C:\\V9XVXD.OK echo V9X: {short} registered > COM1\r\n")
+    body = "@echo off\r\n"
+    for name in names:
+        body += f"echo V9X: registering {name[:8]} > COM1\r\n"
+    body += ("copy /y C:\\V9XVXD.REG C:\\V9XVXD.OK > COM1\r\n"
+             "REGEDIT /S C:\\V9XVXD.REG\r\n")
+    for name in names:
+        body += (f"if exist C:\\V9XVXD.OK echo V9X: {name[:8]} registered"
+                 " > COM1\r\n")
+    open(bat, "w", newline="").write(body)
     copy_to(bat, f"{STARTUP}/V9XVXD.BAT")
-    print("[win9x_deploy] Services\\VxD\\%s: StaticVxD=%s, import queued for "
-          "the next boot (StartUp\\V9XVXD.BAT)" % (name, fname))
+    for name in names:
+        print("[win9x_deploy] Services\\VxD\\%s queued (imported by the "
+              "StartUp .BAT at the next boot)" % name)
+    for fname in legacy_ini:
+        system_ini_device(fname)
     return 0
 
 
@@ -243,15 +287,67 @@ def vxd_deploy(args):
     The registry is the working path on 98 (see the note in services_vxd), but
     a VxD that is named in both places cannot be missed by either loader, and
     finding out which one mattered costs a boot per experiment.
+
+    `--vxd-file LOCAL:DEST` copies a file without registering it, which is how
+    one run can lay down a control and several variants and then register them
+    all with as many `--services-vxd` flags.
     """
-    name, _, fname = args.vxd_deploy.partition(":")
-    name = name.upper()
-    fname = fname.upper()
-    copy_to(args.vxd_deploy_file, f"{NETDIR}/{fname}")
-    services_vxd("%s:%s" % (name, fname))
-    system_ini_device(fname)
-    print("[win9x_deploy] %s -> ::/%s/%s, registered in the hive and in "
-          "SYSTEM.INI" % (args.vxd_deploy_file, NETDIR, fname))
+    specs = []
+    ini = []
+    if args.system_ini_reset:
+        system_ini_reset()
+    for name, _, fname in [s.partition(":") for s in args.vxd_deploy or []]:
+        name = name.upper()
+        fname = fname.upper()
+        if not args.vxd_deploy_file:
+            raise SystemExit("--vxd-deploy needs --vxd-deploy-file")
+        copy_to(args.vxd_deploy_file, f"{NETDIR}/{fname}")
+        specs.append("%s:%s" % (name, fname))
+        ini.append(fname)
+        print("[win9x_deploy] %s -> ::/%s/%s"
+              % (args.vxd_deploy_file, NETDIR, fname))
+    for spec in args.vxd_file or []:
+        local, _, dest = spec.partition(":")
+        copy_to(local, dest)
+        print("[win9x_deploy] %s -> ::/%s" % (local, dest))
+    for spec in args.services_vxd or []:
+        name, _, fname = spec.partition(":")
+        specs.append("%s:%s" % (name.upper(), fname.upper()))
+    # `interface=NAME:VXD` is the SYSTEM.INI-only arm of an experiment: same
+    # file, loaded the Windows 3.1 way, so one boot can compare the two paths
+    for name in args.system_ini_interface or []:
+        ini.append(name.upper())
+    if specs:
+        vxd_registry(specs, legacy_ini=ini)
+    else:
+        for fname in ini:
+            system_ini_device(fname)
+    return 0
+
+
+def system_ini_reset():
+    """Take the device= lines this rig added back out of [386Enh].
+
+    Without it, one experiment's VxD stays in the next one's boot (the file is
+    on the disk, the line is in SYSTEM.INI and nothing removes it), and the
+    loaded-one-by-one probe below cannot say which line produced which message.
+    """
+    import re as _re
+    local = os.path.join(BUILD, "SYSTEM.INI")
+    mtool("mcopy", "-i", MFILE, "-o", "::/WINDOWS/SYSTEM.INI", local)
+    text = open(local, encoding="latin-1").read()
+    out = []
+    dropped = 0
+    for l in _re.split(r"\r\n|\r|\n", text):
+        if _re.match(r"(?i)^\s*device\s*=\s*(tst|prb|probe|vscon|vinput)", l):
+            dropped += 1
+            continue
+        out.append(l)
+    with open(local, "w", newline="") as f:
+        f.write("\r\n".join(out))
+    mtool("mcopy", "-i", MFILE, "-o", local, "::/WINDOWS/SYSTEM.INI")
+    print("[win9x_deploy] SYSTEM.INI: dropped %d device= line(s) this rig added"
+          % dropped)
     return 0
 
 
@@ -805,18 +901,29 @@ def main():
                     help="add device=<VXD> to [386Enh] of the guest's "
                          "WINDOWS/SYSTEM.INI (the 3.1/95 way; see the note in "
                          "--services-vxd)")
-    ap.add_argument("--vxd-deploy", metavar="NAME:FILE:SYS",
+    ap.add_argument("--vxd-deploy", action="append", metavar="NAME:FILE",
                     help="the whole static VxD install in one step: NAME:FILE "
-                         "for the registry, with --vxd-deploy-file as the file")
+                         "for the registry, with --vxd-deploy-file as the file"
+                         " (may be repeated)")
     ap.add_argument("--vxd-deploy-file", metavar="SYS",
                     help="the .VXD to copy for --vxd-deploy")
+    ap.add_argument("--vxd-file", action="append", metavar="LOCAL:DEST",
+                    help="copy a file (a .VXD, typically) without registering "
+                         "it; pair with --services-vxd")
+    ap.add_argument("--system-ini-interface", action="append", metavar="VXD",
+                    help="register a VxD in SYSTEM.INI [386Enh] only - the "
+                         "other arm of the load experiment")
+    ap.add_argument("--system-ini-reset", action="store_true",
+                    help="drop the device= lines an earlier run added to "
+                         "[386Enh] (TST*/VSCON*/VINPUT*)")
     ap.add_argument("--boot-log", choices=["on", "off"],
                     help="set BootLog in the guest's MSDOS.SYS (a fresh "
                          "BOOTLOG.TXT then lists every VxD it loaded)")
-    ap.add_argument("--services-vxd", metavar="NAME:FILE",
+    ap.add_argument("--services-vxd", action="append", metavar="NAME:FILE",
                     help="register a static VxD in the registry the way 98 "
                          "loads them (Services\\VxD\\NAME with "
-                         "StaticVxD=FILE); needs a boot to be imported")
+                         "StaticVxD=FILE); needs a boot to be imported. "
+                         "Repeat it to register a whole set in one boot")
     ap.add_argument("--geometry", action="store_true",
                     help="check the installed volume's BPB geometry "
                          "(16x63, what QEMU's BIOS reports)")
@@ -860,11 +967,16 @@ def main():
         return hive_check(args.hive_check)
     if args.system_ini_device:
         return system_ini_device(args.system_ini_device)
+    # a single run may do several of these (``--boot-log on`` plus a whole set
+    # of --services-vxd entries, which is what the load experiments want), so
+    # boot_log does not return when there is VxD work behind it
+    vxd_work = bool(args.services_vxd or args.vxd_deploy or args.vxd_file
+                    or args.system_ini_interface)
     if args.boot_log:
-        return boot_log(args.boot_log == "on")
-    if args.services_vxd:
-        return services_vxd(args.services_vxd)
-    if args.vxd_deploy:
+        boot_log(args.boot_log == "on")
+        if not vxd_work:
+            return 0
+    if vxd_work:
         return vxd_deploy(args)
     if args.geometry or args.fix_geometry:
         return geometry(fix=args.fix_geometry)

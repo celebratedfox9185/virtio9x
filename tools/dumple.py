@@ -17,6 +17,7 @@ header at offset 0:
 The names are printed in the order they appear, with their ordinals, which is
 what a VxD call resolves against.
 """
+import os
 import struct
 import sys
 
@@ -59,7 +60,7 @@ def find_ddb(d):
     """
     out = []
     for i in range(len(d) - 80):
-        if d[i + 4:i + 6] != b"\x0a\x03":
+        if d[i + 4:i + 6] not in (b"\x0a\x03", b"\x00\x04", b"\x0a\x04"):
             continue
         name = d[i + 12:i + 20]
         if all(32 <= c < 127 for c in name):
@@ -112,7 +113,28 @@ def main():
         # what VXDLDR reads) and the control procedure (a VxD procedure, i.e.
         # code - the trampoline in win9x/common/vxdctl.asm, never a C function
         # straight from the compiler: see win9x/inc/vxd9x.h).
-        ddbs = find_ddb(d)
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import vxdpatch
+            v = vxdpatch.VxD(path)
+            dd = v.ddb()
+        except Exception:
+            dd = None
+        if dd is not None:
+            ctrl = ""
+            page = v.objects()[dd["object"] - 1]
+            fx = v.relocated(page["first_page"] + dd["offset"] // v.pagesize,
+                             dd["offset"] % v.pagesize + 24)
+            ctrl = (" reloc -> object %d + %#x" % (fx[1], fx[2]) if fx
+                    else " (same object)")
+            print("   DDB '%s' at file %#x (object %d + %#x): sdk %#04x, "
+                  "init order %#x, control proc %#x%s"
+                  % (dd["name"].decode("latin1").rstrip(), dd["file"],
+                     dd["object"], dd["offset"], dd["sdk"], dd["init_order"],
+                     dd["control"], ctrl))
+            ddbs = []
+        else:
+            ddbs = find_ddb(d)
         for (name, off, init, ctrl) in ddbs[:4]:
             where = None
             for i in range(nobj):

@@ -23,7 +23,12 @@
 ;
 ; Every VxD in this tree links this file and names its own handler
 ; Vxd_Control_Handler (see win9x/inc/vxd9x.h).
+; 32-bit *code* in the same LE object as the rest of the driver's code: nasm's
+; default segment for -f obj is a 16-bit `__NASMDEFSEG`, and a VxD with an
+; object type 9x does not know is refused before any of this ever runs - see
+; the note in win9x/common/io32.asm.
 [bits 32]
+section _TEXT class=CODE use32
 
 extern  _Vxd_Control_Handler          ; the handler, in the VxD's C file
 

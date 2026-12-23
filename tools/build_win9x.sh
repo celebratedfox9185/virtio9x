@@ -73,7 +73,10 @@ have_ddk() {
 }
 
 build_io32() {
-    [ -f "$BUILD/w9x-io32.obj" ] && return 0
+    # always reassemble: this used to skip the step when the object file was
+    # already there, which silently kept a stale object after an .asm edit
+    # (that is how the 16-bit `__NASMDEFSEG` segment survived the fix in
+    # io32.asm and left the VxD with an object type 9x does not load)
     echo "  ASM  win9x/common/io32.asm"
     nasm -f obj -o "$BUILD/w9x-io32.obj" "$ROOT/win9x/common/io32.asm"
 }
@@ -229,7 +232,7 @@ build_serial() {
         file "$BUILD/w9x-vscon9x-tick.obj" \
         file "$BUILD/w9x-io32.obj" \
         > "$BUILD/vscon9x.link.log" 2>&1 || { cat "$BUILD/vscon9x.link.log"; return 1; }
-    python3 "$ROOT/tools/dumple.py" "$BUILD/vscon9x.vxd" | head -8
+    python3 "$ROOT/tools/vxdpost.py" --fix "$BUILD/vscon9x.vxd" | tail -8
     ls -l "$BUILD/vscon9x.vxd"
 }
 
@@ -261,8 +264,30 @@ build_input() {
         file "$BUILD/w9x-vscon9x-tick.obj" \
         file "$BUILD/w9x-io32.obj" \
         > "$BUILD/vinput9x.link.log" 2>&1 || { cat "$BUILD/vinput9x.link.log"; return 1; }
-    python3 "$ROOT/tools/dumple.py" "$BUILD/vinput9x.vxd" | head -8
+    python3 "$ROOT/tools/vxdpost.py" --fix "$BUILD/vinput9x.vxd" | tail -8
     ls -l "$BUILD/vinput9x.vxd"
+}
+
+build_minivxd() {
+    # the smallest VxD in the tree: a DDB, the control trampoline and one
+    # COM1 line.  The load experiments use it to ask whether 9x loads a
+    # wlink-built VxD at all, separately from what the driver contains.
+    build_io32
+    build_vxdctl
+    echo "  CC   win9x/test/minivxd2.c"
+    $CC $CFLAGS -I"$ROOT/win9x/inc" -fo="$BUILD/w9x-minivxd2.obj" \
+        "$ROOT/win9x/test/minivxd2.c"
+    echo "  LINK minivxd2.vxd"
+    wlink format windows vxd static \
+        name "$BUILD/minivxd2.vxd" \
+        option map="$BUILD/minivxd2.map", nodefaultlibs, start=_Minivxd2_DDB \
+        export Minivxd2_DDB=_Minivxd2_DDB \
+        file "$BUILD/w9x-minivxd2.obj" \
+        file "$BUILD/w9x-vxdctl.obj" \
+        file "$BUILD/w9x-io32.obj" \
+        > "$BUILD/minivxd2.link.log" 2>&1 || { cat "$BUILD/minivxd2.link.log"; return 1; }
+    python3 "$ROOT/tools/vxdpost.py" --fix "$BUILD/minivxd2.vxd" | tail -8
+    ls -l "$BUILD/minivxd2.vxd"
 }
 
 build_rng() {
@@ -292,6 +317,7 @@ build_rng() {
         file "$BUILD/w9x-vxdctl.obj" \
         file "$BUILD/w9x-io32.obj" \
         > "$BUILD/vrng9x.link.log" 2>&1 || { cat "$BUILD/vrng9x.link.log"; return 1; }
+    python3 "$ROOT/tools/vxdpost.py" --fix "$BUILD/vrng9x.vxd" | tail -8
     ls -l "$BUILD/vrng9x.vxd"
 }
 
@@ -318,6 +344,9 @@ input)
 rng)
     [ -f "$ROOT/win9x/rng/vrng9x.c" ] || { echo "  ! win9x/rng/vrng9x.c not written yet"; exit 1; }
     build_rng
+    ;;
+minivxd)
+    build_minivxd
     ;;
 all)
     have_ddk && build_scsi || true

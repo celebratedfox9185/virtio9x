@@ -257,6 +257,12 @@ static int vscon_start(void)
  * trampoline passes the registers to. */
 #pragma aux Vxd_Control_Handler "_*"
 
+/* The DDB in the locked data segment, which is where the DDK's
+ * Declare_Virtual_Device puts it.  wlink turns that segment into the second
+ * LE object with flags 0x2043 ("preload writable data"), a type 9x's loader
+ * does not know - tools/vxdpost.py adds the "shared data" bit the in-box VxDs
+ * carry, and that pass is part of the build.  See docs/win9x-vxd-load.md for
+ * what was measured on the machine. */
 #pragma data_seg("_LDATA", "LOCKDATA")
 DDB Vscon9x_DDB = {
     0,                              /* DDB_Next (VMM fills in)          */
