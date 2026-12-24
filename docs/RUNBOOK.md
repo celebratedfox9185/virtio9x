@@ -178,3 +178,45 @@ occasionally needs a second try: take a screenshot before the final `Enter`.
   commit that would track it outside lfs.
 * Static checks without a checkout of media: `bash tools/sast.sh` (pitfall
   linter + the compiler syntax checks + a secret scan).
+
+## virtio-input and the host-directory tests (2026-12-24)
+
+Two of the newer tests do not fit the "boot and read COM1" pattern on their
+own, and both have a rig piece:
+
+**virtio-input** (`tests/run_all.sh input` and `... mouse`).  The device is the
+one thing a headless guest cannot drive itself, so the events are injected from
+the host:
+
+```sh
+# the device: everything the event queue delivered, decoded
+tests/run_all.sh input
+
+# the resident INT 33h driver, and a program using the DOS mouse API
+tests/run_all.sh mouse
+
+# by hand, against a device of your choosing
+tests/dos_harness.py --role input=tablet \
+    --file build/vinput.exe --run VINPUT.EXE \
+    --inject-input abs:x=800 --inject-input btn:left=1
+```
+
+The events are sent **only once the guest's own marker line appears**
+(`--inject-marker`, default "VINPUT: polling"): an event that arrives before a
+buffer is posted is dropped by the device, which is why a wall-clock injection
+was a coin flip.
+
+**The unreal-mode window** (`tests/run_all.sh flat`): FLATEST.EXE measures
+whether this machine can reach memory above 1 MB from real mode and what a
+segment base is worth after the switch.  It prints `FLATRESULT ok=1 phys=1
+rw=1`; a V86 task (EOS under EMM386/DPMI) prints `ok=0` and refuses, which is
+the documented limit (`docs/dos-mouse.md` §1).
+
+**A host directory** (`tests/run_all.sh vfat`): the harness's `9p` role is
+QEMU's own `-virtfs`, so nothing else is needed.  For virtio-fs, `--role
+virtiofs=DIR` starts `virtiofsd` itself (it must be listening before QEMU,
+which is the client side of that socket); set `VIRTIOFSD` if the binary is not
+at `~/tools/virtiofsd/virtiofsd`, and note that it needs `/dev/fuse`.  The FUSE
+client is not written yet (`docs/dos-9p.md` §2), so that role is the rig for
+the next step rather than a passing test.
+

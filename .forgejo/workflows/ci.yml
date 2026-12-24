@@ -3,7 +3,10 @@
 # Three things run on every push and pull request:
 #
 #   dos-tests   build the DOS drivers and tools, then boot FreeDOS in QEMU and
-#               check what the drivers really did (probe, blk, scsi, net)
+#               check what the drivers really did: probe, blk, scsi, rng, i13,
+#               vnet, pkt, v9p, vfat, input, mouse (the last two need nothing
+#               but QEMU's own virtio-input device, and the events come from
+#               the host over QMP)
 #   sast        static analysis: project pitfall rules, cppcheck, shellcheck,
 #               python syntax, secret scan
 #   win9x-build compile-only for the 32-bit side (the .MPD link needs the
