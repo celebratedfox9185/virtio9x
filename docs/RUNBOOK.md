@@ -15,7 +15,7 @@ kill of a running 9x).  Read this before running anything for the first time;
 | OpenWatcom v2 (`wcc`, `wcc386`, `wlink`, `dumppe`/`dobj`) | `~/tools/ow` (`WATCOM`), `~/tools/ow/binl` on `PATH` | `tools/ci_deps.sh` (GitHub release snapshot) |
 | nasm | system | `apt-get install nasm` (or any build) |
 | QEMU (`qemu-system-i386`) | system | `apt-get install qemu-system-x86` |
-| python3 (+ Pillow for the screenshot helpers) | system | — |
+| python3 | system | — (no Pillow: the screenshot checker reads the image itself, see below) |
 | mtools (`mcopy`, `mdir`, `mformat`, …) | `~/tools/sysroot/usr/bin` (`MTOOLS_DIR`), or system | `tools/ci_deps.sh` (`.deb` unpacked with `dpkg-deb -x`, no root) |
 | FreeDOS 1.3 floppy edition (`x86BOOT.img`) | `~/dl/fd/144m/x86BOOT.img` (`FD_BOOT`) | `tools/ci_deps.sh` |
 | **Windows 98 DDK** (headers + `scsiport.lib`) | e.g. `~/ddk/win98ddk` (`DDKROOT`), *not in this tree* | the retail "Windows 98 DDK" CD/self-extractor; it is not redistributable |
@@ -38,22 +38,31 @@ export DDKROOT=$HOME/ddk/win98ddk          # only for the 9x drivers
 ## 2. DOS side (16-bit, FreeDOS/MS-DOS)
 
 ```sh
-tools/build_dos.sh all            # or: probe | tools | drv | i13test
-tests/run_all.sh                  # all six tests: probe blk scsi rng vnet pkt
-tests/run_all.sh probe scsi       # a subset
+tools/build_dos.sh all            # or: probe | tools | drv | i13test | vgpu
+tests/run_all.sh                  # everything: a FreeDOS boot per test
+tests/run_all.sh probe scsi gpu   # a subset
 ```
 
-* `tools/build_dos.sh` emits `build/{vprobe,vdir,vmap,rngtest,vnettest,pkttest,serout}.exe`,
-  `build/{vblk,vscsi,vrng,vnet}.sys` and prints each image's size and the
-  headroom against the 64K ceiling (a `.SYS` over 64K is silently truncated by
-  DOS, and `tools/check_pitfalls.py` fails the build if one shows up).
+* `tools/build_dos.sh` emits the drivers (`build/{vblk,vscsi,vrng,vnet,vserial}.sys`),
+  the tools (`build/{vprobe,vdir,vmap,rngtest,vnettest,pkttest,serout,i13read,
+  e820test,vgputest,flatest,mousetest,v9ptest,vfattest}.exe`) and the resident
+  `.EXE` drivers (`VGPU.EXE`, `VMOUSE.EXE` - a display driver and a mouse driver
+  are TSRs, not `.SYS` files), and prints each image's size and the headroom
+  against the 64K ceiling (a `.SYS` over 64K is silently truncated by DOS, and
+  `tools/check_pitfalls.py` fails the build if one shows up).
 * Each test builds a FreeDOS boot floppy with the driver and program it needs
   and runs it headless; the COM1 log lands in `build/ci-<test>.log`, the console
   output in `build/ci-<test>.out`.
-* The harness (`tests/dos_harness.py`) takes `--role blk|scsi|rng|net`,
+* The harness (`tests/dos_harness.py`) takes
+  `--role blk|scsi|rng|net|serial|9p|9p1|gpu|input|virtiofs`,
   `--file build/x:NAME`, `--device "vblk.sys DEBUG"` (a CONFIG.SYS line),
   `--autoexec @tests/e2e_blk.txt`, `--disk-copy host:NAME`, `--hotplug-blk`,
   `--hotplug-scsi`, `--hotplug-net`, `--serial FILE`, `--timeout N`, `--qmp PATH`.
+  `--run` is for the tests with no AUTOEXEC of their own and may hold several
+  commands, one per line (`--run $'VPROBE.EXE\nSEROUT.EXE E2E-DONE'`): a run
+  ends when a `DONE` line appears on COM1, so ending with `SEROUT.EXE E2E-DONE`
+  finishes the test as soon as the guest is done instead of waiting out
+  `--timeout`.
 * A virtio *disk* is hot-plugged on purpose (`--hotplug-blk`, `--hotplug-scsi`):
   SeaBIOS claims every virtio-blk it finds and our driver's reset then kills
   SeaBIOS's queue.  The firmware never sees the hot-plugged disk.
@@ -179,6 +188,46 @@ occasionally needs a second try: take a screenshot before the final `Enter`.
 * Static checks without a checkout of media: `bash tools/sast.sh` (pitfall
   linter + the compiler syntax checks + a secret scan).
 
+## The display tests (2026-12-25)
+
+`virtio-gpu` is tested from both sides, because a headless guest cannot see its
+own screen.  The guest draws eight colour bars through the VBE interface and
+prints, for each bar, the point it expects to be that colour (`GPUBAR 1
+150,150 255 0 0`); the harness takes a `screendump` at the end of the run and
+`tests/gpu_pixels.py` compares the two.
+
+```sh
+# the whole 2D path, with an ordinary VBE program driving it
+tests/run_all.sh gpu
+
+# the same picture, presented by the driver's own timer: the program presents
+# nothing at all, so a picture on the host can only be the driver's doing
+tests/run_all.sh gpu_sync
+
+# which memory-map call this firmware implements (the driver's framebuffer)
+tests/run_all.sh e820
+
+# by hand: a screendump without a test around it, and the pixel check
+tests/dos_harness.py --role gpu --qmp /tmp/qmp-gpu.sock --screendump shot.pnm \
+    --file build/vgpu.exe --file build/vgputest.exe --file build/serout.exe \
+    --autoexec @tests/e2e_gpu.txt
+python3 tests/gpu_pixels.py shot.pnm build/ci-gpu.log
+```
+
+Two things worth knowing when reading the output:
+
+* **`screendump` writes a binary PPM (`P6`), whatever you call the file** -
+  QEMU picks the format by content, not by extension.  That is why the checker
+  reads the image itself instead of using Pillow (which is also why CI needs no
+  `python3-pil`): `tests/gpu_pixels.py` decodes `P6`/`P5` and PNG.
+* the `--role gpu` device is `virtio-vga` with `-vga none`, so the machine has
+  **one** display and the screenshot is exactly our driver's scanout;
+  `--role gpu=pci` is the plain `virtio-gpu-pci` function for a guest that is
+  expected to have no VGA at all.
+
+The design of the driver, the 3D path and the 9x plan are in
+`docs/virtio-gpu.md`.
+
 ## virtio-input and the host-directory tests (2026-12-24)
 
 Two of the newer tests do not fit the "boot and read COM1" pattern on their
@@ -208,9 +257,10 @@ was a coin flip.
 
 **The unreal-mode window** (`tests/run_all.sh flat`): FLATEST.EXE measures
 whether this machine can reach memory above 1 MB from real mode and what a
-segment base is worth after the switch.  It prints `FLATRESULT ok=1 phys=1
-rw=1`; a V86 task (DOS under EMM386/DPMI) prints `ok=0` and refuses, which is
-the documented limit (`docs/dos-mouse.md` §1).
+segment base is worth after the switch, and it also moves bulk memory there
+(`flat_copy`/`flat_fill`, which is what a framebuffer move uses).  It prints
+`FLATRESULT ok=1 phys=1 rw=1`; a V86 task (DOS under EMM386/DPMI) prints `ok=0`
+and refuses, which is the documented limit (`docs/dos-mouse.md` §1).
 
 **A host directory** (`tests/run_all.sh vfat`): the harness's `9p` role is
 QEMU's own `-virtfs`, so nothing else is needed.  For virtio-fs, `--role

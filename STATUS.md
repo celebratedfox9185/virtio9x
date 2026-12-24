@@ -7,6 +7,192 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25: virtio-gpu for DOS (a VBE provider that presents), and the timer that had to learn to tail-jump
+
+virtio-gpu is the display device both guests were missing.  The DOS half is
+written and verified end to end; the design for the 3D half and for the 9x side
+is in `docs/virtio-gpu.md` (the file every `vgpu.c` comment points at), and this
+section is the measurement: what runs, what it took, and what is deliberately
+still open.
+
+### What it is
+
+`VGPU.EXE` (`dos/gpu/vgpu_tsr.c` + `dos/gpu/vgpu_int.asm`, core
+`dos/common/vgpu.c`) is a resident **VBE provider**: it takes `INT 10h` over and
+answers it the way a VGA BIOS's VESA implementation would, so an ordinary DOS
+program gets a framebuffer without knowing anything about virtio.  The device
+is modern-only, so this reuses the virtio 1.0 transport (`virtio1.c`) and the
+unreal-mode window (`flat16.asm`) that virtio-input forced into the tree; the
+pixels go through a 64 KB **banked window** (`4F05`) into a **shadow** in guest
+RAM above 1 MB, which is what `RESOURCE_ATTACH_BACKING` points the device at,
+and a present is `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`.
+
+    tests/run_all.sh e820   -> E820RESULT method=3 entries=0 best=00100000+00F00000 top=01000000
+    tests/run_all.sh gpu    -> GPURESULT vbe=1 modes=5 info=1 set=1 draw=1 present=1 shadow=1 dev=1
+                               + the host's screenshot shows all 8 bars
+    tests/run_all.sh gpu_sync -> the same, presented by the driver's own timer
+                               (the program presents *nothing*)
+    tests/run_all.sh flat   -> FLATRESULT ok=1 phys=1 rw=1 (now with bulk copies)
+
+Modes are `0x140`-`0x144` (640x480, 800x600, 1024x768, 1280x1024, 1600x1200),
+all 32bpp and all in VBE's *vendor* range - the standard `0x110`-`0x11F` numbers
+are the 15/16/24bpp modes, and claiming `0x118` for a 32bpp mode would be a lie
+in the one place a program looks first.  The masks, the stride and the LFB
+address in a mode info come out of the *negotiated* pixel format, which is
+probed at start-up (`VGPU: pixel format 2 (32bpp, red@16 green@8 blue@0)`), not
+assumed - the host takes the first of five 32-bit layouts that it accepts.
+
+### The two-sided proof
+
+A display driver cannot be tested from inside its guest: the pixels have left
+the machine.  So the guest prints, for every colour bar it drew, *where it is
+and what colour it should be* (`GPUBAR 1 150,150 255 0 0`), the harness takes a
+`screendump` at the end of the run, and `tests/gpu_pixels.py` compares the two.
+That single check covers the whole chain - the window copy, the shadow, the
+transfer, the flush and the scanout - and a screenshot whose *size* is not the
+mode the guest set fails on its own.  `tests/run_all.sh gpu` additionally reads
+the drawn pixels back out of the shadow memory (the guest's own half of the
+proof) and both tests check the driver's counters and the 4FF1 state block.
+
+Two real bugs were found in that checker while writing it:
+
+* **QEMU's `screendump` writes a binary PPM (`P6`), not a PNG**, whatever the
+  file is called - the first version only worked because Pillow sniffs content
+  rather than the file name.  The checker now decodes what is there by itself
+  (`P6`/`P5` and PNG); the Pillow dependency is gone, which also matters because
+  the CI image has no Pillow and a test that silently skips itself when a
+  package is missing is not a test.
+* a PPM's size is the *display's*, so the mode the guest set is part of the
+  check rather than a comment.
+
+### The bug this round turned on: the timer hook
+
+`SYNC=<n>` presents from the timer tick, which is what a program that has never
+heard of the driver's own `4FF0` relies on (VBE has no present call at all).
+The first version presented the picture perfectly on its own screen and broke
+the machine: the boot stopped dead a second after `VGPU: installed`, and with
+`-no-reboot` QEMU exited, i.e. the guest had reset.
+
+What it actually was, in three steps, each measured rather than guessed:
+
+1. `-d int,cpu_reset` showed **an endless `#DB`** (`check_exception new 0x1`) -
+   a debug exception the guest could not dispatch, i.e. a corrupted interrupt
+   frame; sampling the CPU over the QEMU monitor put it in the BIOS's own
+   interrupt trampolines with a stack that was nobody's.
+2. The usual DOS TSR idiom is `pushf` / `call far [old08]`, so the previous
+   handler's `IRET` returns to us.  On FreeDOS the vector at install time is the
+   *kernel's* own IRQ entry (`0070:000F` here) - written to be **entered by the
+   hardware**: it switches to a stack of its own and returns to the interrupted
+   code itself.  A call into it never comes back on the frame the caller
+   expects.  (The kernel's handler was disassembled and the frame it returned
+   through was not the one it was handed - which is why *nothing* the tick did
+   mattered: with the work disabled entirely the machine still wedged.)
+3. The version that works does its own work **first** - on the driver's own
+   stack, with interrupts off, every register pushed onto the *interrupted*
+   stack - and then `jmp far` to the previous handler, which finds the frame
+   exactly as the CPU left it, does the clock, sends the EOI and `IRET`s to
+   whatever was interrupted.  A `jmp` needs nothing of the previous handler; a
+   `call` needs it to be a well-behaved subroutine, and this one is not.  The
+   cost (the EOI is sent after our copy) is why the work is bounded and why
+   `SYNC=` is a divider rather than "every tick".
+
+`tools/check_pitfalls.py` grew a rule from it (`IRQ-CHAIN-CALL`: a saved
+*interrupt vector* - a name with `old` in it - must not be `call far`'d), with
+the packet driver's `call far [cs:_up_target]` named as the thing that is *not*
+this (a client upcall ends in a `RETF` by contract).
+
+### The framebuffer's memory, and the firmware that has no E820
+
+A 2D resource's backing has to be contiguous, page aligned and above 1 MB, and
+DOS has no call that hands out extended memory *with an address* - so the driver
+reads the firmware's own map.  On this rig (QEMU 10 + SeaBIOS + FreeDOS 1.3):
+
+* `INT 15h AX=E820h` **sets the carry on its first call**, for both the 24-byte
+  and the 20-byte entry size - which is how a firmware says "I have no E820";
+* `INT 15h AX=E801h` answers immediately (`1-16 MB 15360 KB, above 16 MB
+  254 KB`), so the driver takes the top of that block, 4 KB aligned down
+  (`framebuffer at 00C00000 (4096 KB) from map method 3`);
+* which of the three attempts answered is *in the log*, because "the firmware
+  has no usable memory above 1 MB" and "my map reader is broken" are very
+  different statements; and `E820TEST.EXE` (`tests/run_all.sh e820`) answers
+  the same question on any machine with no display driver in the way;
+* the block is proven before use: a pattern written, read back at both ends,
+  and read back after a partial overwrite (which also catches an A20 gate that
+  is off).
+
+The 4 MB default is what makes `0x143`/`0x144` "too big" on this rig, and the
+log says so per mode rather than refusing them silently.
+
+### Tests, rig and CI
+
+* `tests/run_all.sh` gained `e820` (the memory map), `gpu` (the whole 2D path
+  with an ordinary VBE program driving it) and `gpu_sync` (the same picture
+  presented by the driver's own timer), and `flat` now covers the bulk
+  `flat_copy`/`flat_fill` a framebuffer move uses (256 KB filled, copied,
+  checked at both ends and with an odd-length tail).
+* `tests/dos_harness.py --role gpu` is `virtio-vga` with `-vga none` - one
+  device that is both the console DOS boots on and the display our driver takes
+  over, and the machine's *only* display, so the screenshot is our scanout and
+  nothing else (`--role gpu=pci` for a guest that should have no VGA at all).
+* **`--run` may now be several commands, one per line**, and the tests that use
+  it end with `SEROUT.EXE E2E-DONE`.  A run ends when a `DONE` line appears on
+  COM1 - which is fine for the tests that use an `@e2e_*.txt` AUTOEXEC and
+  useless for the ones that use `--run`, whose programs print their result on
+  COM1 and finish while the harness waits out its whole timeout.  Six tests
+  (probe, e820, vnet, vfat, v9p, input) now stop when the guest is done, which
+  takes minutes off a suite run instead of a couple of seconds per test.
+* `.forgejo/workflows/ci.yml` lists the new tests and uploads the screendumps
+  on failure (they are `build/*.png`, which the artifact step already takes).
+
+### What is deliberately still open
+
+* **A 3D front end.**  The device half is written and unused: the capset probe,
+  `CTX_CREATE`, `RESOURCE_CREATE_3D`, `SUBMIT_3D` (fenced, so a submission is
+  complete when the call returns) and the blob commands are all in
+  `dos/common/vgpu.c`, and the engine chosen is recorded in the state block
+  (`4FF1`).  Nothing creates a context, and nothing can: the rigs this pack runs
+  on have no 3D device at all (`capsets=0 (none: this host has no 3D device)`),
+  so `capsets` is reported and that is the honest end of it.  The first step for
+  whoever picks it up is a `virtio-gpu-gl` device in the harness (one line of
+  `-device`), which makes the existing probe print what a context *could*
+  speak.  `docs/virtio-gpu.md` §4.1 names the three front ends (virgl,
+  venus, cross-domain) and why venus is the one that matters for a Windows
+  guest - it is what a D3D-on-Vulkan layer sits on.
+* **Windows 9x.**  Designed, not written (`docs/virtio-gpu.md` §5): 9x's GDI
+  draws into a system-memory DIB and asks the driver only for
+  `BeginAccess`/`EndAccess`, which is the *same* shape as the DOS banked window
+  plus shadow, so the 9x driver is the same command layer in 32-bit over the
+  transport `vinput9x.vxd` already proves on the machine.  The plan is three
+  testable steps, the first of which (bring the device up on 98, put colour
+  bars on a scanout, check the host's screenshot) needs no GDI at all.
+* **The 16-bit formats.**  The core's format table has them; the mode table is
+  32bpp-only because that is what this host's 2D path implements.  A host that
+  takes `B5G6R5` gets a correct 16bpp mode (the masks are built from the
+  negotiated format), but no such host has been tested against.
+* **EDID.**  Read and answered through `4F15` when the device offers it (248
+  bytes here); nothing yet *uses* it to pick a mode, and the driver's mode list
+  is a fixed, honest set.
+* **The cursor queue.**  `UPDATE_CURSOR`/`MOVE_CURSOR` are in the command
+  layer and unused; on DOS the mouse is `VMOUSE.EXE` drawing its own cursor,
+  and inventing a hardware cursor would need a reason first.
+* **The blob path.**  Written, unreachable on this host (`RESOURCE_BLOB` is not
+  even in the feature word: QEMU wants `udmabuf` or `rutabaga`), and the reason
+  the whole driver is built around the transfer path rather than around blobs.
+
+### The files
+
+| Path | What it is |
+|---|---|
+| `docs/virtio-gpu.md` | the design: the device, the DOS driver, the 3D path and the 9x DIB-engine plan |
+| `dos/inc/vgpu.h` | the protocol (commands, responses, formats, capsets, blobs) and the driver-side state |
+| `dos/common/vgpu.c` | the command layer: request builders, the round trip, the 2D path, the 3D plumbing |
+| `dos/gpu/vgpu_tsr.c` | `VGPU.EXE`: the VBE provider, the memory hunt, the mode table, the timer |
+| `dos/gpu/vgpu_int.asm` | the `INT 10h` and `INT 08h` entry stubs, the register block, the private stack |
+| `dos/tools/vgputest.c` | `VGPUTEST.EXE`: an ordinary VBE program (`TICK` = draw only, present nothing) |
+| `dos/tools/e820test.c` | `E820TEST.EXE`: which memory-map call this firmware implements |
+| `dos/tools/vbeint.asm` | the `INT 10h` call, and the window writers, for the tool |
+| `tests/gpu_pixels.py` | the host half of the proof: the guest's `GPUBAR` claims against a screendump |
+
 ## 2026-12-24: virtio-input for DOS, and a host directory as a synthesised FAT16 volume
 
 Two devices that had no DOS driver at all, and the two pieces of core they both

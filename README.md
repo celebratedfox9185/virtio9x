@@ -2,11 +2,12 @@
 
 VirtIO device drivers for **FreeDOS / MS-DOS** (16-bit real mode) and
 **Windows 95 / 98 / Me** (32-bit VxD / SCSI miniport): virtio-blk,
-virtio-scsi, virtio-rng (and virtio-net on the DOS side, with the 9x side to
-come).  The interesting case is the one that has no other driver: on a modern
-chipset (q35) DOS and 9x lose every legacy path they used to rely on — no PIIX
-IDE, no ISA DMA, interrupt routing often left unprogrammed — and these drivers
-are what puts the functionality back.
+virtio-scsi, virtio-rng, virtio-9p, virtio-input and virtio-gpu (virtio-net and
+virtio-gpu are on the DOS side, with the 9x sides at the states the table
+below gives).  The interesting case is the one that has no other driver: on a
+modern chipset (q35) DOS and 9x lose every legacy path they used to rely on —
+no PIIX IDE, no ISA DMA, no VGA, interrupt routing often left unprogrammed —
+and these drivers are what puts the functionality back.
 
 Four rules shape everything here:
 
@@ -39,14 +40,15 @@ compiled and/or linked, not yet verified end to end · **not started**.
 | INT 13h hook (`VBLK.SYS /I13`, option ROM) | **done** — fixed 2026-12-23 (a stack collision, an ES/DI clobber in the INT 13h helper, and a wrong segment in the test tool); `tests/run_all.sh i13` reads a sector through INT 13h from a hot-plugged disk and `I13READ.EXE` is the tool | same code |
 | virtio-serial / virtio-console | **one direction verified** — `VIRTCON.SYS` (the `VIRTCON$` byte pipe) comes up against QEMU's virtio-serial and its write reaches the host (a `--serial-file` chardev receives `VIRTCON: driver ready`); host -> guest (the peer's reply, which is what `VSERTEST` waits for) is still unproven, and the boot does not reach AUTOEXEC after the driver's init | **builds, MS-shaped, not loaded yet** — `vscon9x.vxd`: a VMM-only VxD that brings the console up, greets the host, and polls the receive queue from a VMM time-out (`PING` -> `PONG`), i.e. both directions with no client program.  The file's LE is now what the in-box VxDs look like, and the loader's refusal is *not* about this driver: with `device=` in `SYSTEM.INI` the real-mode loader says "built with an old beta version of Windows DDK" for this file *and* for the 4.6 KB minimal VxD the tree builds — see `docs/win9x-vxd-load.md` |
 | virtio-input (mouse, `INT 33h` on DOS) | **done** — `VMOUSE.EXE` is a resident **INT 33h** driver fed by the device's event queue (position, buttons, mickeys, ranges), and `VINPUT.EXE` is the front-end tool; both go through the **virtio 1.0 transport** (`dos/common/virtio1.c`) and the **unreal-mode window above 1 MB** (`dos/common/flat16.asm`) that a modern-only device needs.  `tests/run_all.sh input` injects the events over QMP and the guest decodes them (`VINPUTRESULT dev=1 name=1 rel=1 abs=0 events=8`); `tests/run_all.sh mouse` drives the DOS mouse API (`MOUSERESULT driver=1 range=1 moved=1 press=1 release=1 mickeys=1`); `tests/run_all.sh flat` is the address-window measurement on the machine | **runs on the machine** — `vinput9x.vxd` loads, finds `1af4:1052`, brings the modern transport up, sets up both queues, reads the configuration window (`device name "QEMU Virtio Mouse"`), posts the event buffer and polls it from a VMM time-out: `VINPUT9X: result ok=1`; `tests/win9x_input.sh mouse` injects EV_REL/button events over QMP and reads **"the device came up, no events arrived"**: the 32-bit front end posts a *single* event buffer, and QEMU's virtio-input pops one queue element **per event**, so a two-event report is dropped (`docs/dos-mouse.md` §3 has the trace and the fix - which is what the DOS front end now does).  Feeding 9x's own pointer (VMOUSE) is the step after that |
-| virtio-gpu, 2D only | **not started** — present as VESA/VBE from our own INT 10h handler, M | **not started** — DIB-engine display driver (VBEMP as reference), L |
+| virtio-gpu, 2D (and the 3D path, designed in) | **done for 2D** — `VGPU.EXE` is a resident **VBE provider on INT 10h**: `4F00`-`4F03`/`4F05`/`4F06`/`4F07` plus the driver's own `4FF0`-`4FF2`, five 32bpp modes (`0x140`-`0x144`) published out of the *negotiated* pixel format, and drawing goes through a 64 KB banked window into a shadow in guest RAM above 1 MB, which is what the resource is backed with. `tests/run_all.sh gpu` drives it with an ordinary VBE program (`VGPUTEST.EXE`: controller info, mode list, mode set, eight colour bars through the window, read back out of the shadow) **and** checks the host's screenshot of the scanout against what the guest says it drew (`GPUBARS` + `tests/gpu_pixels.py`, which reads the PPM a screendump really is with no Pillow to be missing); `tests/run_all.sh gpu_sync` does the same with the picture presented by the **driver's own timer** (`SYNC=3`), i.e. by a program that presents nothing. The memory comes from the firmware's own map (this rig's E820 sets the carry on its first call and E801 is what answers — `E820TEST.EXE`, `tests/run_all.sh e820`). The device is modern-only, so this reuses the virtio 1.0 transport and the unreal-mode window. The 3D half is *designed in and already in the core* (features, capset probe, contexts, `SUBMIT_3D`, blobs — `docs/virtio-gpu.md` §4) and no 2D path assumes 2D; what is missing is a front end (a Gallium/Venus command-stream client) and a rig with a `virtio-gpu-gl` device, since this host has no 3D device at all (`capsets=0`) | **designed, not written** — a **DIB-engine display driver**: 9x's GDI draws into a system-memory DIB and the driver's `BeginAccess`/`EndAccess` realise it, which is the *same* shape as the DOS banked window + shadow, so it is the same command layer in 32-bit (`docs/virtio-gpu.md` §5, with the step-by-step plan and the 9x machinery each step needs) |
 | **virtio-9p** (+ virtio-fs, + FAT synthesis layer) | **the host directory is a drive letter** — `dos/common/v9p.c` (9P2000.L, with `Tgetattr`, multi-component walks and the 64-bit readdir cookie) sits under `dos/common/vfs.c` (the "host directory" interface) under `dos/common/vfat.c`, which synthesises a **FAT16 volume** — boot record, two FATs, root directory with VFAT long names — and `dos/9p/v9pfat_drv.c` (`V9PFAT.SYS`) is the block device that hands it to DOS.  `tests/run_all.sh vfat` reads the synthesised sectors back (`VFATRESULT mount=1 build=1 bpb=1 fat=1 dir=1 data=1 lfn=1`); `tests/run_all.sh 9pfat` boots FreeDOS with the driver and DOS's own FAT driver mounts it: `C: cluster 4 bytes/sector 512 total 4085 free 4083 clusters`, with the host share listed.  **virtio-fs** is the second vfs back end: the transport, the interface and the test rig are in place, the FUSE client is not written (`docs/dos-9p.md` §2) | not started — reuses the synthesis once the miniport links (it is still just a disk) |
-| virtio-balloon, virtio-snd, virtio-vsock, virtio-gpu/3D | see the reality check in `docs/ROADMAP.md` (balloon: low value; snd: the SB emulation is the work; vsock: host side may not be available here; 3D: a research project) | — |
+| virtio-balloon, virtio-snd, virtio-vsock | see the reality check in `docs/ROADMAP.md` (balloon: low value; snd: the SB emulation is the work; vsock: host side may not be available here) | — |
 
 Tools and rigs, all working: `VPROBE`, `VDIR`, `VMAP`, `RNGTEST`, `VNETTEST`,
 `PKTTEST`, `SEROUT`, `I13TST`, `V9PTEST`, `VFATTEST`, `VINPUT`, `MOUSTEST`,
-`FLATEST` (DOS); `tests/run_all.sh` (a DOS boot per test: probe, blk, scsi,
-rng, i13, vnet, pkt, v9p, flat, vfat, 9pfat, input, mouse),
+`FLATEST`, `E820TEST`, `VGPUTEST` (DOS); `tests/run_all.sh` (a DOS boot per test:
+probe, blk, scsi, rng, i13, vnet, pkt, v9p, flat, vfat, 9pfat, input, mouse,
+e820, gpu, gpu_sync),
 `tests/win9x_check.sh` (9x build + image check, runs in CI without the DDK),
 `tests/win9x_install.py` + `tests/win9x_deploy.py` (the 9x machine and the
 driver deploy, both over QMP, both headless).
@@ -97,8 +99,8 @@ note, and is the page to read before a test run.
 
 | Path | What is there |
 |---|---|
-| `dos/common/` | the 16-bit core: port I/O and DOS calls (`asm16.asm`), PCI (`pci16.c`), virtqueue (`vq.c`), device discovery (`vdev.c`), the blk / scsi / rng / net front ends, the **virtio 1.0 transport** (`virtio1.c`) and the **unreal-mode MMIO window** (`flat16.asm`), virtio-input (`vinput.c`), the host-directory stack (`v9p.c` / `vfs.c` / `vfat.c`) |
-| `dos/blk/`, `dos/net/`, `dos/rng/`, `dos/input/`, `dos/serial/` | the `.SYS`/`.EXE` drivers: block device (`VBLK.SYS`/`VSCSI.SYS` from one source), `VNET.SYS` packet driver, `VRNG$` character device, the resident `VMOUSE.EXE` INT 33h mouse driver, `VIRTCON.SYS` |
+| `dos/common/` | the 16-bit core: port I/O and DOS calls (`asm16.asm`), PCI (`pci16.c`), virtqueue (`vq.c`), device discovery (`vdev.c`), the blk / scsi / rng / net front ends, the **virtio 1.0 transport** (`virtio1.c`) and the **unreal-mode MMIO window** (`flat16.asm`), virtio-input (`vinput.c`), the host-directory stack (`v9p.c` / `vfs.c` / `vfat.c`), and the virtio-gpu command layer (`vgpu.c` - 2D and the 3D plumbing) |
+| `dos/blk/`, `dos/net/`, `dos/rng/`, `dos/input/`, `dos/serial/`, `dos/gpu/`, `dos/9p/` | the `.SYS`/`.EXE` drivers: block device (`VBLK.SYS`/`VSCSI.SYS` from one source), `VNET.SYS` packet driver, `VRNG$` character device, the resident `VMOUSE.EXE` INT 33h mouse driver, `VIRTCON.SYS`, the resident `VGPU.EXE` VBE display driver (its core is `dos/common/vgpu.c`), `V9PFAT.SYS` |
 | `dos/tools/` | the DOS-side test programs |
 | `win9x/common/` | the 32-bit core (`virtio32.c`) and the port I/O helpers (`io32.asm`) |
 | `win9x/scsi/`, `win9x/blk/`, `win9x/net/` | the miniports: SCSIPORT (`vscsi9x.c`), virtio-blk (`vblk9x.c`), virtio-net as an NDIS 4.0 miniport (`vnet9x.c`, `.inf`, `ndis9x.def`) and their install files |
@@ -120,6 +122,7 @@ note, and is the page to read before a test run.
 | `docs/net-dos.md` | the virtio-net front end, the packet driver API, and the 9x NDIS design |
 | `docs/dos-mouse.md` | virtio-input from DOS: the 1.0 transport, the unreal-mode window above 1 MB, the event-queue rules the device really has, and the three segment bugs a resident .EXE driver has to get right |
 | `docs/dos-9p.md` | a host directory as a drive letter: the 9P additions, the vfs back ends (9P verified, virtio-fs next), the FAT synthesis and its geometry, and what the block driver still owes |
+| `docs/virtio-gpu.md` | the display driver: the device and its five measured properties, the DOS VBE provider and its memory hunt, the `INT 08h` chaining bug, the 3D path (capsets, contexts, blobs, where virgl/venus/`d7vk` plug in), and the 9x DIB-engine design |
 | `docs/win9x-vxd-load.md` | why 9x loads none of the pack's VxDs: how to make the loader talk, the two file-format bugs that were fixed, every candidate difference that was eliminated on the real machine, and the one question that is open |
 | `docs/net-9x.md` | the 9x side of virtio-net in detail: what a 9x NIC driver is, the interface facts and the in-box drivers they were read off, the generated import library, the install, the test |
 | `docs/repo-audit.md` | the state of the repository itself (git/remote, builds, what holds up, what was wrong) |
