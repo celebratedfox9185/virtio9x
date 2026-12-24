@@ -691,6 +691,83 @@ _dos_int60:
 ; ------------------------------------------------------------------------
 ; void *memcpy_near(void *d, const void *s, unsigned n)  (near, DS based)
 ; ------------------------------------------------------------------------
+; ------------------------------------------------------------------------
+; The 32-bit helpers the Watcom compiler calls when it cannot use a shift.
+;
+; A 16-bit Watcom build keeps a 32-bit value in a register *pair* (DX:AX, or
+; CX:BX for the second one), and for a multiplication or a division it calls
+; into its support library with those pairs as arguments.  The drivers here
+; link no C library on purpose (-zl), so the two that the FAT synthesis and
+; the queue arithmetic actually reach are implemented here - on a 386 the
+; hardware does the work, so each one is a few instructions.
+;
+; The convention is Watcom's own (16-bit registers, 32-bit operands):
+;   __U4M  DX:AX * CX:BX -> DX:AX              (unsigned multiply)
+;   __U4D  DX:AX / CX:BX -> DX:AX, CX:BX (rem) (unsigned divide)
+;   __I4M  the same, signed
+;   __I4D  the same, signed
+; ------------------------------------------------------------------------
+global __U4M
+__U4M:
+        push    dx
+        push    ax
+        pop     eax                     ; the first operand (DX:AX)
+        push    cx
+        push    bx
+        pop     ebx                     ; the second (CX:BX)
+        mul     ebx
+        mov     edx, eax
+        shr     edx, 16                 ; the answer is the low 32 bits
+        ret
+
+global __I4M
+__I4M:
+        push    dx
+        push    ax
+        pop     eax
+        push    cx
+        push    bx
+        pop     ebx
+        imul    ebx
+        mov     edx, eax
+        shr     edx, 16
+        ret
+
+global __U4D
+__U4D:
+        push    dx
+        push    ax
+        pop     eax                     ; the dividend
+        push    cx
+        push    bx
+        pop     ebx                     ; the divisor
+        xor     edx, edx
+        div     ebx                     ; EAX quotient, EDX remainder
+        mov     ebx, edx
+        mov     edx, eax
+        shr     edx, 16                 ; DX:AX = the quotient
+        mov     ecx, ebx
+        shr     ecx, 16                 ; CX:BX = the remainder
+        ret
+
+global __I4D
+__I4D:
+        push    dx
+        push    ax
+        pop     eax
+        push    cx
+        push    bx
+        pop     ebx
+        cdq                             ; sign-extend the dividend into EDX
+        idiv    ebx
+        mov     ebx, edx
+        mov     edx, eax
+        sar     edx, 16
+        mov     ecx, ebx
+        sar     ecx, 16
+        ret
+
+
 global _memcpy_near
 _memcpy_near:
         push    bp

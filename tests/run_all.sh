@@ -156,6 +156,30 @@ t_vfat() {
                 "VFATTEST: done"
 }
 
+t_9pfat() {
+    # the whole point of the host-directory work: the synthesised FAT16 volume
+    # registered as a DOS block device, so DOS's own FAT driver mounts it and
+    # the host share has a drive letter.  The 9p function is modern-only here
+    # (see dos/9p/v9pfat_drv.c: the legacy ring does not fit a 64K driver
+    # segment next to the synthesis).
+    rm -rf "$BUILD/share9p"
+    mkdir -p "$BUILD/share9p"
+    printf 'hello from the host 9p share\r\n' > "$BUILD/share9p/hello.txt"
+    printf 'second file\r\n' > "$BUILD/share9p/two.txt"
+    run 9pfat --role "9p1=$BUILD/share9p" \
+        --file "$BUILD/v9pfat.sys" --file "$BUILD/vdir.exe" \
+        --file "$BUILD/serout.exe" \
+        --device "v9pfat.sys DEBUG" --autoexec "@$ROOT/tests/e2e_v9pfat.txt"
+    # the evidence that matters: DOS's own FAT driver mounted the synthesised
+    # volume (its geometry and its free-cluster count come from our FAT), and
+    # the directory it lists is the host share, sizes included
+    expect 9pfat "V9PFAT: a host directory as a DOS drive" \
+                 "V9PFAT: one volume" "V9PFAT: first drive letter C" \
+                 "E2E-9PFAT-START" \
+                 "C: cluster 4 bytes/sector 512 total 4085 free 408" \
+                 " 30  " " 13  " "E2E-DONE"
+}
+
 t_input() {
     # virtio-input: the one device a headless test cannot drive itself, so the
     # events a real mouse would produce are injected over QMP once the guest
@@ -224,7 +248,7 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
 # serial is not in the default list yet: the driver comes up and
 # writes, but nothing is verified end to end (STATUS.md)
-wanted="${*:-probe blk scsi rng i13 vnet pkt v9p vfat input mouse}"
+wanted="${*:-probe blk scsi rng i13 vnet pkt v9p vfat 9pfat input mouse}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

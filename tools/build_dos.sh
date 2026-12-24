@@ -305,6 +305,52 @@ build_modern_shared() {
     nasm -f obj -o "$BUILD/flat16.obj" "$ROOT/dos/common/flat16.asm"
 }
 
+# V9PFAT.SYS - the host directory as a DOS drive: the 9P client (v9p.c) under
+# the vfs layer under the FAT synthesis under a DOS block device driver.  This
+# is a .SYS, so every object is the resident variant (-zl, no C run-time) and
+# the image has to fit one 64K segment.
+build_v9pfat() {
+    echo "  CC   (res) dos/common/v9p.c (-DWITH_MODERN)"
+    $CC $CFLAGS_DRV -DWITH_MODERN -fo="$BUILD/d_m_v9p.obj" "$ROOT/dos/common/v9p.c"
+    echo "  CC   (res) dos/common/vdev.c (-DWITH_MODERN)"
+    $CC $CFLAGS_DRV -DWITH_MODERN -fo="$BUILD/d_m_vdev.obj" "$ROOT/dos/common/vdev.c"
+    echo "  CC   (res) dos/common/vfs.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vfs.obj" "$ROOT/dos/common/vfs.c"
+    echo "  CC   (res) dos/common/vfat.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vfat.obj" "$ROOT/dos/common/vfat.c"
+    echo "  CC   (res) dos/common/virtio1.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_virtio1.obj" "$ROOT/dos/common/virtio1.c"
+    echo "  CC   (res) dos/common/vq.c (no arena: a modern queue is small)"
+    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=0 -fo="$BUILD/d_vq_noarena.obj" \
+        "$ROOT/dos/common/vq.c"
+    echo "  CC   (res) dos/9p/v9pfat_drv.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_v9pfat_drv.obj" "$ROOT/dos/9p/v9pfat_drv.c"
+    echo "  ASM  (res) dos/common/drvhdr.asm"
+    nasm -f obj -o "$BUILD/d_drvhdr.obj" "$ROOT/dos/common/drvhdr.asm"
+    echo "  ASM  (res) dos/common/flat16.asm"
+    nasm -f obj -o "$BUILD/d_flat16.obj" "$ROOT/dos/common/flat16.asm"
+    echo "  LINK v9pfat.sys"
+    wlink format raw bin \
+        order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
+        name "$BUILD/v9pfat.sys" \
+        option map="$BUILD/v9pfat.map", nodefaultlibs \
+        file "$BUILD/d_drvhdr.obj" \
+        file "$BUILD/d_asm16.obj" \
+        file "$BUILD/d_util.obj" \
+        file "$BUILD/d_pci16.obj" \
+        file "$BUILD/d_m_vdev.obj" \
+        file "$BUILD/d_vq_noarena.obj" \
+        file "$BUILD/d_m_v9p.obj" \
+        file "$BUILD/d_vfs.obj" \
+        file "$BUILD/d_vfat.obj" \
+        file "$BUILD/d_virtio1.obj" \
+        file "$BUILD/d_flat16.obj" \
+        file "$BUILD/d_v9pfat_drv.obj" \
+        > "$BUILD/v9pfat.link.log" 2>&1 || { cat "$BUILD/v9pfat.link.log"; return 1; }
+    check_image_size "$BUILD/v9pfat.sys"
+    ls -l "$BUILD/v9pfat.sys"
+}
+
 # VFATTEST.EXE - the host directory as a synthesised FAT16 volume: the 9P
 # client (v9p.c) under the VFS layer (vfs.c) under the FAT synthesis (vfat.c)
 build_vfattest() {
@@ -484,6 +530,11 @@ vfat)
     build_common
     build_v9p
     build_vfattest
+    ;;
+v9pfat)
+    build_common
+    build_resident_objs
+    build_v9pfat
     ;;
 flattest)
     build_common

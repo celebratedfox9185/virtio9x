@@ -115,8 +115,15 @@ static void list_root(u8 drv)
         u32 size = (u32)rm_get16(dta, 0x1A) |
                    ((u32)rm_get16(dta, 0x1C) << 16);
 
-        for (i = 0; i < 13; i++)
+        /* the 8.3 name is eleven bytes; the two that follow it in the DTA are
+         * the entry's attribute and its next field, and printing them past the
+         * end of the name is how this used to show a file as "HELLO.TX.T" */
+        for (i = 0; i < 11; i++)
             name[i] = (char)rm_getb(dta, (u16)(0x1E + i));
+        name[11] = 0;
+        name[12] = 0;
+        if (name[0] == (char)0xE5)
+            name[0] = 0;                /* a deleted entry */
         if (name[0] && name[0] != '.') {
             dbg_puts("      ");
             put_name(name);

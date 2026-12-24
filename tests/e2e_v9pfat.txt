@@ -1,0 +1,7 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+REM the host directory as a drive: the driver registers the synthesised volume
+REM and DOS's own FAT driver gives it the first free letter
+A:\serout.exe E2E-9PFAT-START
+A:\vdir.exe C
+A:\serout.exe E2E-DONE

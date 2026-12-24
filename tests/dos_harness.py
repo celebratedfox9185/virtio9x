@@ -261,6 +261,16 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             os.makedirs(share, exist_ok=True)
             cmd += ["-virtfs",
                     "local,path=%s,mount_tag=host0,security_model=none" % share]
+        elif name == "9p1":
+            # the same host share, on a *modern-only* virtio-9p function: no
+            # legacy I/O window at all, so only a driver with the virtio 1.0
+            # transport can reach it (V9PFAT.SYS, and the reason it asks for a
+            # non-transitional device is in dos/9p/v9pfat_drv.c)
+            share = path or "/tmp/v9xshare"
+            os.makedirs(share, exist_ok=True)
+            cmd += ["-fsdev",
+                    "local,id=fs1,path=%s,security_model=none" % share,
+                    "-device", "virtio-9p-pci-non-transitional,fsdev=fs1,mount_tag=host0"]
         elif name == "input":
             # virtio-input is modern-only (no legacy I/O BAR at all: QEMU's
             # virtio-mouse-pci has disable-legacy=on), so the DOS driver needs

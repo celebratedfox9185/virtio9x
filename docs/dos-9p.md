@@ -12,6 +12,7 @@ over virtio-9p, and DOS mounts a folder as `C:` without knowing anything about
 That is now three layers, and each of them is in the tree:
 
 ```
+  dos/9p/v9pfat_drv.c    V9PFAT.SYS    - the DOS block device: the drive letter
   dos/tools/vfattest.c   VFATTEST.EXE  - reads the synthesised sectors back
   dos/common/vfat.c      the FAT synthesis (geometry, FAT, directories, LFN)
   dos/common/vfs.c       "what is in this directory / give me bytes", with a
@@ -133,30 +134,67 @@ is one DOS will mount, the FAT chains match the index, the directory entries
 carry the sizes and clusters DOS will read, the long names survive the round
 trip, and a file's bytes come back through the ordinary read path.
 
-## 5. What is left
+## 5. The drive letter: V9PFAT.SYS
 
-1. **The block driver (`V9PFAT.SYS`).**  `dos/blk/vblk_drv.c` is the template: it
-   registers a block device with a BPB and DOS assigns the letter.  Nothing in
-   the synthesis changes; the driver serves `vfat_read()` into the DOS transfer
-   address, refuses writes, and reports the volume read-only.  This is the step
-   that turns the green tool run into "the host folder is `C:` in DOS", and the
-   pieces it needs (BPB in the `dosdev.h` layout, one unit, `CMD_BLDBPB`, media
-   check) are all there.  Its one known unknown is what else DOS's FAT driver
-   wants to see before it mounts a volume it has never seen formatted - which is
-   exactly what a boot with `VDIR C` answers.
+`dos/9p/v9pfat_drv.c` is the block device driver that hands the synthesised
+volume to DOS, and DOS's own FAT driver does the rest.  `tests/run_all.sh
+9pfat` boots FreeDOS with a host share, `device=v9pfat.sys DEBUG` and a `VDIR C`:
+
+```
+V9PFAT: one volume, 16405 sectors, 2 entries, label VIRTIO9X
+V9PFAT: first drive letter C
+C: cluster 4 bytes/sector 512 total 4085 free 4083 clusters
+      HELLO... 30  [attr 20]
+      TWO...   13  [attr 20]
+```
+
+Read that as: DOS mounted the volume (the geometry is the one `vfat.c`
+computed), `AH=36h` walked **our FAT** and found 4083 of 4085 clusters free
+(4085 - the two files), and the directory it lists is the host share, with the
+sizes the 9P client read from the host.  The host directory is `C:`.
+
+Three things about the driver are worth knowing:
+
+* **It asks for a modern-only virtio-9p function**
+  (`virtio-9p-pci-non-transitional`; the harness role is `9p1=DIR`).  A
+  transitional function's queue cannot be shrunk - writes to the queue size
+  register are ignored by QEMU - so its ring is 29 KB, and this driver also
+  carries the 9P buffers, the FAT index and the synthesis: it fits a 64K
+  segment only when the ring is the 6 KB one the modern transport allows
+  (`V9PFAT.SYS` is 60,613 bytes, 4.9 KB of headroom).  A legacy build needs the
+  ring from somewhere else.
+* **No INT 13h hook**: a synthesised volume has no BIOS drive to take over.  It
+  is a DOS block device and nothing else.
+* **Writes are refused** ("write protected"), which is what the volume is.
+
+One display detail is still open: the names in that `VDIR C` listing come out
+as `README.T.XT`.  The *entries* are right (`VFATTEST` decodes them from the
+raw sector, long names included) and DOS resolves the files - sizes and free
+clusters are exact - so this is the 8.3 name the kernel hands back in the DTA
+being printed past its eleven bytes.  It is a one-tool fix, written down here
+rather than left as a surprise.
+
+## 6. What is left
+
+1. **Writes** - the read-write step with the `.metadata` records of the
+   roadmap, which is also what makes the volume safe to mount on a machine that
+   expects to write.
+2. **A legacy-transport build of the driver** (section 5's first note): the ring
+   has to come from DOS memory at INIT, or from a second driver.
 2. **virtio-fs** (section 2): the FUSE client, as the second back end.
-3. **Read-write** (the `.metadata` records of the roadmap), and with it the
-   Windows 9x side for free - once the 9x miniport links, this is *still just a
-   disk*.
+3. **The Windows 9x side for free** - once the 9x miniport links, this is *still
+   just a disk*: the same synthesised volume, the same driver code.
 4. **A bigger index.**  `VFAT_MAX_ENT` is 48 entries and the depth limit is 3:
    both are "what fits a 64K driver next to its rings", and both are reported
    with a clear message rather than silently presenting half a share.
 
-## 6. Running it
+## 7. Running it
 
 ```sh
 tools/build_dos.sh vfat            # VFATTEST.EXE (9P + vfs + vfat)
+tools/build_dos.sh v9pfat          # V9PFAT.SYS (the same three + the driver)
 tests/run_all.sh vfat              # the synthesis, read back sector by sector
+tests/run_all.sh 9pfat             # the volume DOS mounts, as drive C:
 tests/dos_harness.py --role 9p=/some/dir \
     --file build/vfattest.exe --run VFATTEST.EXE     # against your own directory
 ```

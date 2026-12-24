@@ -98,20 +98,40 @@ Three layers, in the suite as `tests/run_all.sh vfat`:
   does not change gets the same layout on every boot.  Read-only: writes are
   refused with "write protected" rather than pretended.
 
+**And the drive letter is there**: `V9PFAT.SYS` (`dos/9p/v9pfat_drv.c`) is the
+block device driver - one unit, one BPB out of the synthesised boot sector,
+reads served through `vfat_read()`, writes refused - and DOS's own FAT driver
+mounts the result.  `tests/run_all.sh 9pfat`:
+
+    V9PFAT: one volume, 16405 sectors, 2 entries, label VIRTIO9X
+    V9PFAT: first drive letter C
+    C: cluster 4 bytes/sector 512 total 4085 free 4083 clusters
+    (the host share's two files, with the sizes the 9P client read from it)
+
+so the host directory is `C:` in DOS, with DIR, `AH=36h` free space (4085
+clusters from *our* FAT, 4083 free) and the host's own file sizes.  The driver
+asks for a **modern-only** 9p function (`virtio-9p-pci-non-transitional`, the
+harness role `9p1=DIR`): a transitional queue cannot be shrunk, so its 29 KB
+ring does not fit next to the synthesis, while the modern one is 6 KB and
+`V9PFAT.SYS` comes out at 60,613 bytes with 4.9 KB of headroom.  There is no
+INT 13h hook - a synthesised volume has no BIOS drive.
+
 **What is deliberately still open** (each with the reason, not just a to-do):
-the block driver that hands this volume to DOS's FAT driver and gets the drive
-letter (`V9PFAT.SYS` - `dos/blk/vblk_drv.c` is the template and nothing in the
-synthesis changes); the FUSE back end; the read-write step with the
+the FUSE back end for virtio-fs; a legacy-transport build of the driver (the
+ring then has to come from DOS memory at INIT); the read-write step with the
 `.metadata` records of `docs/ROADMAP.md`; cursor drawing and INT 1Ch polling in
-the mouse driver; and the same two-line fix on the 9x input side.
+the mouse driver; the same two-line fix on the 9x input side; and the 8.3 name
+rendering in VDIR's `DIR` listing (the entries themselves are right - VFATTEST
+decodes them from the raw sector - but the kernel's DTA name is printed past
+its eleven bytes).
 
 ### Test suite and rig
 
 `tests/run_all.sh` now has **eleven** tests (`probe blk scsi rng i13 vnet pkt
 v9p vfat input mouse` plus `flat` for the window measurement): the new ones are
-`vfat` (the synthesis, read back sector by sector), `input` (the device with the
-host injecting events) and `mouse` (the INT 33h driver with a program using the
-API).  The harness gained `--role input=mouse|tablet|keyboard`, `--role
+`vfat` (the synthesis, read back sector by sector), `9pfat` (the volume DOS
+mounts, as drive C:), `input` (the device with the host injecting events) and
+`mouse` (the INT 33h driver with a program using the API).  The harness gained `--role input=mouse|tablet|keyboard`, `--role
 virtiofs=DIR` (which starts `virtiofsd` itself) and `--inject-input`, which
 sends the events **after the guest's own marker line appears** rather than on a
 wall clock - an event that arrives before a buffer is posted is dropped by the
