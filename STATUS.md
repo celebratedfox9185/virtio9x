@@ -127,8 +127,8 @@ its eleven bytes).
 
 ### Test suite and rig
 
-`tests/run_all.sh` now has **eleven** tests (`probe blk scsi rng i13 vnet pkt
-v9p vfat input mouse` plus `flat` for the window measurement): the new ones are
+`tests/run_all.sh` now has **thirteen** tests (`probe blk scsi rng i13 vnet pkt
+v9p flat vfat 9pfat input mouse`): the new ones are
 `vfat` (the synthesis, read back sector by sector), `9pfat` (the volume DOS
 mounts, as drive C:), `input` (the device with the host injecting events) and
 `mouse` (the INT 33h driver with a program using the API).  The harness gained `--role input=mouse|tablet|keyboard`, `--role

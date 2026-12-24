@@ -131,6 +131,19 @@ t_pkt() {
     expect pkt "PKTRESULT info=1 mac=1 send=1 rx=1"
 }
 
+t_flat() {
+    # the unreal-mode window above 1 MB, which virtio-input and virtio-fs both
+    # need (their configuration windows live in a memory BAR far above what a
+    # 16-bit offset can reach).  FLATEST measures what a segment base is worth
+    # after the protected-mode switch, and proves the window's addresses are
+    # the physical ones by comparing a BIOS word read both ways.
+    run flat --file "$BUILD/flatest.exe" --file "$BUILD/serout.exe" \
+        --autoexec "@$ROOT/tests/e2e_flat.txt"
+    expect flat "FLATEST: flat_init=0" \
+                "FLATEST: bda mem size kb real=" \
+                "FLATRESULT ok=1 phys=1 rw=1" "FLATEST: done" "E2E-DONE"
+}
+
 t_vfat() {
     # the host directory as a synthesised FAT16 volume: v9p (9P2000.L) under
     # vfs (the directory interface) under vfat (the FAT synthesis).  The tool
@@ -248,7 +261,7 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
 # serial is not in the default list yet: the driver comes up and
 # writes, but nothing is verified end to end (STATUS.md)
-wanted="${*:-probe blk scsi rng i13 vnet pkt v9p vfat 9pfat input mouse}"
+wanted="${*:-probe blk scsi rng i13 vnet pkt v9p flat vfat 9pfat input mouse}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

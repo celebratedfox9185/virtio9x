@@ -46,7 +46,7 @@ compiled and/or linked, not yet verified end to end · **not started**.
 Tools and rigs, all working: `VPROBE`, `VDIR`, `VMAP`, `RNGTEST`, `VNETTEST`,
 `PKTTEST`, `SEROUT`, `I13TST`, `V9PTEST`, `VFATTEST`, `VINPUT`, `MOUSTEST`,
 `FLATEST` (DOS); `tests/run_all.sh` (a DOS boot per test: probe, blk, scsi,
-rng, i13, vnet, pkt, v9p, vfat, input, mouse),
+rng, i13, vnet, pkt, v9p, flat, vfat, 9pfat, input, mouse),
 `tests/win9x_check.sh` (9x build + image check, runs in CI without the DDK),
 `tests/win9x_install.py` + `tests/win9x_deploy.py` (the 9x machine and the
 driver deploy, both over QMP, both headless).
