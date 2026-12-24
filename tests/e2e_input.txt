@@ -1,0 +1,11 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+ECHO VIRTIO9X TEST BOOT OK
+REM the virtio-input mouse driver: resident, INT 33h, fed by the event queue
+VMOUSE.EXE
+ECHO VMOUSE-EXIT %ERRORLEVEL%
+REM and a program that uses the DOS mouse API the way an application does
+MOUSTEST.EXE
+REM ECHO goes to the console, which a headless run cannot read: the
+REM end-of-test marker has to go through our own UART code
+SEROUT.EXE E2E-DONE
