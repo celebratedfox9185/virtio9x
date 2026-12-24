@@ -209,7 +209,7 @@ was a coin flip.
 **The unreal-mode window** (`tests/run_all.sh flat`): FLATEST.EXE measures
 whether this machine can reach memory above 1 MB from real mode and what a
 segment base is worth after the switch.  It prints `FLATRESULT ok=1 phys=1
-rw=1`; a V86 task (EOS under EMM386/DPMI) prints `ok=0` and refuses, which is
+rw=1`; a V86 task (DOS under EMM386/DPMI) prints `ok=0` and refuses, which is
 the documented limit (`docs/dos-mouse.md` §1).
 
 **A host directory** (`tests/run_all.sh vfat`): the harness's `9p` role is
