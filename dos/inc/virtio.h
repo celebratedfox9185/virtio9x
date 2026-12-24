@@ -36,6 +36,36 @@
 #define VTYPE_BALLOON   5
 #define VTYPE_SCSI      8
 #define VTYPE_9P        9
+#define VTYPE_INPUT     18         /* virtio-input: 0x1052, modern only */
+#define VTYPE_FS        26         /* virtio-fs:    0x105A, modern only */
+
+/* the modern (virtio 1.0) register block, at the address the capability
+ * names.  Offsets are the spec's; a virtio-pci device puts this block in the
+ * memory BAR its "common configuration" capability points at (BAR4 here, at
+ * 0xFE000000 - above 1 MB, which is why dos/common/flat16.asm exists). */
+#define VPCI_COMMON_DEVICE_FEATURE_SELECT   0x00
+#define VPCI_COMMON_DEVICE_FEATURE          0x04    /* u32 */
+#define VPCI_COMMON_GUEST_FEATURE_SELECT    0x08
+#define VPCI_COMMON_GUEST_FEATURE           0x0C    /* u32 */
+#define VPCI_COMMON_MSIX_CONFIG             0x10    /* u16 */
+#define VPCI_COMMON_NUM_QUEUES              0x12    /* u16 */
+#define VPCI_COMMON_DEVICE_STATUS           0x14    /* u8  */
+#define VPCI_COMMON_CONFIG_GENERATION       0x15    /* u8  */
+#define VPCI_COMMON_QUEUE_SELECT            0x16    /* u16 */
+#define VPCI_COMMON_QUEUE_SIZE              0x18    /* u16 */
+#define VPCI_COMMON_QUEUE_MSIX_VECTOR       0x1A    /* u16 */
+#define VPCI_COMMON_QUEUE_ENABLE            0x1C    /* u16 */
+#define VPCI_COMMON_QUEUE_NOTIFY_OFF        0x1E    /* u16 */
+#define VPCI_COMMON_QUEUE_DESC              0x20    /* u64 */
+#define VPCI_COMMON_QUEUE_DRIVER            0x28    /* u64 */
+#define VPCI_COMMON_QUEUE_DEVICE            0x30    /* u64 */
+
+/* PCI capability: what a virtio-pci capability record looks like */
+#define VPCI_CAP_ID_VENDOR      0x09
+#define VPCI_CAP_TYPE_COMMON    1
+#define VPCI_CAP_TYPE_NOTIFY    2
+#define VPCI_CAP_TYPE_ISR       3
+#define VPCI_CAP_TYPE_DEVICE    4
 
 /* legacy register window, BAR0 (I/O space) */
 #define VQ_HOST_FEATURES        0x00    /* r  u32 */
@@ -110,11 +140,33 @@ typedef struct vq {
     u16  alloc_paras;
     u16  avail_off;            /* offset of the avail ring in the block */
     u16  used_off;             /* offset of the used ring in the block */
+    u16  notify_off;           /* modern: this queue's doorbell offset */
     u16  last_used;            /* last used->idx we consumed */
     u16  next_idx;             /* next avail ring slot */
     u16  desc_next;            /* next descriptor index to hand out */
     u16  busy;
 } vq_t;
+
+/* one virtio-input event, the Linux input-event layout the device uses */
+typedef struct {
+    u16 type;
+    u16 code;
+    u32 value;
+} vinput_event;
+
+/* the event types/codes a mouse (and a keyboard) needs */
+#define VINPUT_EV_SYN       0
+#define VINPUT_EV_KEY       1
+#define VINPUT_EV_REL       2
+#define VINPUT_EV_ABS       3
+#define VINPUT_BTN_LEFT     0x110
+#define VINPUT_BTN_RIGHT    0x111
+#define VINPUT_BTN_MIDDLE   0x112
+#define VINPUT_REL_X        0
+#define VINPUT_REL_Y        1
+#define VINPUT_REL_WHEEL    8
+#define VINPUT_ABS_X        0
+#define VINPUT_ABS_Y        1
 
 /* a buffer handed to vq_submit() */
 typedef struct {
@@ -125,6 +177,13 @@ typedef struct {
 
 /* ------------------------------------------------------------------ *
  * a virtio device
+ *
+ * Two transports live in this struct.  A legacy (0.9.5 / transitional)
+ * function is driven through the I/O window in BAR0 (iobase).  A modern
+ * (virtio 1.0) function - virtio-input and virtio-fs are modern only - has
+ * no I/O BAR at all: it is reached through the four windows the PCI
+ * capability list names, which sit in a memory BAR above 1 MB, and every
+ * access to them goes through dos/common/flat16.asm.
  * ------------------------------------------------------------------ */
 typedef struct vdev {
     u8   used;
@@ -132,6 +191,12 @@ typedef struct vdev {
     u8   bus, dev, fn;
     u8   irq;
     u8   irq_pin;
+    u8   modern;               /* 1: virtio 1.0, m_* windows below */
+    u32  m_common;             /* common configuration window */
+    u32  m_notify;             /* notification (doorbell) window */
+    u32  m_isr;                /* ISR status window */
+    u32  m_device;             /* device-specific configuration window */
+    u16  m_notify_mult;        /* notify_off_multiplier from the capability */
     u16  iobase;
     u32  host_features;
     u32  features;             /* features we accepted */
@@ -172,6 +237,8 @@ u8   pci_cfg_read8(u8 bus, u8 dev, u8 fn, u8 reg);
 void pci_cfg_write16(u8 bus, u8 dev, u8 fn, u8 reg, u16 val);
 void pci_cfg_write8(u8 bus, u8 dev, u8 fn, u8 reg, u8 val);
 u8   pci_header_type(u8 bus, u8 dev, u8 fn);
+u32  pci_mem_bar_size(u8 bus, u8 dev, u8 fn, u8 bar);
+u32  pci_assign_mem_bar(u8 bus, u8 dev, u8 fn, u8 bar, u32 want);
 u8   pci_irq_line(u8 bus, u8 dev, u8 fn);
 u32  pci_io_bar_size(u8 bus, u8 dev, u8 fn, u8 bar);
 u32  pci_assign_io_bar(u8 bus, u8 dev, u8 fn, u8 bar, u16 want);
@@ -190,6 +257,31 @@ int  vdev_setup(vdev_t *v, u32 want_features);
 void vdev_ready(vdev_t *v);
 void vdev_reset(vdev_t *v);
 void vdev_dump(vdev_t *v);
+
+/* ------------------------------------------------------------------ *
+ * the modern (virtio 1.0) transport, dos/common/virtio1.c
+ *
+ * vdev1_caps() is called by vdev_scan() for every modern-only function;
+ * the rest is the same shape as the legacy calls above, so a front end can
+ * drive either transport with one if.
+ * ------------------------------------------------------------------ */
+int  vdev1_caps(vdev_t *v);
+int  vdev1_setup(vdev_t *v, u32 want_features);
+void vdev1_ready(vdev_t *v);
+void vdev1_reset(vdev_t *v);
+u8   vdev1_cfg_read8(vdev_t *v, u32 off);
+u16  vdev1_cfg_read16(vdev_t *v, u32 off);
+u32  vdev1_cfg_read32(vdev_t *v, u32 off);
+void vdev1_cfg_write8(vdev_t *v, u32 off, u8 val);
+void vdev1_cfg_write32(vdev_t *v, u32 off, u32 val);
+int  vq1_setup(vdev_t *v, u16 sel, vq_t *q);
+void vq1_set_arena(u16 seg, u32 bytes);
+int  vq1_submit(vdev_t *v, vq_t *q, vbuf_t *bufs, int nbufs, u32 *out_len);
+int  vq1_submit_at(vdev_t *v, vq_t *q, u16 head, vbuf_t *bufs, int nbufs);
+int  vq1_poll_used(vdev_t *v, vq_t *q, u32 *out_len, u16 *out_id);
+void vq1_notify(vdev_t *v, vq_t *q);
+void vq1_ack_isr(vdev_t *v);
+u16  vq1_max_num(void);
 
 /* ------------------------------------------------------------------ *
  * virtqueues
@@ -269,10 +361,42 @@ int  __cdecl v9p_attach(u32 fid, const char *aname);
 int  __cdecl v9p_walk(u32 fid, u32 newfid, const char *name);
 int  __cdecl v9p_open(u32 fid, u32 flags);
 int  __cdecl v9p_read(u32 fid, u32 off, void *dst, u32 count, u16 max);
-int  __cdecl v9p_readdir(u32 fid, u32 off, void *dst, u32 count, u16 max);
+int  __cdecl v9p_readdir(u32 fid, u32 off_lo, u32 off_hi, void *dst, u32 count,
+                         u16 max);
 int  __cdecl v9p_clunk(u32 fid);
+int  __cdecl v9p_walkpath(u32 fid, u32 newfid, const char *path);
+int  __cdecl v9p_getattr(u32 fid, u32 *mode, u32 *size, u32 *mtime);
+int  __cdecl v9p_is_modern(void);
 u16  __cdecl v9p_dirent(const u8 *p, const u8 **name, u16 *name_len);
 u32  __cdecl v9p_dirent_offset(const u8 *p);
+u32  __cdecl v9p_dirent_offset_hi(const u8 *p);
+
+/* virtio-input (dos/common/vinput.c): the event queue, 8-byte events, plus
+ * the device's configuration request window (its name, its event bits and a
+tablet's axis range) */
+int  __cdecl vinput_init(vdev_t *v);
+int  __cdecl vinput_name(char *dst, u16 max);
+u32  __cdecl vinput_evbits(u8 evtype, u32 *out);
+int  __cdecl vinput_probe(void);
+u32  __cdecl vinput_relbits(void);
+u32  __cdecl vinput_absbits(void);
+int  __cdecl vinput_is_rel(void);
+int  __cdecl vinput_is_abs(void);
+int  __cdecl vinput_absinfo(u8 axis, s32 *min, s32 *max, s32 *res);
+int  __cdecl vinput_post(void);
+int  __cdecl vinput_poll(vinput_event *out, int max);
+int  __cdecl vinput_ready(void);
+#define VINPUT_MAX_EVENTS   16      /* one poll call can return this many */
+
+/* the config selectors, so a caller can ask for something this front end
+ * does not wrap (the device id block, its serial number, ...) */
+#define VINPUT_CFG_ID_NAME      1
+#define VINPUT_CFG_ID_SERIAL    2
+#define VINPUT_CFG_ID_DEVIDS    3
+#define VINPUT_CFG_PROP_BITS    0x10
+#define VINPUT_CFG_EVBITS       0x11
+#define VINPUT_CFG_ABS_INFO     0x12
+u8   __cdecl vinput_cfg8(u8 select, u8 subsel, u16 off);
 
 int  __cdecl vserial_init(vdev_t *v, u16 arena_seg, u32 arena_bytes);
 int  __cdecl vserial_write(const void *src, u16 len);

@@ -46,21 +46,49 @@ u8 vdev_type_from_ids(u16 vendor, u16 device, u16 subsystem)
     if (vendor != VIRTIO_PCI_VENDOR)
         return 0;
 
-    /* transitional (and 1.0) devices: the type is in the subsystem ID */
+    /* The modern (virtio 1.0) PCI numbering puts the *virtio device type* in
+     * the PCI device ID: 0x1040 + type (input 0x1052 = 18, virtio-fs 0x105A
+     * = 26).  Its subsystem ID is 1af4:1100 on every one of them, which is
+     * not a type at all - and 0x1052 & 0xFF00 is 0x1000, so the legacy
+     * fallback below would read a virtio-input as a block device.  Hence
+     * this branch comes first. */
+    if (device >= VIRTIO_PCI_ID_MODERN_BASE && device <= VIRTIO_PCI_ID_MODERN_MAX) {
+        type = (u16)(device - VIRTIO_PCI_ID_MODERN_BASE);
+        switch (type) {
+        case VTYPE_NET:
+        case VTYPE_BLK:
+        case VTYPE_CONSOLE:
+        case VTYPE_RNG:
+        case VTYPE_BALLOON:
+        case VTYPE_SCSI:
+        case VTYPE_9P:
+        case VTYPE_INPUT:
+        case VTYPE_FS:
+            return (u8)type;
+        default:
+            return 0;
+        }
+    }
+
+    /* transitional: the type is in the subsystem ID */
     type = subsystem & 0x7F;
-    if (type >= VTYPE_NET && type <= 0x10)
+    if (type >= VTYPE_NET && type <= 0x40)
         return (u8)type;
 
-    /* non-transitional or an emulator that did not fill the subsystem ID:
-     * fall back to the legacy PCI device numbering */
+    /* an emulator that did not fill the subsystem ID in: fall back to the
+     * legacy PCI device numbering */
     if ((device & 0xFF00) == VIRTIO_PCI_ID_LEGACY_BASE)
         return legacy_id_to_type[device & 0x0F];
-    if (device >= VIRTIO_PCI_ID_MODERN_BASE && device <= VIRTIO_PCI_ID_MODERN_MAX)
-        return (u8)(device - VIRTIO_PCI_ID_MODERN_BASE);
 
     return 0;
 }
 
+/* The modern (virtio 1.0) transport is compiled in only for the drivers and
+ * tools that need it (-DWITH_MODERN).  It costs a few KB of code and a
+ * kilobyte of data, which a DOS driver's 64K segment cannot always spare -
+ * VBLK.SYS is already within 3 KB of the limit - and a device that is
+ * modern-only (virtio-input, virtio-fs) is never what the legacy drivers are
+ * looking for anyway. */
 void vdev_scan(void)
 {
     u8 bus, dev, fn;
@@ -93,15 +121,50 @@ void vdev_scan(void)
                     u8 t = vdev_type_from_ids(vendor, device, subsys);
                     vdev_t *v = &g_devs[g_ndevs];
 
-                    /* only transitional functions have the legacy I/O
-                     * window in BAR0; a modern-only function (0x1040+)
-                     * needs the 1.0 transport, which DOS has no way of
-                     * driving here */
+                    if (!t || t == VTYPE_BALLOON)
+                        continue;       /* not a device we drive (yet) */
+
+#ifdef WITH_MODERN
+                    if (device >= VIRTIO_PCI_ID_MODERN_BASE &&
+                        device <= VIRTIO_PCI_ID_MODERN_MAX) {
+                        /* modern only (virtio 1.0): no I/O BAR at all - the
+                         * device is reached through the four capability
+                         * windows, which live in a memory BAR above 1 MB and
+                         * are driven through the unreal-mode window in
+                         * dos/common/flat16.asm */
+                        u32 mbar = pci_cfg_read32(bus, dev, fn, 0x20);
+
+                        zero_bytes(v, (u16)sizeof(vdev_t));
+                        v->used = 1;
+                        v->modern = 1;
+                        v->type = t;
+                        v->bus = bus; v->dev = dev; v->fn = fn;
+                        v->irq = pci_cfg_read8(bus, dev, fn, 0x3C);
+                        v->irq_pin = pci_cfg_read8(bus, dev, fn, 0x3D);
+                        /* a memory BAR the firmware left unassigned has to
+                         * be placed before the capability walk can mean
+                         * anything.  (SeaBIOS places it; this is for the
+                         * BIOSes that do not.) */
+                        if (!(mbar & 1) && !(mbar & ~0xFUL)) {
+                            if (pci_assign_mem_bar(bus, dev, fn, 0x20,
+                                                   0xF0000000UL) && dbg_level) {
+                                dbg_puts("virtio1: assigned the memory BAR\n");
+                            }
+                        }
+                        if (vdev1_caps(v) < 0) {
+                            zero_bytes(v, (u16)sizeof(vdev_t));
+                            continue;
+                        }
+                        g_ndevs++;
+                        continue;
+                    }
+#endif /* WITH_MODERN */
+
+                    /* a transitional function: the legacy 0.9.5 window in
+                     * BAR0 */
                     if (device < VIRTIO_PCI_ID_LEGACY_BASE ||
                         device > VIRTIO_PCI_ID_LEGACY_MAX)
                         continue;
-                    if (!t || t == VTYPE_BALLOON)
-                        continue;       /* not a device we drive (yet) */
                     v->used = 1;
                     v->type = t;
                     v->bus = bus; v->dev = dev; v->fn = fn;
@@ -231,6 +294,8 @@ static const char *type_name(u8 t)
     case VTYPE_BALLOON: return "balloon";
     case VTYPE_CONSOLE: return "console";
     case VTYPE_9P:      return "9p";
+    case VTYPE_INPUT:   return "input";
+    case VTYPE_FS:      return "virtio-fs";
     default:            return "?";
     }
 }

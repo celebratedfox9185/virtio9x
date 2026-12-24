@@ -142,6 +142,61 @@ u32 pci_assign_io_bar(u8 bus, u8 dev, u8 fn, u8 bar, u16 want)
     return 0;
 }
 
+/* Find how large a memory BAR is (0 if it is not one).  Restores the
+ * original value, and takes the two slots a 64-bit BAR occupies. */
+u32 pci_mem_bar_size(u8 bus, u8 dev, u8 fn, u8 bar)
+{
+    u32 orig = pci_cfg_read32(bus, dev, fn, bar);
+    u32 orig_hi = 0;
+    u32 size;
+    u8  is64 = (u8)((orig & 0x6) == 0x4);
+
+    if (orig & 1)
+        return 0;                       /* an I/O BAR */
+    if (is64 && bar < 5)
+        orig_hi = pci_cfg_read32(bus, dev, fn, (u8)(bar + 4));
+    pci_cfg_write32(bus, dev, fn, bar, 0xFFFFFFFFUL);
+    if (is64 && bar < 5)
+        pci_cfg_write32(bus, dev, fn, (u8)(bar + 4), 0xFFFFFFFFUL);
+    size = pci_cfg_read32(bus, dev, fn, bar);
+    if (is64 && bar < 5)
+        size &= pci_cfg_read32(bus, dev, fn, (u8)(bar + 4));
+    pci_cfg_write32(bus, dev, fn, bar, orig);
+    if (is64 && bar < 5)
+        pci_cfg_write32(bus, dev, fn, (u8)(bar + 4), orig_hi);
+    size &= ~0xFUL;
+    if (!size)
+        return 0;
+    return (~size + 1) & 0xFFFFFFFFUL;
+}
+
+/* Assign a memory base to a BAR the firmware left at zero.  Only the low
+ * 32 bits are placed: every BAR this pack drives is well below 4 GB, and a
+ * 64-bit BAR with zero high half is exactly what the firmware would have
+ * left.  Returns the base written, or 0. */
+u32 pci_assign_mem_bar(u8 bus, u8 dev, u8 fn, u8 bar, u32 want)
+{
+    u32 size = pci_mem_bar_size(bus, dev, fn, bar);
+    u32 flags;
+    u32 base;
+
+    if (!size || size > 0x100000UL)
+        return 0;
+    flags = pci_cfg_read32(bus, dev, fn, bar) & 0xFUL;
+    if (bar < 5 && (flags & 0x4))
+        pci_cfg_write32(bus, dev, fn, (u8)(bar + 4), 0);
+    base = want & ~(size - 1UL);
+    /* walk down from the firmware-free end of the 32-bit space, where a
+     * device that nothing placed is very unlikely to collide */
+    while (base >= 0x00100000UL) {
+        pci_cfg_write32(bus, dev, fn, bar, base | flags);
+        if ((pci_cfg_read32(bus, dev, fn, bar) & ~0xFUL) == base)
+            return base;
+        base -= size;
+    }
+    return 0;
+}
+
 /* Enable memory and I/O space decoding plus bus mastering */
 void pci_enable(u8 bus, u8 dev, u8 fn)
 {

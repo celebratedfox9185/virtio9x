@@ -276,6 +276,10 @@ build_v9p() {
     $CC $CFLAGS -fo="$BUILD/v9p.obj" "$ROOT/dos/common/v9p.c"
     echo "  CC   dos/tools/v9ptest.c"
     $CC $CFLAGS -fo="$BUILD/v9ptest.obj" "$ROOT/dos/tools/v9ptest.c"
+    # this tool keeps the legacy-only build of the 9P client and the core: a
+    # 1024-entry legacy ring is 36K and it carries its own arena (the version
+    # that also knows the modern transport is VFATTEST.EXE, which takes its
+    # arena from DOS instead)
     echo "  LINK v9ptest.exe"
     wlink system dos name "$BUILD/v9ptest.exe" option map="$BUILD/v9ptest.map" \
         file "$BUILD/v9ptest.obj" file "$BUILD/v9p.obj" \
@@ -283,6 +287,127 @@ build_v9p() {
         file "$BUILD/vdev.obj" file "$BUILD/asm16.obj" \
         > "$BUILD/v9ptest.link.log" 2>&1 || { cat "$BUILD/v9ptest.link.log"; return 1; }
     ls -l "$BUILD/v9ptest.exe"
+}
+
+# The modern (virtio 1.0) transport, for the drivers and tools that drive a
+# modern-only device (virtio-input, virtio-fs).  vdev.c and v9p.c have to be
+# compiled *with* -DWITH_MODERN for this, which is why they are rebuilt here
+# rather than shared with the legacy drivers: it keeps those images small
+# (a DOS driver has 64K to live in) and it costs only a few seconds.
+build_modern_shared() {
+    echo "  CC   (mod) dos/common/vdev.c"
+    $CC $CFLAGS -DWITH_MODERN -fo="$BUILD/m_vdev.obj" "$ROOT/dos/common/vdev.c"
+    echo "  CC   (mod) dos/common/v9p.c"
+    $CC $CFLAGS -DWITH_MODERN -fo="$BUILD/m_v9p.obj" "$ROOT/dos/common/v9p.c"
+    echo "  CC   (mod) dos/common/virtio1.c"
+    $CC $CFLAGS $1 -fo="$BUILD/virtio1.obj" "$ROOT/dos/common/virtio1.c"
+    echo "  ASM  (mod) dos/common/flat16.asm"
+    nasm -f obj -o "$BUILD/flat16.obj" "$ROOT/dos/common/flat16.asm"
+}
+
+# VFATTEST.EXE - the host directory as a synthesised FAT16 volume: the 9P
+# client (v9p.c) under the VFS layer (vfs.c) under the FAT synthesis (vfat.c)
+build_vfattest() {
+    echo "  CC   dos/common/vfs.c"
+    $CC $CFLAGS -fo="$BUILD/vfs.obj" "$ROOT/dos/common/vfs.c"
+    echo "  CC   dos/common/vfat.c"
+    $CC $CFLAGS -fo="$BUILD/vfat.obj" "$ROOT/dos/common/vfat.c"
+    echo "  CC   dos/tools/vfattest.c"
+    $CC $CFLAGS -fo="$BUILD/vfattest.obj" "$ROOT/dos/tools/vfattest.c"
+    # this tool asks DOS for its queue arena instead of carrying one in
+    # DGROUP: a 1024-entry legacy ring is 36K, and the tool also holds the
+    # event-free index and the 9P buffers
+    echo "  CC   (res) dos/common/vq.c (no arena)"
+    $CC $CFLAGS -DVQ_ARENA_BYTES=0 -fo="$BUILD/vq_noarena.obj" \
+        "$ROOT/dos/common/vq.c"
+    build_modern_shared -DVQ1_ARENA_BYTES=0
+    echo "  LINK vfattest.exe"
+    wlink system dos option stack=16384 \
+        name "$BUILD/vfattest.exe" option map="$BUILD/vfattest.map" \
+        file "$BUILD/vfattest.obj" file "$BUILD/vfat.obj" file "$BUILD/vfs.obj" \
+        file "$BUILD/m_v9p.obj" file "$BUILD/vq_noarena.obj" \
+        file "$BUILD/util.obj" file "$BUILD/pci16.obj" file "$BUILD/m_vdev.obj" \
+        file "$BUILD/virtio1.obj" file "$BUILD/flat16.obj" \
+        file "$BUILD/asm16.obj" \
+        > "$BUILD/vfattest.link.log" 2>&1 || { cat "$BUILD/vfattest.link.log"; return 1; }
+    ls -l "$BUILD/vfattest.exe"
+}
+
+# VINPUT.EXE - the virtio-input test tool.  virtio-input is modern-only, so
+# this links the virtio 1.0 transport (dos/common/virtio1.c) and the
+# unreal-mode window (dos/common/flat16.asm) as well
+build_vinput() {
+    echo "  CC   dos/common/virtio1.c"
+    $CC $CFLAGS -fo="$BUILD/virtio1.obj" "$ROOT/dos/common/virtio1.c"
+    echo "  CC   dos/common/vinput.c"
+    $CC $CFLAGS -fo="$BUILD/vinput.obj" "$ROOT/dos/common/vinput.c"
+    echo "  CC   dos/tools/vinput.c"
+    $CC $CFLAGS -fo="$BUILD/vinputtst.obj" "$ROOT/dos/tools/vinput.c"
+    build_modern_shared
+    echo "  LINK vinput.exe"
+    wlink system dos name "$BUILD/vinput.exe" option map="$BUILD/vinput.map" \
+        file "$BUILD/vinputtst.obj" file "$BUILD/vinput.obj" \
+        file "$BUILD/virtio1.obj" file "$BUILD/vq.obj" \
+        file "$BUILD/util.obj" file "$BUILD/pci16.obj" file "$BUILD/m_vdev.obj" \
+        file "$BUILD/vblk.obj" file "$BUILD/vscsi.obj" file "$BUILD/vrng.obj" \
+        file "$BUILD/flat16.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/vinput.link.log" 2>&1 || { cat "$BUILD/vinput.link.log"; return 1; }
+    ls -l "$BUILD/vinput.exe"
+}
+
+# VMOUSE.EXE - the resident INT 33h mouse driver fed by virtio-input, plus
+# MOUSTEST.EXE, the program that calls the DOS mouse API.  Two things make
+# this build different from the other tools: the TSR has to be an .EXE that
+# keeps its whole block resident (every buffer it uses lives in its own data
+# segment), and the INT 33h call/entry stubs are assembly
+build_vmouse() {
+    echo "  CC   dos/input/vmouse_tsr.c"
+    $CC $CFLAGS -fo="$BUILD/vmouse_tsr.obj" "$ROOT/dos/input/vmouse_tsr.c"
+    echo "  ASM  dos/input/vmouse_int.asm"
+    nasm -f obj -o "$BUILD/vmouse_int.obj" "$ROOT/dos/input/vmouse_int.asm"
+    echo "  CC   dos/tools/mousetest.c"
+    $CC $CFLAGS -fo="$BUILD/mousetest.obj" "$ROOT/dos/tools/mousetest.c"
+    echo "  ASM  dos/tools/mouseint.asm"
+    nasm -f obj -o "$BUILD/mouseint.obj" "$ROOT/dos/tools/mouseint.asm"
+    # the TSR keeps its whole data segment resident, and vq.c's static arena
+    # is 36K of it; a virtio-input device is modern-only, so the legacy path
+    # (which that arena exists for) is never taken here - build vq.c without
+    # it and hand DOS 36K of memory back
+    echo "  CC   (res) dos/common/vq.c (no arena)"
+    $CC $CFLAGS -DVQ_ARENA_BYTES=0 -fo="$BUILD/vq_noarena.obj" \
+        "$ROOT/dos/common/vq.c"
+    build_modern_shared
+    echo "  LINK vmouse.exe"
+    wlink system dos name "$BUILD/vmouse.exe" option map="$BUILD/vmouse.map" \
+        file "$BUILD/vmouse_tsr.obj" file "$BUILD/vmouse_int.obj" \
+        file "$BUILD/vinput.obj" file "$BUILD/virtio1.obj" \
+        file "$BUILD/vq_noarena.obj" \
+        file "$BUILD/util.obj" file "$BUILD/pci16.obj" file "$BUILD/m_vdev.obj" \
+        file "$BUILD/flat16.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/vmouse.link.log" 2>&1 || { cat "$BUILD/vmouse.link.log"; return 1; }
+    ls -l "$BUILD/vmouse.exe"
+    echo "  LINK mousetest.exe"
+    wlink system dos name "$BUILD/mousetest.exe" option map="$BUILD/mousetest.map" \
+        file "$BUILD/mousetest.obj" file "$BUILD/mouseint.obj" \
+        file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/mousetest.link.log" 2>&1 || { cat "$BUILD/mousetest.link.log"; return 1; }
+    ls -l "$BUILD/mousetest.exe"
+}
+
+# FLATEST - the unreal-mode window above 1 MB (dos/common/flat16.asm): a
+# modern virtio device keeps its configuration windows in a memory BAR that
+# real mode cannot reach with a 16-bit offset
+build_flatest() {
+    echo "  CC   dos/tools/flatest.c"
+    $CC $CFLAGS -fo="$BUILD/flatest.obj" "$ROOT/dos/tools/flatest.c"
+    echo "  ASM  dos/common/flat16.asm"
+    nasm -f obj -o "$BUILD/flat16.obj" "$ROOT/dos/common/flat16.asm"
+    echo "  LINK flatest.exe"
+    wlink system dos name "$BUILD/flatest.exe" option map="$BUILD/flatest.map" \
+        file "$BUILD/flatest.obj" file "$BUILD/util.obj" \
+        file "$BUILD/flat16.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/flatest.link.log" 2>&1 || { cat "$BUILD/flatest.link.log"; return 1; }
+    ls -l "$BUILD/flatest.exe"
 }
 
 build_probe() {
@@ -355,11 +480,33 @@ v9p)
     build_common
     build_v9p
     ;;
+vfat)
+    build_common
+    build_v9p
+    build_vfattest
+    ;;
+flattest)
+    build_common
+    build_flatest
+    ;;
+input)
+    build_common
+    build_vinput
+    ;;
+vmouse)
+    build_common
+    build_vinput
+    build_vmouse
+    ;;
 all)
     build_common
     build_probe
     build_nettest
     build_v9p
+    build_vfattest
+    build_flatest
+    build_vinput
+    build_vmouse
     build_tools
     build_resident_objs
     build_driver vblk
