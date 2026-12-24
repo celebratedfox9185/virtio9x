@@ -64,6 +64,7 @@ u8 vdev_type_from_ids(u16 vendor, u16 device, u16 subsystem)
         case VTYPE_9P:
         case VTYPE_INPUT:
         case VTYPE_FS:
+        case VTYPE_GPU:
             return (u8)type;
         default:
             return 0;

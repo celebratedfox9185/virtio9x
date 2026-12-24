@@ -36,6 +36,9 @@
 #define VTYPE_BALLOON   5
 #define VTYPE_SCSI      8
 #define VTYPE_9P        9
+#define VTYPE_GPU       16         /* virtio-gpu:  0x1050 (and virtio-vga,
+                                    * which is the same function with a VGA
+                                    * compatibility window), modern only */
 #define VTYPE_INPUT     18         /* virtio-input: 0x1052, modern only */
 #define VTYPE_FS        26         /* virtio-fs:    0x105A, modern only */
 

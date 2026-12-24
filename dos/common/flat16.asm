@@ -371,4 +371,133 @@ _mm_wr32:
         pop     bp
         ret
 
+; ------------------------------------------------------------------------
+; Bulk copies at 32-bit linear addresses.
+;
+; The accessors above move one register's worth of data; a *framebuffer* is
+; megabytes, and (before virtio-gpu) nothing in the pack had to move a buffer
+; to or from memory above 1 MB.  Both of these do exactly that, and both work
+; on memory below 1 MB as well, so a caller that has one shadow buffer and
+; one window in conventional memory uses one function for both directions.
+;
+; The trick is the same window, used from two sides: DS *and* ES are loaded
+; with the flat data selector inside the window, so `rep movsd` addresses
+; both sides with a 32-bit index register and no segment arithmetic at all.
+; DS is restored before the window closes (a real-mode `pop ds` gives the
+; 64K-limited segment back; ES keeps its 4 GB limit, which is the point), and
+; interrupts are off for the duration because a real-mode IVT is not an IDT -
+; the caller's copy is a chunk of memory (64 KB for the pack's VBE window),
+; which is a few tens of microseconds, not a lost tick.
+;
+;   void flat_copy(unsigned long dst, unsigned long src, unsigned long len)
+;   void flat_fill(unsigned long dst, unsigned val, unsigned long len)
+; ------------------------------------------------------------------------
+global _flat_copy
+_flat_copy:
+        push    bp
+        mov     bp, sp
+        push    ds
+        push    es
+        push    ebx
+        push    esi
+        push    edi
+        pushf
+
+        ; the arguments are read *before* the window opens and with SS:
+        ; spelled out, because inside the window DS is the flat selector and
+        ; SS is not: in a .SYS, CS = DS = SS and a plain [bp+4] happens to
+        ; work (the accessors above rely on that), but this function is also
+        ; called from .EXE tools, where the stack is in DGROUP and DS is
+        ; about to become 0-based.  SS: is right in both.
+        mov     ecx, ss:[bp+12]
+        mov     esi, ss:[bp+8]
+        mov     edi, ss:[bp+4]
+        call    _flat_enter
+        mov     ax, 0x10
+        mov     es, ax
+        ; the base is subtracted while DS is still CS (that is where
+        ; _flat_base lives), *then* DS goes flat for the copy
+        mov     ebx, [_flat_base]
+        sub     esi, ebx
+        sub     edi, ebx
+        mov     ds, ax
+
+        ; dword moves when both sides are aligned (a VBE window and a
+        ; scanline both are), bytes otherwise: the difference is 4x on the
+        ; CPUs this code runs on, and it runs on every window move
+        mov     eax, esi
+        or      eax, edi
+        test    eax, 3
+        jnz     .fc_bytes
+        ; a32 is not decoration: a string instruction's *index* width follows
+        ; the address-size attribute, which in a 16-bit section is DI/SI - so a
+        ; plain `rep movsd` here would silently use only the low half of EDI
+        ; and write a megabyte of zeros over the interrupt vector table at
+        ; 0x0000 (FLATEST found that one).  The operand size (66h) makes it
+        ; dwords, the address size (67h) makes the index 32 bits.
+        mov     ebx, ecx
+        shr     ecx, 2
+        a32     rep movsd
+        mov     ecx, ebx
+        and     ecx, 3
+.fc_bytes:
+        a32     rep movsb
+
+        call    _flat_leave
+        popf
+        pop     edi
+        pop     esi
+        pop     ebx
+        pop     es
+        pop     ds                              ; a real-mode load, so DS goes
+                                                ; back to the caller's 64K
+                                                ; segment
+        pop     bp
+        ret
+
+global _flat_fill
+_flat_fill:
+        push    bp
+        mov     bp, sp
+        push    es
+        push    edi
+        push    ds                      ; _flat_enter sets DS := CS, and in a
+        pushf                           ; .EXE that is *not* the caller's data
+                                        ; segment: without this every access the
+                                        ; caller makes afterwards reads through
+                                        ; the code segment (the same reason the
+                                        ; accessors above push/pop DS)
+        mov     ecx, ss:[bp+10]
+        mov     edi, ss:[bp+4]
+        movzx   ebx, byte ss:[bp+8]     ; the byte, parked in EBX because
+                                        ; _flat_enter uses EAX for CR0 (a
+                                        ; value built in EAX before the call is
+                                        ; a value the window switch eats: the
+                                        ; first version filled the buffer with
+                                        ; the CR0 word instead)
+        call    _flat_enter
+        mov     dx, 0x10
+        mov     es, dx
+        sub     edi, [_flat_base]
+        mov     eax, ebx
+        mov     ebx, eax
+        shl     ebx, 8
+        or      eax, ebx
+        mov     ebx, eax
+        shl     ebx, 16
+        or      eax, ebx                        ; the byte, four times
+        mov     edx, ecx
+        shr     ecx, 2
+        a32     rep stosd                 ; 32-bit index, see the note in
+        mov     ecx, edx                  ; flat_copy above
+        and     ecx, 3
+        a32     rep stosb
+        call    _flat_leave
+        popf
+        pop     ds
+        pop     edi
+        pop     es
+        pop     bp
+        ret
+
 segment _TEXT ends

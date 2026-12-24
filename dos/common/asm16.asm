@@ -581,6 +581,146 @@ _i13_ext:
         ret
 
 ; ------------------------------------------------------------------------
+; unsigned e820_next_n(unsigned long *cont, void *buf, unsigned buflen)
+;
+;   The same call, with the buffer length the caller wants to advertise
+;   (24 is the modern size; some BIOSes and memory managers only know 20).
+;   Returns 0 when an entry was produced, 1 when the firmware set carry, 2
+;   when it answered with something other than 'SMAP' - the difference is
+;   what tells "there is no more memory" from "this firmware does not do
+;   E820 at all", and it is worth printing.
+; ------------------------------------------------------------------------
+global _e820_next_n
+_e820_next_n:
+        push    bp
+        mov     bp, sp
+        push    ds
+        push    es
+        push    ebx
+        push    ecx
+        push    edx
+        push    edi
+        push    esi
+        xor     edi, edi
+        mov     di, [bp+6]              ; the buffer (a near pointer)
+        xor     ebx, ebx
+        mov     bx, [bp+4]              ; the continuation value
+        mov     edx, 0x534D4150         ; 'SMAP'
+        movzx   ecx, word [bp+8]        ; how much room the caller has
+        mov     eax, 0xE820
+        push    ds
+        pop     es
+        int     15h
+        mov     [cs:_e8_ebx], ebx       ; the continuation the BIOS gave back
+        jnc     .e820n_clear
+        mov     eax, 1                  ; carry: end of list (or no E820)
+        jmp     .e820n_out
+.e820n_clear:
+        cmp     eax, 0x534D4150
+        je      .e820n_ok
+        mov     eax, 2                  ; answered, but not with 'SMAP'
+        jmp     .e820n_out
+.e820n_ok:
+        mov     si, [bp+4]
+        mov     ebx, [cs:_e8_ebx]
+        mov     [si], ebx
+        xor     eax, eax
+.e820n_out:
+        pop     esi
+        pop     edi
+        pop     edx
+        pop     ecx
+        pop     ebx
+        pop     es
+        pop     ds
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; unsigned e801(unsigned *kb_1_16, unsigned *kb_above_16)
+;
+;   INT 15h AX=E801h: the older memory map - two numbers instead of a list,
+;   and implemented by almost everything that has ever had a BIOS.  The answer
+;   is AX = KB between 1 and 16 MB, BX = KB above 16 MB, and some BIOSes
+;   (E881's convention) put the same pair in CX/DX.  0 on success, 1 when the
+;   call is not there at all.
+; ------------------------------------------------------------------------
+global _e801
+_e801:
+        push    bp
+        mov     bp, sp
+        push    es
+        push    ebx
+        push    ecx
+        push    edx
+        push    esi
+        push    edi
+        mov     ax, 0xE801
+        int     15h
+        jc      .e801_no
+        test    cx, cx                  ; CX/DX carry the answer too?
+        jnz     .e801_cxdx
+        test    dx, dx
+        jz      .e801_axbx
+.e801_cxdx:
+        mov     ax, cx
+        mov     bx, dx
+.e801_axbx:
+        mov     si, [bp+4]
+        movzx   ecx, ax
+        mov     [si], ecx
+        mov     si, [bp+6]
+        movzx   ecx, bx
+        mov     [si], ecx
+        xor     eax, eax
+        jmp     .e801_out
+.e801_no:
+        mov     eax, 1
+.e801_out:
+        pop     edi
+        pop     esi
+        pop     edx
+        pop     ecx
+        pop     ebx
+        pop     es
+        pop     bp
+        ret
+
+; ------------------------------------------------------------------------
+; unsigned e820_next(unsigned long *cont, void *buf)
+;
+;   One INT 15h AX=E820h call, which is how a DOS driver asks the firmware
+;   where RAM is.  `buf` is 24 bytes (base, length, type, attributes) inside
+;   *our own* data segment - DS is ours when this is called, from a .SYS or
+;   from a .EXE whose DS is DGROUP - and `*cont` carries the continuation
+;   value the BIOS wants to see on the next call; 0 means "that was the last
+;   entry".  Returns 0 when an entry was produced and 1 when there are no more
+;   (or the firmware does not implement the call at all, which is the case
+;   the caller has to treat as "I cannot find memory on my own").
+;
+;   EDX = 'SMAP' and EAX = E820h are both checked on the way out: a BIOS
+;   without the call is documented to leave them alone rather than fail, and
+;   believing a zeroed entry would hand out memory that belongs to somebody.
+; ------------------------------------------------------------------------
+global _e820_next
+_e820_next:
+        ; the ordinary entry point: the same call with the 24-byte entry, which
+        ; is what a modern BIOS expects.  The length is the only difference, so
+        ; it goes to e820_next_n rather than being a second copy of the body.
+        push    bp
+        mov     bp, sp
+        push    word 24                 ; buflen   (cdecl: right to left)
+        push    word [bp+6]             ; buf
+        push    word [bp+4]             ; cont
+        call    _e820_next_n
+        add     sp, 6                   ; the callee does not pop: it is cdecl
+        pop     bp
+        ret
+
+; the BIOS's continuation value, parked between the call and the write-back
+_e8_ebx:        dd 0
+
+; ------------------------------------------------------------------------
 ; void dos_int21(unsigned *frame)
 ;   frame: ax, bx, cx, dx, si, di, es, flags   (near pointer, our DS)
 ; DS is left alone on purpose: the frame and any string pointers passed to

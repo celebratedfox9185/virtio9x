@@ -45,6 +45,8 @@ extern u32  __cdecl mm_rd32(u32 phys);
 extern void __cdecl mm_wr8(u32 phys, u16 val);
 extern void __cdecl mm_wr16(u32 phys, u16 val);
 extern void __cdecl mm_wr32(u32 phys, u32 val);
+extern void __cdecl flat_fill(u32 dst, u16 val, u32 len);
+extern void __cdecl flat_copy(u32 dst, u32 src, u32 len);
 
 /* one place above 1 MB and one far above it: write, read back, compare */
 static int pattern(u32 at, u32 value)
@@ -121,6 +123,51 @@ int main(void)
     if (mm_rd8(0x00100005UL) != 0x5A || mm_rd16(0x00100010UL) != 0xBEEF ||
         mm_rd8(0x001FFFFDUL) != 0xF0)
         ok = 0;
+
+    /* 4. the bulk moves - flat_fill and flat_copy - which is how the display
+     *    driver (dos/gpu/vgpu_tsr.c) carries a framebuffer between the banked
+     *    window in conventional memory and the shadow above 1 MB.  One 256 KB
+     *    block filled, copied to another place above 1 MB, then copied down
+     *    into a conventional-memory buffer and back: the first and last dword
+     *    of each copy is checked, because an off-by-one in a `rep stosd` or
+     *    `rep movsd` count shows up at the tail and nowhere else. */
+    {
+        static u8 low[256];
+        u32 bad = 0;
+
+        flat_fill(0x00400000UL, 0xA5, 0x00040000UL);
+        flat_copy(0x00800000UL, 0x00400000UL, 0x00040000UL);
+        if (mm_rd32(0x00400000UL) != 0xA5A5A5A5UL || mm_rd32(0x0043FFFCUL) != 0xA5A5A5A5UL)
+            bad++;
+        if (mm_rd32(0x00800000UL) != 0xA5A5A5A5UL || mm_rd32(0x0083FFFCUL) != 0xA5A5A5A5UL)
+            bad++;
+        /* an odd length and an odd start: bytes, not dwords */
+        flat_fill(0x00400001UL, 0x33, 3);
+        if (mm_rd8(0x00400001UL) != 0x33 || mm_rd8(0x00400003UL) != 0x33 ||
+            mm_rd8(0x00400004UL) != 0xA5)
+            bad++;
+        /* conventional memory <-> above 1 MB, both directions */
+        {
+            /* the near buffer's linear address is segment*16 + its offset */
+            u32 src = ((u32)my_ds << 4) + (u32)(u16)(u32)low;
+            u16 k;
+
+            for (k = 0; k < (u16)sizeof(low); k++)
+                low[k] = 0x5A;
+            flat_copy(0x00800000UL, src, sizeof(low));      /* low -> high */
+            if (mm_rd32(0x00800000UL) != 0x5A5A5A5AUL)
+                bad++;
+            flat_fill(0x00800000UL, 0x77, sizeof(low));
+            flat_copy(src, 0x00800000UL, sizeof(low));      /* high -> low */
+            if (low[0] != 0x77 || low[sizeof(low) - 1] != 0x77)
+                bad++;
+        }
+        dbg_puts("FLATEST: bulk fill/copy mismatches=");
+        dbg_dec(bad);
+        dbg_nl();
+        if (bad)
+            ok = 0;
+    }
 
     dbg_puts("FLATRESULT ok=");
     dbg_dec((u32)ok);

@@ -443,6 +443,60 @@ build_vmouse() {
 # FLATEST - the unreal-mode window above 1 MB (dos/common/flat16.asm): a
 # modern virtio device keeps its configuration windows in a memory BAR that
 # real mode cannot reach with a 16-bit offset
+# VGPU.EXE - virtio-gpu as a DOS VBE display driver: a resident INT 10h
+# provider (dos/gpu/vgpu_tsr.c) over the virtio-gpu core (dos/common/vgpu.c).
+# The device is modern-only, so the virtio 1.0 transport and the unreal-mode
+# window come along - and so do flat_copy/flat_fill, which move a framebuffer
+# between the banked window in conventional memory and the shadow above 1 MB.
+build_vgpu() {
+    echo "  CC   dos/common/vgpu.c"
+    $CC $CFLAGS -fo="$BUILD/vgpu.obj" "$ROOT/dos/common/vgpu.c"
+    echo "  CC   dos/gpu/vgpu_tsr.c"
+    $CC $CFLAGS -fo="$BUILD/vgpu_tsr.obj" "$ROOT/dos/gpu/vgpu_tsr.c"
+    echo "  ASM  dos/gpu/vgpu_int.asm"
+    nasm -f obj -o "$BUILD/vgpu_int.obj" "$ROOT/dos/gpu/vgpu_int.asm"
+    echo "  CC   (res) dos/common/vq.c (no arena)"
+    $CC $CFLAGS -DVQ_ARENA_BYTES=0 -fo="$BUILD/vq_noarena.obj" \
+        "$ROOT/dos/common/vq.c"
+    build_modern_shared
+    echo "  LINK vgpu.exe"
+    wlink system dos option stack=4096 \
+        name "$BUILD/vgpu.exe" option map="$BUILD/vgpu.map" \
+        file "$BUILD/vgpu_tsr.obj" file "$BUILD/vgpu.obj" \
+        file "$BUILD/vgpu_int.obj" file "$BUILD/virtio1.obj" \
+        file "$BUILD/vq_noarena.obj" \
+        file "$BUILD/util.obj" file "$BUILD/pci16.obj" file "$BUILD/m_vdev.obj" \
+        file "$BUILD/flat16.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/vgpu.link.log" 2>&1 || { cat "$BUILD/vgpu.link.log"; return 1; }
+    ls -l "$BUILD/vgpu.exe"
+    echo "  LINK vgputest.exe"
+    echo "  CC   dos/tools/vgputest.c"
+    $CC $CFLAGS -fo="$BUILD/vgputest.obj" "$ROOT/dos/tools/vgputest.c"
+    echo "  ASM  dos/tools/vbeint.asm"
+    nasm -f obj -o "$BUILD/vbeint.obj" "$ROOT/dos/tools/vbeint.asm"
+    wlink system dos option stack=8192 \
+        name "$BUILD/vgputest.exe" option map="$BUILD/vgputest.map" \
+        file "$BUILD/vgputest.obj" file "$BUILD/vbeint.obj" \
+        file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        file "$BUILD/flat16.obj" \
+        > "$BUILD/vgputest.link.log" 2>&1 || { cat "$BUILD/vgputest.link.log"; return 1; }
+    ls -l "$BUILD/vgputest.exe"
+}
+
+# E820TEST - the firmware's own memory map, which is where the display
+# driver's framebuffer comes from (dos/gpu/vgpu_tsr.c trades "no room above
+# 1 MB" for a diagnostic; this tool is the other half of that trade)
+build_e820test() {
+    echo "  CC   dos/tools/e820test.c"
+    $CC $CFLAGS -fo="$BUILD/e820test.obj" "$ROOT/dos/tools/e820test.c"
+    echo "  LINK e820test.exe"
+    wlink system dos name "$BUILD/e820test.exe" option map="$BUILD/e820test.map" \
+        file "$BUILD/e820test.obj" file "$BUILD/util.obj" \
+        file "$BUILD/asm16.obj" \
+        > "$BUILD/e820test.link.log" 2>&1 || { cat "$BUILD/e820test.link.log"; return 1; }
+    ls -l "$BUILD/e820test.exe"
+}
+
 build_flatest() {
     echo "  CC   dos/tools/flatest.c"
     $CC $CFLAGS -fo="$BUILD/flatest.obj" "$ROOT/dos/tools/flatest.c"
@@ -540,6 +594,14 @@ flattest)
     build_common
     build_flatest
     ;;
+e820)
+    build_common
+    build_e820test
+    ;;
+vgpu)
+    build_common
+    build_vgpu
+    ;;
 input)
     build_common
     build_vinput
@@ -556,6 +618,8 @@ all)
     build_v9p
     build_vfattest
     build_flatest
+    build_vgpu
+    build_e820test
     build_vinput
     build_vmouse
     build_tools
@@ -566,6 +630,6 @@ all)
     build_vserial
     ;;
 *)
-    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test|nettest]"; exit 2;;
+    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test|nettest|vgpu]"; exit 2;;
 esac
 echo "=== done ==="
