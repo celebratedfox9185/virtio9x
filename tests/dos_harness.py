@@ -13,13 +13,26 @@ test run needs no display and no keyboard.
 
 Available QEMU roles for the virtio devices:
 
-    blk[=path]     virtio-blk-pci   (default path: build/blk0.img)
-    scsi[=path]    virtio-scsi-pci + one scsi-hd 0:0:0
-    rng            virtio-rng-pci
+    blk[=path]         virtio-blk-pci   (default path: build/blk0.img)
+    scsi[=path]        virtio-scsi-pci + one scsi-hd 0:0:0
+    rng                virtio-rng-pci
+    serial[=sock]      virtio-serial-pci + one virtconsole
+    9p=DIR             virtio-9p-pci on a host directory (-virtfs)
+    virtiofs[=DIR]     vhost-user-fs-pci + virtiofsd serving DIR
+    input[=what]       virtio-input (mouse, tablet or keyboard; modern only)
+
+A test of the `input` role needs events, and a headless guest cannot produce
+any, so they are injected from the host with --inject-input - sent as soon as
+the guest's driver says it is listening (--inject-marker).
 
 Example:
     tests/dos_harness.py --role blk --role scsi --role rng \\
         --file build/vprobe.exe --run vprobe.exe --timeout 120
+
+    tests/dos_harness.py --role input=mouse \\
+        --file build/vinput.exe --run VINPUT.EXE \\
+        --inject-input rel:x=5 --inject-input rel:y=-3 \\
+        --inject-input btn:left=1 --inject-input btn:left=0
 """
 import argparse
 import os
@@ -103,6 +116,16 @@ def build_floppy(out, files, config=None, autoexec=None, from_fd=None):
         mtool("mcopy", "-i", out, "-o", apath, "::/AUTOEXEC.BAT")
 
     for host, dosname in files:
+        # An 8.3 name is what a DOS batch file can actually call: a longer one
+        # is stored as an LFN with a mangled short name (MOUSET~1.EXE), and
+        # unless the guest's LFN support is on, `MOUSTEST.EXE` in AUTOEXEC then
+        # fails with "Bad command or filename".  Say so here rather than
+        # leaving a test to wonder why the program never ran.
+        base, _, ext = dosname.partition(".")
+        if len(base) > 8 or len(ext) > 3:
+            print("[harness] warning: %s is not an 8.3 name; the guest will "
+                  "see it as a mangled short name (pass host.dos:NAME.EXT to "
+                  "pin it)" % dosname)
         mtool("mcopy", "-i", out, "-o", host, "::/" + dosname)
     return out
 
@@ -170,7 +193,10 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
            "-serial", "file:" + serial_log,
            "-boot", "a",
            "-fda", floppy]
-    if args.qmp or args.hotplug_blk or args.hotplug_scsi or args.hotplug_net:
+    if (args.qmp or args.hotplug_blk or args.hotplug_scsi or args.hotplug_net
+            or args.inject_input):
+        # --inject-input needs QMP too: that is how the events reach the
+        # device, and a run without a QMP socket would silently inject nothing
         if os.path.exists(args.qmp or "/tmp/qmp.sock"):
             os.unlink(args.qmp or "/tmp/qmp.sock")
         cmd += ["-qmp", "unix:" + (args.qmp or "/tmp/qmp.sock") + ",server,nowait"]
@@ -235,10 +261,166 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             os.makedirs(share, exist_ok=True)
             cmd += ["-virtfs",
                     "local,path=%s,mount_tag=host0,security_model=none" % share]
+        elif name == "input":
+            # virtio-input is modern-only (no legacy I/O BAR at all: QEMU's
+            # virtio-mouse-pci has disable-legacy=on), so the DOS driver needs
+            # the virtio 1.0 transport.  `mouse` is the relative device (what
+            # a DOS mouse driver wants), `tablet` the absolute one.
+            what = path or "mouse"
+            dev = {"mouse": "virtio-mouse-pci",
+                   "tablet": "virtio-tablet-pci",
+                   "keyboard": "virtio-keyboard-pci"}.get(what)
+            if not dev:
+                raise SystemExit("input role: mouse, tablet or keyboard")
+            cmd += ["-device", dev]
+        elif name == "virtiofs":
+            # virtio-fs: a host directory served by virtiofsd over vhost-user.
+            # Two QEMU pieces: the vhost-user socket, and the device with the
+            # tag the guest attaches to.  virtio-fs is modern-only as well.
+            share = path or "/tmp/v9xshare"
+            os.makedirs(share, exist_ok=True)
+            sock = os.path.join(BUILD, "vhostfs.sock")
+            if os.path.exists(sock):
+                os.unlink(sock)
+            cmd += ["-chardev", "socket,id=vfs0,path=%s" % sock,
+                    "-device", "vhost-user-fs-pci,chardev=vfs0,tag=hostfs"]
+            start_virtiofsd(sock, share)
         elif name:
             raise SystemExit("unknown role " + name)
     cmd += args.extra
     return cmd
+
+
+VIRTIOFSD = os.environ.get("VIRTIOFSD",
+                        os.path.expanduser("~/tools/virtiofsd/virtiofsd"))
+
+
+def start_virtiofsd(sockpath, sharedir):
+    """Start virtiofsd for the `virtiofs` role, and wait for its socket.
+
+    virtio-fs is a vhost-user device: QEMU does not serve the share itself, a
+    separate virtiofsd process does, over a Unix socket.  virtiofsd creates
+    the socket and the guest's FUSE traffic goes to it; QEMU is the *client*
+    side of that socket, so the daemon has to be listening before QEMU starts.
+
+    The daemon needs the FUSE device (/dev/fuse) and the share directory; if
+    either is missing the guest simply sees a device that never answers, so
+    the harness says so here rather than letting the test look mysterious.
+    """
+    exe = VIRTIOFSD if os.path.exists(VIRTIOFSD) else shutil.which("virtiofsd")
+    if not exe:
+        print("[harness] virtiofsd not found (set VIRTIOFSD or install it): "
+              "the virtio-fs role will not work")
+        return None
+    if not os.path.exists("/dev/fuse"):
+        print("[harness] /dev/fuse is missing: virtiofsd cannot serve a share")
+        return None
+    if os.path.exists(sockpath):
+        os.unlink(sockpath)
+    proc = subprocess.Popen([exe, "--socket-path=" + sockpath,
+                             "--shared-dir=" + sharedir,
+                             "--sandbox", "none",
+                             "--cache", "never"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True)
+    for _ in range(100):
+        if os.path.exists(sockpath):
+            print("[harness] virtiofsd serving %s on %s" % (sharedir, sockpath))
+            return proc
+        if proc.poll() is not None:
+            err = (proc.stderr.read() or "").strip().splitlines()
+            print("[harness] virtiofsd exited: %s" % (err[-1] if err else "?"))
+            return None
+        time.sleep(0.1)
+    print("[harness] virtiofsd did not create %s" % sockpath)
+    return proc
+
+
+def inject_input(sockpath, specs, quiet=False):
+    """Push input events into the guest over QMP (the `input` role).
+
+    virtio-input is the one device a headless test cannot drive by itself: no
+    DOS program can move the host's mouse.  So the events a real mouse would
+    produce are injected here, the device hands them to the driver through its
+    event queue, and the driver's COM1 log is the evidence.  The mini-language
+    is one event per --inject-input, the same one tests/win9x_deploy.py uses:
+
+        rel:x=5   rel:y=-3     relative motion (a virtio-mouse)
+        abs:x=800 abs:y=600    an absolute position (a virtio-tablet)
+        btn:left=1 btn:left=0  a button press / release
+        key:a=1   key:enter=0  a key press / release (QEMU qcodes)
+
+    A SYN is not needed: the device adds EV_SYN for each report itself.
+    """
+    evs = []
+    for spec in specs:
+        kind, _, val = spec.partition(":")
+        name, _, num = val.partition("=")
+        down = "true" if num == "1" else "false"
+        if kind == "abs":
+            evs.append('{"type":"abs","data":{"axis":"%s","value":%d}}'
+                       % (name, int(num)))
+        elif kind == "rel":
+            evs.append('{"type":"rel","data":{"axis":"%s","value":%d}}'
+                       % (name, int(num)))
+        elif kind == "btn":
+            evs.append('{"type":"btn","data":{"down":%s,"button":"%s"}}'
+                       % (down, name))
+        elif kind == "key":
+            evs.append('{"type":"key","data":{"down":%s,"key":'
+                       '{"type":"qcode","data":"%s"}}}' % (down, name))
+        else:
+            print("[harness] inject-input: cannot read %r" % spec)
+            return
+    try:
+        out = qmp_cmd(sockpath,
+                      '{"execute":"input-send-event","arguments":{"events":[%s]}}'
+                      % ",".join(evs))
+    except OSError as e:
+        print("[harness] inject-input: QMP %s: %s" % (sockpath, e))
+        return
+    if not quiet:
+        print("[harness] injected %s -> %s" % (specs, out))
+
+
+def inject_input_after(sockpath, serial_log, marker, specs, timeout=90.0,
+                       stagger=0.4, quiet=False):
+    """Wait for the guest to say it is listening, then inject the events.
+
+    Timing a virtio-input test by wall clock is fragile: the events have to
+    arrive *after* the driver posted its buffer, or the device drops them (a
+    buffer is posted once the driver is up, and the guest's own boot time
+    varies).  So the driver prints a marker line right after posting (VINPUT.EXE
+    prints "VINPUT: polling"), this thread waits for it in the COM1 log, and
+    only then pushes the events one by one.  The timeout keeps a guest that
+    never gets there from hanging the whole run.
+    """
+    import threading
+
+    def run():
+        deadline = time.time() + timeout
+        seen = False
+        while time.time() < deadline:
+            if os.path.exists(serial_log):
+                try:
+                    with open(serial_log, "r", errors="replace") as f:
+                        if marker in f.read():
+                            seen = True
+                            break
+                except OSError:
+                    pass
+            time.sleep(0.2)
+        if not seen:
+            print("[harness] %r never appeared: injecting anyway" % marker)
+        else:
+            time.sleep(0.3)
+        for spec in specs:
+            inject_input(sockpath, [spec], quiet)
+            time.sleep(stagger)
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
 
 
 def serial_peer(sockpath, timeout, quiet=False):
@@ -417,6 +599,17 @@ def main():
                          "the guest's writes reach QEMU at all)")
     ap.add_argument("--serial-peer", action="store_true",
                     help="answer the guest's VIRTCON$ writes (role serial)")
+    ap.add_argument("--inject-input", action="append", default=[],
+                    metavar="SPEC",
+                    help="with role input: inject one input event (rel:x=5, "
+                         "abs:x=800, btn:left=1, key:a=0); repeatable, sent "
+                         "in order once the guest says it is polling")
+    ap.add_argument("--inject-marker", default="VINPUT: polling",
+                    help="the COM1 line that says the guest is listening")
+    ap.add_argument("--inject-timeout", type=float, default=60.0,
+                    help="how long to wait for --inject-marker (seconds)")
+    ap.add_argument("--inject-stagger", type=float, default=0.4,
+                    help="seconds between injected events")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
     args.extra = [x for e in args.extra for x in e.split()]
@@ -465,6 +658,13 @@ def main():
                     args.quiet)
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)
+    if args.inject_input:
+        # virtio-input: the events come from the host, sent as soon as the
+        # guest's driver says it has a buffer posted (see inject_input_after)
+        inject_input_after(args.qmp or "/tmp/qmp.sock", args.serial,
+                           args.inject_marker, args.inject_input,
+                           args.inject_timeout, args.inject_stagger,
+                           args.quiet)
     if args.hotplug_net:
         cmd += ["-netdev", "user,id=n0"]
     if args.hotplug_net:

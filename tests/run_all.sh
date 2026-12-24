@@ -131,6 +131,69 @@ t_pkt() {
     expect pkt "PKTRESULT info=1 mac=1 send=1 rx=1"
 }
 
+t_vfat() {
+    # the host directory as a synthesised FAT16 volume: v9p (9P2000.L) under
+    # vfs (the directory interface) under vfat (the FAT synthesis).  The tool
+    # reads the *synthesised* sectors back - the boot sector DOS would mount,
+    # the FAT chains, the directory with its long names - and then reads a
+    # file's data through the same path, so a green run here means the block
+    # driver has nothing left to prove but the drive letter.
+    rm -rf "$BUILD/share9p"
+    mkdir -p "$BUILD/share9p/sub/deeper"
+    printf 'hello from the host 9p share\r\n' > "$BUILD/share9p/hello.txt"
+    printf 'second file\r\n' > "$BUILD/share9p/two.txt"
+    printf 'plain name\r\n' > "$BUILD/share9p/README.TXT"
+    printf 'nested\r\n' > "$BUILD/share9p/sub/inner.txt"
+    printf 'third level\r\n' > "$BUILD/share9p/sub/deeper/third.txt"
+    run vfat --role "9p=$BUILD/share9p" \
+        --file "$BUILD/vfattest.exe" --run VFATTEST.EXE
+    expect vfat "VFATTEST: backend 9P2000.L" "volume 16405 sectors" \
+                "boot bytes/sector 512 sectors/cluster 4 reserved 1 FATs 2" \
+                "root: LFN \"hello.txt\" as HELLO.TXT type 20 size 30 clu" \
+                "root: LFN \"sub\" as SUB type 10 size 4096 clu" \
+                "data of README.TXT" "plain name" \
+                "VFATRESULT mount=1 build=1 bpb=1 fat=1 dir=1 data=1 lfn=1" \
+                "VFATTEST: done"
+}
+
+t_input() {
+    # virtio-input: the one device a headless test cannot drive itself, so the
+    # events a real mouse would produce are injected over QMP once the guest
+    # says it is listening.  VINPUT.EXE prints what the event queue delivered,
+    # decoded.
+    run input --role input=mouse \
+        --file "$BUILD/vinput.exe" --run VINPUT.EXE \
+        --inject-input rel:x=5 --inject-input rel:y=-3 \
+        --inject-input btn:left=1 --inject-input btn:left=0 \
+        --inject-marker "VINPUT: polling" --inject-timeout 40
+    expect input "VINPUT: virtio-input at" "(modern transport)" \
+                 "QEMU Virtio Mouse" "rel=1" \
+                 "EV_REL X value=5" "EV_REL Y value=-3" \
+                 "EV_KEY BTN_LEFT value=1" "EV_SYN SYN_REPORT" \
+                 "VINPUTRESULT dev=1 name=1 rel=1 abs=0" "VINPUT: done"
+}
+
+t_mouse() {
+    # the INT 33h mouse driver: VMOUSE.EXE installs itself resident, and
+    # MOUSTEST.EXE then drives the DOS mouse API the way an application does -
+    # position, mickeys and button presses, all of them coming out of the
+    # virtio-input event queue
+    run mouse --role input=mouse \
+        --file "$BUILD/vmouse.exe" \
+        --file "$BUILD/mousetest.exe:MOUSTEST.EXE" \
+        --file "$BUILD/serout.exe" \
+        --autoexec "@$ROOT/tests/e2e_input.txt" \
+        --inject-input rel:x=5 --inject-input rel:y=-3 \
+        --inject-input btn:left=1 --inject-input btn:left=0 \
+        --inject-marker "MOUSTEST: polling" --inject-timeout 40
+    expect mouse "VMOUSE: installed" "MOUSTEST: driver AX=FFFF buttons=3" \
+                 "MOUSTEST: moved to 105,100" "MOUSTEST: mickeys 5,0" \
+                 "MOUSTEST: moved to 105,97" "MOUSTEST: mickeys 0,-3" \
+                 "MOUSTEST: pressed button 0" "MOUSTEST: released button 0" \
+                 "MOUSERESULT driver=1 range=1 moved=1 moved_x=1 moved_y=1 " \
+                 "press=1 release=1 mickeys=1\n" "E2E-DONE"
+}
+
 t_v9p() {
     # virtio-9p: a host directory behind QEMU's -virtfs; V9PTEST attaches it,
     # lists the root and reads hello.txt through the 9P2000.L client
@@ -161,7 +224,7 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
 # serial is not in the default list yet: the driver comes up and
 # writes, but nothing is verified end to end (STATUS.md)
-wanted="${*:-probe blk scsi rng i13 vnet pkt v9p}"
+wanted="${*:-probe blk scsi rng i13 vnet pkt v9p vfat input mouse}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

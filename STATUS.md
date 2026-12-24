@@ -7,6 +7,117 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-24: virtio-input for DOS, and a host directory as a synthesised FAT16 volume
+
+Two devices that had no DOS driver at all, and the two pieces of core they both
+needed.  Per-driver write-ups: `docs/dos-mouse.md` and `docs/dos-9p.md`; the
+status table in `README.md` is updated.
+
+### The two pieces of core
+
+* **`dos/common/flat16.asm` - reaching memory above 1 MB from 16-bit real
+  mode.**  virtio-input and virtio-fs are *modern-only*: QEMU reports
+  `disable-legacy=on` for both, so their configuration windows live in a memory
+  BAR (0xFE000000 in the rig) that a real-mode 16-bit offset cannot address.
+  The file is the classic unreal-mode window (protected mode without a far
+  jump, a flat ES, back to real mode with the 4 GB limit cached), and the one
+  thing that is *measured* rather than assumed is what a segment base is worth
+  afterwards: `flat_init()` reads a dword of its own code through the window and
+  picks between the descriptor's base (0) and the real-mode selector value
+  (0x10 << 4).  On QEMU `-M pc` it is **0**, and `FLATEST.EXE` proves it against
+  the BIOS data area (`FLATRESULT ok=1 phys=1 rw=1`, in the suite as `flat`).
+  A V86 task (EMM386, a DPMI host) cannot make the switch at all, and the code
+  detects that from `EFLAGS.VM` and refuses instead of crashing.
+* **`dos/common/virtio1.c` - the virtio 1.0 transport.**  Capability walk,
+  `VIRTIO_F_VERSION_1` + `FEATURES_OK`, three ring addresses per queue, a queue
+  size the driver writes back, the notify multiplier and the ISR byte.  It is
+  compiled in per build (`-DWITH_MODERN`, `build_modern_shared` in
+  `tools/build_dos.sh`) because **VBLK.SYS is within 1.4 KB of the 64K ceiling**
+  and the legacy drivers have no use for it.
+
+### virtio-input (DOS) - done
+
+`VMOUSE.EXE` is a resident **INT 33h** mouse driver fed by the device's event
+queue, and `VINPUT.EXE` is the front end's own tool.  Verified in the suite:
+
+    tests/run_all.sh input   -> VINPUTRESULT dev=1 name=1 rel=1 abs=0 events=8
+    tests/run_all.sh mouse   -> MOUSERESULT driver=1 range=1 moved=1
+                                        moved_x=1 moved_y=1 press=1 release=1
+                                        mickeys=1
+
+The events come from the host (QMP), sent only once the guest says it is
+listening, because the device drops an event that arrives with no buffer
+posted - which is what "no events arrived" in the 9x test actually was.
+
+**Two facts about the device, read out of QEMU's source because guessing them
+was wrong:** the device pops **one queue element per event** (a mouse report is
+two events, so a single posted buffer loses the whole report - the
+`virtio_input_queue_full` trace), and `EV_BITS` is answered **per event type
+through `subsel`**, with the answer's length saying whether that class exists.
+The absolute-axis range is selector **0x12**, not 2 (2 is the serial string).
+
+**Four bugs, all from the same root: a resident `.EXE` is not a `.SYS`.**  A DOS
+driver is one segment (CS = DS = ES); VMOUSE.EXE has two, and INT 33h is entered
+with a stranger's DS.  (1) DS must be switched to the C data segment - with
+DS = CS the handler wrote mouse state at the wrong offsets.  (2) The register
+block must be in DGROUP *with* a `group` declaration: without it nasm resolves
+`[_m_r_ax]` inside its own segment while the C compiler resolves the same symbol
+as a DGROUP offset, and every INT 33h call answered 0 while the driver's log
+said it had just stored 0xFFFF.  (3) The handler's private stack must be in the
+data segment: `mov sp, _m_stack_top` is an immediate, so SS = CS put the stack
+in the middle of the *code* segment, and the poll path's MMIO accesses (whose
+GDT lives in that segment) overwrote the code being executed - an "Invalid
+Opcode" a second after the first mouse event arrived.  (4) The entry stub saved
+the caller's SS:SP *before* checking its re-entry depth, so a nested INT 33h
+destroyed the outer call's saved stack pointer.
+
+### virtio-9p + FAT synthesis - the sectors are verified, the drive letter is next
+
+Three layers, in the suite as `tests/run_all.sh vfat`:
+
+    VFATRESULT mount=1 build=1 bpb=1 fat=1 dir=1 data=1 lfn=1
+
+* **9P2000.L** (`dos/common/v9p.c`) gained `Tgetattr`, multi-component walks and
+  the 64-bit readdir cookie.  All three were needed and each was wrong first:
+  the stat payload starts 7 bytes into the reply (every file read as zero bytes
+  long until that was right); QEMU's virtfs refuses **a walk in place and a walk
+  from an open fid** (`EINVAL`), so a path is one `Twalk` from an unopened root
+  fid and fids come from a pool; and the readdir offset is an **opaque 64-bit
+  cookie** (passing only its low half makes the last entry of every directory
+  repeat forever).
+* **`dos/common/vfs.c`** is the "host directory" interface with one back end per
+  protocol: 9P today, FUSE/virtio-fs as the second entry.  For virtio-fs the
+  harness role, the `virtiofsd` startup, the modern transport and the interface
+  are all in place - the FUSE client itself is not written, and
+  `docs/dos-9p.md` §2 says exactly what it owes.
+* **`dos/common/vfat.c`** synthesises a **FAT16** volume: boot record, two FATs,
+  a 512-entry root directory with VFAT long names, and a data area.  The volume
+  claims **4085 clusters (about 8 MB)** even when the share holds one file,
+  because DOS determines the FAT type from the cluster count and anything under
+  4085 is read as FAT12.  Clusters are assigned in index order, so a share that
+  does not change gets the same layout on every boot.  Read-only: writes are
+  refused with "write protected" rather than pretended.
+
+**What is deliberately still open** (each with the reason, not just a to-do):
+the block driver that hands this volume to DOS's FAT driver and gets the drive
+letter (`V9PFAT.SYS` - `dos/blk/vblk_drv.c` is the template and nothing in the
+synthesis changes); the FUSE back end; the read-write step with the
+`.metadata` records of `docs/ROADMAP.md`; cursor drawing and INT 1Ch polling in
+the mouse driver; and the same two-line fix on the 9x input side.
+
+### Test suite and rig
+
+`tests/run_all.sh` now has **eleven** tests (`probe blk scsi rng i13 vnet pkt
+v9p vfat input mouse` plus `flat` for the window measurement): the new ones are
+`vfat` (the synthesis, read back sector by sector), `input` (the device with the
+host injecting events) and `mouse` (the INT 33h driver with a program using the
+API).  The harness gained `--role input=mouse|tablet|keyboard`, `--role
+virtiofs=DIR` (which starts `virtiofsd` itself) and `--inject-input`, which
+sends the events **after the guest's own marker line appears** rather than on a
+wall clock - an event that arrives before a buffer is posted is dropped by the
+device, and a timed injection made that a coin flip.
+
+
 ## Verified working
 
 * **VPROBE** against QEMU (FreeDOS floppy boot, headless, COM1 output):
