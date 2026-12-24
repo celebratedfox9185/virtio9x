@@ -215,7 +215,7 @@ t_mouse() {
                  "MOUSTEST: moved to 105,97" "MOUSTEST: mickeys 0,-3" \
                  "MOUSTEST: pressed button 0" "MOUSTEST: released button 0" \
                  "MOUSERESULT driver=1 range=1 moved=1 moved_x=1 moved_y=1 " \
-                 "press=1 release=1 mickeys=1\n" "E2E-DONE"
+                 "press=1 release=1 mickeys=1" "E2E-DONE"
 }
 
 t_v9p() {
