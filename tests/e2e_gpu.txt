@@ -1,0 +1,14 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+REM the virtio-gpu display driver: a resident VBE provider on INT 10h.  SYNC=0
+REM (the default) means "present when asked", which is what the tool below
+REM does; the tick-driven present is a separate configuration and a separate
+REM test (tests/run_all.sh gpu-sync).
+VGPU.EXE
+ECHO VGPU-EXIT %ERRORLEVEL%
+REM and a program that uses the VBE interface the way an application does:
+REM controller info, mode list, mode set, drawing through the banked window
+VGPUTEST.EXE
+REM ECHO goes to the console, which a headless run cannot read: the
+REM end-of-test marker has to go through our own UART code
+SEROUT.EXE E2E-DONE

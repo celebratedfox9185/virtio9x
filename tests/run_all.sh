@@ -58,8 +58,9 @@ run() {   # run <name> <harness args...>
 # ---------------------------------------------------------------- tests ----
 t_probe() {
     run probe --role blk --role scsi --role rng \
-        --file "$BUILD/vprobe.exe" --run VPROBE.EXE
-    expect probe "RESULT blk=1 scsi=1 rng=1"
+        --file "$BUILD/vprobe.exe" --file "$BUILD/serout.exe" \
+        --run $'VPROBE.EXE\nSEROUT.EXE E2E-DONE'
+    expect probe "RESULT blk=1 scsi=1 rng=1" "E2E-DONE"
 }
 
 t_blk() {
@@ -119,8 +120,81 @@ t_serial() {
                   "VSERESULT tx=1 rx=1" "E2E-DONE"
 }
 
+t_e820() {
+    # the firmware's memory map, which is where the display driver's
+    # framebuffer comes from.  The interesting part is what this rig answers:
+    # E820 sets the carry on its first call for both entry sizes and E801 is
+    # the one that works - so a driver that only knows E820 finds nothing here.
+    run e820 --file "$BUILD/e820test.exe" --file "$BUILD/serout.exe" \
+        --run $'E820TEST.EXE\nSEROUT.EXE E2E-DONE'
+    expect e820 "E820RESULT method=3" "E801" "best=" "E820TEST: done" \
+                "E2E-DONE"
+}
+
+t_gpu() {
+    # virtio-gpu as a DOS display driver, end to end: VGPU.EXE is a resident
+    # VBE provider on INT 10h, VGPUTEST.EXE is an ordinary VBE program that
+    # sets a mode and draws eight colour bars through the *banked window*.
+    # The guest cannot see the display, so the proof is two-sided: the tool
+    # reads its own pixels back out of the shadow memory above 1 MB (the last
+    # thing the device was told about), and the harness's screenshot of the
+    # scanout is compared with the colours the guest says it drew
+    # (tests/gpu_pixels.py).
+    run gpu --role gpu \
+        --file "$BUILD/vgpu.exe" --file "$BUILD/vgputest.exe" \
+        --file "$BUILD/serout.exe" \
+        --autoexec "@$ROOT/tests/e2e_gpu.txt" \
+        --qmp /tmp/qmp-gpu.sock --screendump "$BUILD/gpu.png"
+    expect gpu "VGPU: virtio-gpu modern transport" \
+               "VGPU: pixel format 2" \
+               "VGPU: memory map: E801" \
+               "VGPU: framebuffer at" \
+               "VGPU: installed" \
+               "VGPUTEST: OEM string \"virtio9x VBE 3.0\"" \
+               "VGPUTEST: mode 0140 640x480x32" \
+               "VGPUTEST: shadow readback 8/8 bars correct" \
+               "GPURESULT vbe=1 modes=5 info=1 set=1 draw=1 present=1 " \
+               "shadow=1 dev=1" "E2E-DONE"
+    if python3 "$ROOT/tests/gpu_pixels.py" "$BUILD/gpu.png" \
+            "$(log_of gpu)" > "$BUILD/ci-gpu.pixels" 2>&1; then
+        echo "  PASS   gpu (host screenshot)"; pass=$((pass + 1))
+    else
+        echo "  FAIL   gpu (host screenshot)"
+        sed 's/^/  | /' "$BUILD/ci-gpu.pixels"
+        fail=$((fail + 1)); failed_names="$failed_names gpu-pixels"
+    fi
+}
+
+t_gpu_sync() {
+    # the same driver presenting from its timer tick (SYNC=3): VGPUTEST TICK
+    # draws and calls nothing that presents, so the picture can only appear
+    # because the driver noticed the dirty window on its own
+    run gpu_sync --role gpu \
+        --file "$BUILD/vgpu.exe" --file "$BUILD/vgputest.exe" \
+        --file "$BUILD/serout.exe" \
+        --autoexec "@$ROOT/tests/e2e_gpu_sync.txt" \
+        --qmp /tmp/qmp-gpu.sock --screendump "$BUILD/gpu_sync.png"
+    expect gpu_sync "VGPUTEST: TICK: drawing only" \
+                    "VGPUTEST: shadow readback 8/8 bars correct" \
+                    "GPURESULT vbe=1 modes=5 info=1 set=1 draw=1 present=1 " \
+                    "shadow=1 dev=1" "E2E-DONE"
+    if python3 "$ROOT/tests/gpu_pixels.py" "$BUILD/gpu_sync.png" \
+            "$(log_of gpu_sync)" > "$BUILD/ci-gpu_sync.pixels" 2>&1; then
+        echo "  PASS   gpu_sync (host screenshot)"; pass=$((pass + 1))
+    else
+        echo "  FAIL   gpu_sync (host screenshot)"
+        sed 's/^/  | /' "$BUILD/ci-gpu_sync.pixels"
+        fail=$((fail + 1)); failed_names="$failed_names gpu_sync-pixels"
+    fi
+}
+
 t_vnet() {
-    run vnet --hotplug-net --file "$BUILD/vnettest.exe" --run VNETTEST.EXE
+    # VNETTEST installs the packet driver and *stays resident*, so nothing after
+    # it in AUTOEXEC ever runs: the run ends on the test's own result line
+    # instead of on a SEROUT marker (--done-marker), and the whole timeout is
+    # not waited out.
+    run vnet --hotplug-net --file "$BUILD/vnettest.exe" --run VNETTEST.EXE \
+        --done-marker "NETRESULT"
     expect vnet "NETRESULT tx=1 rx=1"
 }
 
@@ -159,14 +233,15 @@ t_vfat() {
     printf 'nested\r\n' > "$BUILD/share9p/sub/inner.txt"
     printf 'third level\r\n' > "$BUILD/share9p/sub/deeper/third.txt"
     run vfat --role "9p=$BUILD/share9p" \
-        --file "$BUILD/vfattest.exe" --run VFATTEST.EXE
+        --file "$BUILD/vfattest.exe" --file "$BUILD/serout.exe" \
+        --run $'VFATTEST.EXE\nSEROUT.EXE E2E-DONE'
     expect vfat "VFATTEST: backend 9P2000.L" "volume 16405 sectors" \
                 "boot bytes/sector 512 sectors/cluster 4 reserved 1 FATs 2" \
                 "root: LFN \"hello.txt\" as HELLO.TXT type 20 size 30 clu" \
                 "root: LFN \"sub\" as SUB type 10 size 4096 clu" \
                 "data of README.TXT" "plain name" \
                 "VFATRESULT mount=1 build=1 bpb=1 fat=1 dir=1 data=1 lfn=1" \
-                "VFATTEST: done"
+                "VFATTEST: done" "E2E-DONE"
 }
 
 t_9pfat() {
@@ -199,7 +274,8 @@ t_input() {
     # says it is listening.  VINPUT.EXE prints what the event queue delivered,
     # decoded.
     run input --role input=mouse \
-        --file "$BUILD/vinput.exe" --run VINPUT.EXE \
+        --file "$BUILD/vinput.exe" --file "$BUILD/serout.exe" \
+        --run $'VINPUT.EXE\nSEROUT.EXE E2E-DONE' \
         --inject-input rel:x=5 --inject-input rel:y=-3 \
         --inject-input btn:left=1 --inject-input btn:left=0 \
         --inject-marker "VINPUT: polling" --inject-timeout 40
@@ -207,7 +283,8 @@ t_input() {
                  "QEMU Virtio Mouse" "rel=1" \
                  "EV_REL X value=5" "EV_REL Y value=-3" \
                  "EV_KEY BTN_LEFT value=1" "EV_SYN SYN_REPORT" \
-                 "VINPUTRESULT dev=1 name=1 rel=1 abs=0" "VINPUT: done"
+                 "VINPUTRESULT dev=1 name=1 rel=1 abs=0" "VINPUT: done" \
+                 "E2E-DONE"
 }
 
 t_mouse() {
@@ -239,11 +316,13 @@ t_v9p() {
     printf 'hello from the host 9p share\r\n' > "$BUILD/share9p/hello.txt"
     printf 'second file\r\n' > "$BUILD/share9p/two.txt"
     run v9p --role "9p=$BUILD/share9p" \
-        --file "$BUILD/v9ptest.exe" --run V9PTEST.EXE
+        --file "$BUILD/v9ptest.exe" --file "$BUILD/serout.exe" \
+        --run $'V9PTEST.EXE\nSEROUT.EXE E2E-DONE'
     expect v9p "V9PTEST: virtio-9p (9P2000.L) from DOS" "Rversion msize" \
                "9P2000.L" "hello.txt" "two.txt" \
                "V9PDATA hello from the host 9p share" \
-               "V9PRESULT attach=1 list=4 read=1" "V9PTEST: done"
+               "V9PRESULT attach=1 list=4 read=1" "V9PTEST: done" \
+               "E2E-DONE"
 }
 
 # ---------------------------------------------------------------- main ----
@@ -261,7 +340,7 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
 # serial is not in the default list yet: the driver comes up and
 # writes, but nothing is verified end to end (STATUS.md)
-wanted="${*:-probe blk scsi rng i13 vnet pkt v9p flat vfat 9pfat input mouse}"
+wanted="${*:-probe blk scsi rng i13 vnet pkt v9p flat vfat 9pfat input mouse e820 gpu gpu_sync}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

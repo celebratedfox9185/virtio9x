@@ -23,6 +23,13 @@ Every rule here exists because it caught a real bug (or would have):
     SCSIPORT services by *name* from `SCSIPORT.SYS`.  A decorated entry symbol
     cannot be named in a wlink directive at all ('@' opens a response file),
     and a decorated import name is never resolved.
+  * A hook that takes over a *hardware* interrupt tail-jumps the frame it was
+    entered with to the previous handler; it must not `pushf` + `call far` it
+    as a subroutine.  On FreeDOS the timer vector is the kernel's own IRQ
+    entry, which is written to be entered by the hardware (it switches to a
+    stack of its own and returns to the interrupted code itself), so a call
+    into it never comes back on the frame the caller expects - the guest took
+    a #DB it could not dispatch and reset.
 
 Exit code 1 if any rule fires.
 """
@@ -193,6 +200,18 @@ if "lfs" not in attrs:
     problems.append("BASE-IMAGE-LFS: images/win98se-base.img.xz must be a "
                     "git-lfs path (.gitattributes): it is 700 MB of FAT, and "
                     "a raw blob would live in every clone forever")
+
+# --- rule 16: a saved interrupt vector is tail-jumped, never called ------
+# `call far [cs:_up_target]` in dos/net/vnet_hdr.asm is *not* this: that is the
+# packet driver upcalling its client, which by contract ends in a RETF.  What
+# this rule is about is a saved *interrupt vector* (a name with `old` in it),
+# which - for a hardware interrupt on FreeDOS - is not a returnable subroutine.
+for rel in files("dos") + files("win9x"):
+    if not rel.endswith(".asm"):
+        continue
+    for i, line in enumerate(read(rel), 1):
+        if re.search(r"^\s*call\s+far\s+\[cs:_\w*old", line):
+            fail("IRQ-CHAIN-CALL", rel, i, line)
 
 for w in warnings:
     print("warning: " + w)

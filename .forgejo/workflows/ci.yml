@@ -4,9 +4,12 @@
 #
 #   dos-tests   build the DOS drivers and tools, then boot FreeDOS in QEMU and
 #               check what the drivers really did: probe, blk, scsi, rng, i13,
-#               vnet, pkt, v9p, flat, vfat, 9pfat, input, mouse (input needs
-#               only QEMU's own virtio-input device, with the events coming
-#               from the host over QMP)
+#               vnet, pkt, v9p, flat, vfat, 9pfat, input, mouse, e820, gpu,
+#               gpu_sync (input needs only QEMU's own virtio-input device, with
+#               the events coming from the host over QMP; the two gpu tests
+#               take a screendump and compare it with the colour bars the guest
+#               says it drew, which needs no display and no extra package -
+#               tests/gpu_pixels.py reads the PPM a screendump is by itself)
 #   sast        static analysis: project pitfall rules, cppcheck, shellcheck,
 #               python syntax, secret scan
 #   win9x-build compile-only for the 32-bit side (the .MPD link needs the

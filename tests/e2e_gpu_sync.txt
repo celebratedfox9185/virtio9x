@@ -1,0 +1,12 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+REM the same driver, this time presenting from its own timer tick: a program
+REM that has never heard of the driver's private 4FF0 call (i.e. every real
+REM VBE program) only has VBE's own calls - and VBE has no present, so a
+REM driver that does not present on its own is a driver whose picture never
+REM appears.  SYNC=3 = every third timer tick (~165 ms).
+VGPU.EXE SYNC=3
+ECHO VGPU-EXIT %ERRORLEVEL%
+REM VGPUTEST TICK draws the bars and presents *nothing*: no 4F07, no 4FF0
+VGPUTEST.EXE TICK
+SEROUT.EXE E2E-DONE

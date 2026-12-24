@@ -271,6 +271,21 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             cmd += ["-fsdev",
                     "local,id=fs1,path=%s,security_model=none" % share,
                     "-device", "virtio-9p-pci-non-transitional,fsdev=fs1,mount_tag=host0"]
+        elif name == "gpu":
+            # virtio-gpu, and the choice of *which* function is the point:
+            # `vga` (the default) is virtio-vga - the same control queue with
+            # a VGA compatibility window and a video BIOS of its own, so this
+            # one device is both the console DOS boots on and the display the
+            # driver takes over.  With `-vga none` it is also the machine's
+            # only display, which is what makes the QMP screenshot show
+            # exactly what our driver put on the scanout (there is no second
+            # console to pick).  `pci` is the plain virtio-gpu-pci function,
+            # for when the guest is expected to have no VGA at all.
+            what = path or "vga"
+            if what == "pci":
+                cmd += ["-device", "virtio-gpu-pci,id=g0"]
+            else:
+                cmd += ["-vga", "none", "-device", "virtio-vga,id=g0"]
         elif name == "input":
             # virtio-input is modern-only (no legacy I/O BAR at all: QEMU's
             # virtio-mouse-pci has disable-legacy=on), so the DOS driver needs
@@ -575,10 +590,17 @@ def main():
                     help="hostfile[:dosname] to put on the first virtio disk")
     ap.add_argument("--config")
     ap.add_argument("--autoexec")
-    ap.add_argument("--run", help="command line for AUTOEXEC.BAT (if no --autoexec)")
+    ap.add_argument("--run", help="command line(s) for AUTOEXEC.BAT (if no "
+                                   "--autoexec); several commands may be given, "
+                                   "one per line")
     ap.add_argument("--echo", action="append", default=[],
                     help="extra ECHO lines for AUTOEXEC.BAT")
     ap.add_argument("--timeout", type=int, default=90)
+    ap.add_argument("--done-marker", default="DONE",
+                    help="the COM1 text that means the run is over (a test "
+                         "whose program installs itself and stays resident "
+                         "never returns to AUTOEXEC, so its last log line is "
+                         "its own: pass something like 'NETRESULT')")
     ap.add_argument("--mem", type=int, default=32)
     ap.add_argument("--cpu", default="pentium")
     ap.add_argument("--machine", default="pc")
@@ -643,7 +665,12 @@ def main():
         for e in args.echo:
             lines.append("ECHO " + e)
         if args.run:
-            lines.append(args.run)
+            # A run may be several commands, one per line: a test that wants the
+            # harness to stop the moment the guest is finished puts
+            # `SEROUT.EXE E2E-DONE` last, because a "DONE" line on COM1 is what
+            # ends a run early - without it every --run test sits out its whole
+            # --timeout (the guest's own screen output cannot be read headless).
+            lines.extend(str(args.run).replace("\r\n", "\n").split("\n"))
             lines.append("ECHO TEST-EXIT-CODE %ERRORLEVEL%")
         lines.append("ECHO DONE")
         autoexec = "\n".join(lines) + "\n"
@@ -714,7 +741,7 @@ def main():
         if os.path.exists(args.serial):
             with open(args.serial, "r", errors="replace") as f:
                 text = f.read()
-            if "DONE" in text:
+            if args.done_marker and args.done_marker in text:
                 break
     if args.qmp:
         try:
