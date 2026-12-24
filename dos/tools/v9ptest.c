@@ -132,7 +132,7 @@ int main(void)
             u16 nl, dlen;
             int cnt;
 
-            cnt = v9p_readdir(1, off, dirbuf, (u32)sizeof(dirbuf),
+            cnt = v9p_readdir(1, off, 0, dirbuf, (u32)sizeof(dirbuf),
                               (u16)sizeof(dirbuf));
             if (cnt <= 0)
                 break;

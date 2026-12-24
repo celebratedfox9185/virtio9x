@@ -40,6 +40,8 @@
 #define P9_RATTACH  105
 #define P9_TWALK    110
 #define P9_RWALK    111
+#define P9_TGETATTR 24
+#define P9_RGETATTR 25
 #define P9_TLOPEN   12
 #define P9_RLOPEN   13
 #define P9_TREAD    116
@@ -53,6 +55,7 @@
 
 static vdev_t *p9dev;
 static u8      p9_ready;
+static u8      p9_modern;           /* the device has no legacy window */
 static u16     p9_msize = V9P_MSIZE;
 static u16     p9_tag = 1;
 static u16     p9_replen;
@@ -128,8 +131,15 @@ static int p9_rpc(u8 type, u16 blen)
     b[1].addr = OWN_PHYS(repbuf);
     b[1].len = V9P_BUF;
     b[1].writable = 1;
-    if (vq_submit(p9dev, &p9dev->q[0], b, 2, &used) < 0)
+#ifdef WITH_MODERN
+    if (p9_modern) {
+        if (vq1_submit(p9dev, &p9dev->q[0], b, 2, &used) < 0)
+            return -1;
+    } else
+#endif
+    if (vq_submit(p9dev, &p9dev->q[0], b, 2, &used) < 0) {
         return -1;
+    }
     if (used < 7 || used > V9P_BUF) {
         dbg_puts(V9P_NAME "reply length ");
         dbg_dec(used);
@@ -137,6 +147,16 @@ static int p9_rpc(u8 type, u16 blen)
         return -2;
     }
     p9_replen = (u16)used;
+    if (repbuf[4] == 7) {
+        /* Rlerror: the interesting part is the errno, and it is worth
+         * logging it rather than just saying "unexpected reply" */
+        dbg_puts(V9P_NAME "Rlerror errno ");
+        dbg_dec(get32(repbuf + 7));
+        dbg_puts(" for request ");
+        dbg_dec(type);
+        dbg_nl();
+        return -5;
+    }
     if (repbuf[4] != (u8)(type + 1)) {
         dbg_puts(V9P_NAME "unexpected reply type ");
         dbg_dec(repbuf[4]);
@@ -179,25 +199,53 @@ int __cdecl v9p_init(vdev_t *v)
 
     if (!v)
         return -1;
-    if (vdev_setup(v, 0) < 0) {
-        dbg_puts(V9P_NAME "transport setup failed\n");
-        return -1;
-    }
-    if (vq_setup(v, 0, &v->q[0]) < 0) {
-        dbg_puts(V9P_NAME "queue setup failed\n");
-        return -1;
+#ifdef WITH_MODERN
+    if (v->modern) {
+        /* a modern-only virtio-9p function (0x1049, no legacy I/O BAR): the
+         * same protocol, reached through the 1.0 transport */
+        if (vdev1_setup(v, 0) < 0) {
+            dbg_puts(V9P_NAME "modern transport setup failed\n");
+            return -1;
+        }
+        if (vq1_setup(v, 0, &v->q[0]) < 0) {
+            dbg_puts(V9P_NAME "queue setup failed\n");
+            return -1;
+        }
+        p9_modern = 1;
+        vdev1_ready(v);
+    } else
+#endif
+    {
+        if (vdev_setup(v, 0) < 0) {
+            dbg_puts(V9P_NAME "transport setup failed\n");
+            return -1;
+        }
+        if (vq_setup(v, 0, &v->q[0]) < 0) {
+            dbg_puts(V9P_NAME "queue setup failed\n");
+            return -1;
+        }
+        vdev_ready(v);
     }
     v->num_queues = 1;
-    vdev_ready(v);
 
     /* virtio_9p_config: u16 tag_len, then the tag (a selection of what the
-     * host was given as mount_tag) */
-    len = (u16)(io_inb((u16)(v->iobase + VQ_CONFIG + 0)) |
-                (io_inb((u16)(v->iobase + VQ_CONFIG + 1)) << 8));
+     * host was given as mount_tag).  The device-specific configuration block
+     * is the same either way; only the way in differs. */
+#ifdef WITH_MODERN
+    len = p9_modern ? vdev1_cfg_read16(v, 0) :
+#endif
+        (u16)(io_inb((u16)(v->iobase + VQ_CONFIG + 0)) |
+              (io_inb((u16)(v->iobase + VQ_CONFIG + 1)) << 8));
     if (len > 38)
         len = 38;
     for (i = 0; i < len; i++)
+#ifdef WITH_MODERN
+        p9_mount[i] = (char)(p9_modern
+                             ? vdev1_cfg_read8(v, (u32)(2 + i))
+                             : io_inb((u16)(v->iobase + VQ_CONFIG + 2 + i)));
+#else
         p9_mount[i] = (char)io_inb((u16)(v->iobase + VQ_CONFIG + 2 + i));
+#endif
     p9_mount[len] = 0;
 
     p9dev = v;
@@ -343,7 +391,14 @@ int __cdecl v9p_read(u32 fid, u32 off, void *dst, u32 count, u16 max)
 /* Treaddir(fid, offset, count): the dirents are
  * qid[13] offset[8] type[1] name[s] back to back after the count[4].
  * Returns the number of bytes in `dst` (the raw dirent block), or -1. */
-int __cdecl v9p_readdir(u32 fid, u32 off, void *dst, u32 count, u16 max)
+/* The readdir offset is an *opaque 64-bit cookie*, not a byte count: QEMU's
+ * virtfs hands back a value whose high half is very much in use (the values in
+ * a 6-entry directory are like 0x0FFCE669E20F097A), and the cookie it gave for
+ * an entry has to come back verbatim for the next readdir to continue there.
+ * Passing only the low 32 bits - which is what this did first - made the last
+ * entry of every directory repeat forever. */
+int __cdecl v9p_readdir(u32 fid, u32 off_lo, u32 off_hi, void *dst, u32 count,
+                        u16 max)
 {
     u16 n = 0;
     u32 got;
@@ -351,7 +406,7 @@ int __cdecl v9p_readdir(u32 fid, u32 off, void *dst, u32 count, u16 max)
     if (count > max)
         count = max;
     n += put32(reqbuf + 7 + n, fid);
-    n += put64(reqbuf + 7 + n, off, 0);
+    n += put64(reqbuf + 7 + n, off_lo, off_hi);
     n += put32(reqbuf + 7 + n, count);
     if (p9_rpc(P9_TREADDIR, n) < 0)
         return -1;
@@ -366,6 +421,13 @@ int __cdecl v9p_readdir(u32 fid, u32 off, void *dst, u32 count, u16 max)
     return (int)got;
 }
 
+/* did the device report a modern transport?  (the tools' logs and the
+ * backend name in vfs.c use this) */
+int __cdecl v9p_is_modern(void)
+{
+    return p9_modern;
+}
+
 int __cdecl v9p_clunk(u32 fid)
 {
     u16 n = 0;
@@ -376,6 +438,102 @@ int __cdecl v9p_clunk(u32 fid)
     if (repbuf[4] != P9_RCLUNK) {
         p9_show_error(P9_RCLUNK);
         return -2;
+    }
+    return 0;
+}
+
+/* Tgetattr(fid, request_mask): what a read-only "host folder as a drive"
+ * needs about each entry - the mode (is it a directory?), the size and the
+ * modification time.  The 9P2000.L stat structure is fixed-layout, so the
+ * fields are read at their documented offsets rather than through a struct
+ * (no packing rule can then move them).  Returns 0 and fills what was asked
+ * for, or -1. */
+int __cdecl v9p_getattr(u32 fid, u32 *mode, u32 *size, u32 *mtime)
+{
+    u16 n = 0;
+    u32 mask = 0x000007FFUL;            /* P9_STATS_BASIC */
+
+    n += put32(reqbuf + 7 + n, fid);
+    n += put64(reqbuf + 7 + n, mask, 0);
+    if (p9_rpc(P9_TGETATTR, n) < 0)
+        return -1;
+    if (repbuf[4] != P9_RGETATTR) {
+        p9_show_error(P9_RGETATTR);
+        return -2;
+    }
+    /* the 7 bytes of header (size, type, tag) sit in front of the payload, so
+     * every offset below is relative to +7 - getting that wrong is what made
+     * every file come out zero bytes long */
+    if (mode)
+        *mode = get32(repbuf + 7 + 21);     /* st_mode */
+    if (size)
+        *size = get32(repbuf + 7 + 49);     /* st_size, the low half */
+    if (mtime)
+        *mtime = get32(repbuf + 7 + 89);    /* st_mtime_sec */
+    return 0;
+}
+
+/* Twalk a whole path in one message.
+ *
+ * 9P2000 allows up to 16 name elements in a single Twalk, which is both
+ * fewer round trips and the only way that works against QEMU's virtfs: a
+ * walk in place (newfid == fid) and a walk from an *open* fid are both
+ * refused with EINVAL there, so the way to address "a/b/c" is a fresh fid
+ * walked from an unopened root fid in one go.  The components are the slashes
+ * of `path`; the empty components and "." are dropped. */
+int __cdecl v9p_walkpath(u32 fid, u32 newfid, const char *path)
+{
+    const char *p = path;
+    u16 n = 0, nw = 0;
+    u16 comp_start[16];
+    u16 comp_len[16];
+
+    while (*p && nw < 16) {
+        const char *s = p;
+
+        while (*p && *p != '/')
+            p++;
+        if (p > s) {
+            comp_start[nw] = (u16)(s - path);
+            comp_len[nw] = (u16)(p - s);
+            if (!(comp_len[nw] == 1 && s[0] == '.'))
+                nw++;
+        }
+        if (*p)
+            p++;
+    }
+
+    n += put32(reqbuf + 7 + n, fid);
+    n += put32(reqbuf + 7 + n, newfid);
+    n += put16(reqbuf + 7 + n, nw);
+    {
+        u16 i;
+
+        for (i = 0; i < nw; i++) {
+            u16 j;
+
+            n += put16(reqbuf + 7 + n, comp_len[i]);
+            for (j = 0; j < comp_len[i]; j++)
+                reqbuf[7 + n + j] = (u8)path[comp_start[i] + j];
+            n = (u16)(n + comp_len[i]);
+        }
+    }
+    if (nw == 0) {
+        /* a clone: no names, so the fid has to be copied by the device */
+    }
+    if (p9_rpc(P9_TWALK, n) < 0)
+        return -1;
+    if (repbuf[4] != P9_RWALK) {
+        p9_show_error(P9_RWALK);
+        return -2;
+    }
+    if (get16(repbuf + 7) != nw) {
+        dbg_puts(V9P_NAME "Rwalk returned ");
+        dbg_dec(get16(repbuf + 7));
+        dbg_puts(" qids (wanted ");
+        dbg_dec(nw);
+        dbg_puts(")\n");
+        return -3;
     }
     return 0;
 }
@@ -395,4 +553,9 @@ u16 __cdecl v9p_dirent(const u8 *p, const u8 **name, u16 *name_len)
 u32 __cdecl v9p_dirent_offset(const u8 *p)
 {
     return get32(p + 13);               /* low half of the 8-byte offset */
+}
+
+u32 __cdecl v9p_dirent_offset_hi(const u8 *p)
+{
+    return get32(p + 17);               /* and the high half, which matters */
 }
