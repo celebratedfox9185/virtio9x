@@ -29,7 +29,14 @@
 
 [Version]
 Signature="$CHICAGO$"
-Class=SCSI
+; Class=SCSIAdapter, not Class=SCSI.  9x's class key for a SCSI miniport is
+; REGSTR_KEY_SCSI_CLASS = "SCSIAdapter" (the 98 DDK's INC_WIN98_REGSTR.H), and
+; every storage INF Microsoft shipped on the 98 SE CD declares exactly that
+; (drivers/storage/advansys/asc3550.inf, .../compaq/oemsetup.inf, ...).  That
+; class is the one IOS looks at; "SCSI" is the NT name.  Offer the wrong one
+; and the node is written somewhere nothing reads - which is what the first
+; release of this INF did, and what tools/check_pitfalls.py now fails on.
+Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Virtio9x%
 DriverVer=12/22/2026,0.1.0.0

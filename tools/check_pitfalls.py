@@ -31,6 +31,12 @@ Every rule here exists because it caught a real bug (or would have):
     into it never comes back on the frame the caller expects - the guest took
     a #DB it could not dispatch and reset.
 
+  * A 9x storage INF declares the class 9x actually has: `SCSIAdapter`
+    (REGSTR_KEY_SCSI_CLASS in the DDK), not the NT name `SCSI`.  The rig's
+    node writer had this right long before the shipped INF did, which is how
+    a release can install nothing at all and look like "the driver never
+    loaded".
+
 Exit code 1 if any rule fires.
 """
 import os
@@ -334,6 +340,37 @@ for rel in files("dos") + files("win9x"):
     for i, line in enumerate(read(rel), 1):
         if re.search(r"^\s*call\s+far\s+\[cs:_\w*old", line):
             fail("IRQ-CHAIN-CALL", rel, i, line)
+
+# --- rule 19: a 9x storage INF declares the class 9x has ----------------
+# The class 9x resolves a SCSI port driver under is `SCSIAdapter` - the DDK
+# says so itself (REGSTR_KEY_SCSI_CLASS in INC_WIN98_REGSTR.H) and every
+# storage INF Microsoft shipped on the 98 SE CD declares it (advansys/asc3550,
+# qlogic/ql400, tekram/trm390, compaq/oemsetup, ...).  `SCSI` is the NT name,
+# and an INF that offers it puts the device node in a class 9x has no handler
+# for: the install does nothing, or the installer goes looking for a class
+# installer that does not exist and faults.  Not hypothetical - the first
+# release shipped Class=SCSI in both storage INFs while the rig's own node
+# writer (tests/win9x_deploy.py, CLASS = "SCSIAdapter") already had it right.
+for rel in ("win9x/scsi/vscsi9x.inf", "win9x/blk/vblk9x.inf"):
+    for i, line in enumerate(read(rel), 1):
+        m = re.match(r"\s*Class\s*=\s*(\S+)", line, re.I)
+        if m and m.group(1).strip().lower() != "scsiadapter":
+            fail("INF-SCSI-CLASS", rel, i,
+                 "Class=%s - 9x's SCSI class is SCSIAdapter" % m.group(1))
+
+# --- rule 19b: ... and it names the port driver the way 9x does ----------
+# A 9x storage node is two values: DevLoader=*IOS (IOS is the loader) and
+# PortDriver=<the .MPD> (the file IOS loads - AdvanSys writes `PortDriver`,
+# Compaq's setup disk writes `PortDriver`, so does ours).  A missing pair
+# installs a file nothing ever loads, which is exactly what "the driver is
+# there but IOS never starts it" looks like on the guest.
+for rel in ("win9x/scsi/vscsi9x.inf", "win9x/blk/vblk9x.inf"):
+    text = "\n".join(read(rel))
+    if not re.search(r"DevLoader\s*,\s*,\s*\*IOS", text, re.I):
+        fail("INF-DEVLOADER", rel, 0, "no `DevLoader,,*IOS` value")
+    if not re.search(r"PortDriver\s*,\s*,\s*\S+\.MPD", text, re.I):
+        fail("INF-PORTDRIVER", rel, 0,
+             "no `PortDriver,,<file>.MPD` value")
 
 for w in warnings:
     print("warning: " + w)

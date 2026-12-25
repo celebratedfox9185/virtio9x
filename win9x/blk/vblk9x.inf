@@ -10,7 +10,9 @@
 
 [Version]
 Signature="$CHICAGO$"
-Class=SCSI
+; Class=SCSIAdapter, not Class=SCSI - see the long note in vscsi9x.inf (9x's
+; class key is "SCSIAdapter"; "SCSI" is the NT name).
+Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%Virtio9x%
 DriverVer=12/23/2026,0.1.0.0
