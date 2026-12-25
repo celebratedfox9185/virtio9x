@@ -8,6 +8,76 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 8b): the release INF offered the class 9x does not have
+
+A user installed Windows 98 SE in Proxmox (pc-i440fx-11.1, pentium 2, 256 MB,
+`virtio-scsi-single` holding the 32 GB system disk, a virtio NIC, the 98 SE CD
+in `ide2` and **our release ISO in `ide0`**) and got, after the file copy, in
+the "installing hardware" phase:
+
+    A fatal exception 06 has occurred at 001D:0000001B.
+    The current application will be terminated.
+
+That is an invalid opcode in *ring 3* at an offset of 0x1B - a call through a
+near-null code pointer - and it is not the `... in VXD <NAME>(01) + offset`
+form, so 9x does not attribute it to a VxD.  It repeats on every boot:
+`BOOTLOG.TXT` and `BOOTLOG.PRV` both end on the same line, the Default Monitor
+node, i.e. at the first user-mode PnP pass.
+
+### What the machine's own registry says
+
+`C:\WINDOWS\SYSTEM.DAT` (2.3 MB, copied off the zvol) contains **no `Enum\PCI`
+instance at all** - not the QEMU VGA (`VEN_1234&DEV_1111`), not the IDE
+(`VEN_8086&DEV_7010`), and no trace of ours (`VSCSI9X`, `VNET9X`, `VGPU9X`,
+`1AF4`: all zero hits; the one hardware-id string in the whole hive is an
+in-box `PCI\VEN_1179&DEV_0701`).  `WINDOWS\SYSTEM\IOSUBSYS` holds only in-box
+files.  So on that machine nothing of ours was ever installed or loaded: 98
+dies during its *first* PCI enumeration, before a device node could be written
+- and our media is only in the picture because that is where the driver came
+from.
+
+### What was ours, and is now fixed
+
+Both storage INFs shipped `Class=SCSI` - **the NT name**.  9x's class key is
+`SCSIAdapter`: the DDK says so itself (`REGSTR_KEY_SCSI_CLASS` in
+`INC_WIN98_REGSTR.H`), and all eight storage INFs Microsoft shipped on the 98
+SE CD declare it (`drivers/storage/advansys/asc3550.inf`,
+`.../compaq/oemsetup.inf`, `.../qlogic/ql400/qlogic.inf`, ...).  The rig's own
+node writer had used `SCSIAdapter` from the start (`tests/win9x_deploy.py`,
+`CLASS`), so the *release* and the *rig* disagreed about where the device node
+goes - and only the rig's spelling is the class IOS resolves.  An installer
+that is handed a class 9x has no handler for is a good way to end up calling a
+class installer that is not there, which is what 001D:0000001B looks like.
+
+`win9x/scsi/vscsi9x.inf` and `win9x/blk/vblk9x.inf` now say `Class=SCSIAdapter`.
+Three rules keep it that way: `INF-SCSI-CLASS` (the class must be
+`SCSIAdapter`), `INF-DEVLOADER` and `INF-PORTDRIVER` (the two values that make
+IOS load the file - the AdvanSys INF and Compaq's setup disk write them the same
+way we do).  Verified by reverting one INF and watching the rule fire.
+
+### Reproduced, and what it rules out
+
+Our own installed 98 SE image, booted with that machine's device set (i440fx,
+pentium 2, 256 MB, virtio-scsi + virtio-net + the release ISO in a CD drive),
+reaches the desktop and sits at the Add New Hardware wizard - with the
+*transitional* transport and with `disable-legacy=on` (`VGPU9X: no virtio-gpu
+device on the PCI bus (devices seen: 2)` on COM1).  So the devices and the
+media alone do not kill 98.  The structural difference that is left: on the
+Proxmox machine **the system disk is on the virtio-scsi controller**, which
+SeaBIOS reads for setup and 98 can never enumerate - the state this pack exists
+to remove.
+
+### Next
+
+* an `OEMSETUP.INF` driver disk so 98's *setup* can be given the miniport for
+  its boot controller (the model is on the 98 SE CD:
+  `drivers/storage/compaq/oemsetup.inf` - `Signature="$Windows 95$"`,
+  `Class=SCSIAdapter`, `LayoutFile`, `DevLoader,,*IOS`,
+  `PortDriver,,<file>.mpd`, `DestinationDirs=12`);
+* the isolation test on the reporting machine (`qm set 212 --ide0 none`, boot):
+  it boots, the media is the trigger; it still dies, the boot-controller state
+  is.
+
 ## 2026-12-25 (round 8): the release gets media (a bootable floppy and CD)
 
 A `tar.zst` and a `zip` are a *release* but not an *install*: a DOS machine has
