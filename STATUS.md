@@ -85,7 +85,22 @@ the real moment, and this is the first half of that work.
 guest's claims, a QMP screendump for the host's pixels, and
 `tests/gpu_pixels.py` compares the two - the same checker, on a second guest.
 The machine runs `-vga none -device virtio-vga`, so the screenshot *is* scanout
-0 and a screenshot of the wrong size fails on its own.
+0 and a screenshot of the wrong size fails on its own.  **It passes**
+(2026-12-25 01:21):
+
+    VGPU9X: resource 1 640x480 backed by 00D22000
+    VGPU9X: drew 8 bars, presenting
+    VGPU9X: result ok=1
+    === PASS: the host shows the bars the 98 guest drew ===
+    bar 0 at (40,120): (0,0,0) ok ... bar 7 at (600,120): (255,255,255) ok
+
+One thing in that run is *not* finished and is written down rather than left as
+a surprise: after the first present the re-present from the VMM time-out starts
+failing (`control queue failed (2)` on `SET_SCANOUT`) while the picture stays on
+the screen.  The test depends on the first present (its window is five minutes
+wide) and the real driver will present from `EndAccess`, i.e. from a thread
+rather than from a time-out - but the loop is not yet the reliable "keep it on
+scanout 0" it is meant to be (`docs/virtio-gpu.md` §5.4).
 
 ### virtio-9p on 9x (`V9P9X.VXD`) - one copy of the host-directory code
 
@@ -107,7 +122,19 @@ geometry, the long names - is the same code.
 use, and checks the file-level path (mount, list, read by name) *and* the
 volume (boot record, FAT chains, root directory with the VFAT long name, a
 file's data through both routes), ending with the DOS tool's own
-`V9PATRESULT` line.
+`V9PATRESULT` line.  **It passes** (2026-12-25 01:44):
+
+    V9P: Rversion msize 4096 version 9P2000.L
+    vfat: 7 entries, 7 clusters used of 4085, volume 16405 sectors (16 per FAT)
+    V9P9X: root: LFN "hello.txt" as HELLO.TXT type 20 size 30 clu 5
+    V9P9X: data of hello.txt at lba 77: hello from the host 9p share
+    V9P9X: file hello.txt (30 bytes): hello from the host 9p share
+    V9PATRESULT mount=1 build=1 bpb=1 fat=1 dir=1 data=1 lfn=1
+    === PASS: Windows 98 mounted the host directory and read the volume ===
+
+The `V9P:` and `vfat:` lines are the DOS files' own, printed through the 9x
+logger - that is what compiling the same source for a second guest buys.
+`docs/dos-9p.md` §8 has the whole picture, including the drive letter.
 
 ### What is open on the 9x side
 
