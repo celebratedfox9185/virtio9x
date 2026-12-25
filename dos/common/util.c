@@ -255,16 +255,20 @@ void rmcpy(rmaddr dst, rmaddr src, u32 len)
         dst.off = (u16)(dst.off + n);
         if (dst.off < n) {
             /* wrapped the segment: move the segment on.  Only possible for
-             * buffers whose caller does not care about segment identity. */
+             * buffers whose caller does not care about segment identity.
+             * Landing exactly on 0 means the bytes consumed ended at the
+             * boundary, so the next paragraph is one segment on - `n / 16`
+             * (what this said) is short by the old offset and would continue
+             * the copy `off` bytes low. */
             if (dst.off)
                 return;         /* give up rather than corrupt anything */
-            dst.seg = (u16)(dst.seg + n / 16);
+            dst.seg = (u16)(dst.seg + 0x1000);
         }
         src.off = (u16)(src.off + n);
         if (src.off < n) {
             if (src.off)
                 return;
-            src.seg = (u16)(src.seg + n / 16);
+            src.seg = (u16)(src.seg + 0x1000);
         }
         len -= n;
     }

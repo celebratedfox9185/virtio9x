@@ -233,20 +233,36 @@ static void do_read(rmaddr h)
     trans.seg = rh16(h, RH_XFER + 2);
     trans.off = rh16(h, RH_XFER);
 
-    for (i = 0; i < count; i++) {
-        if (vfat_read(start + i, 1, secbuf) < 0) {
-            dbg_puts("V9PFAT: read of sector ");
-            dbg_dec(start + i);
-            dbg_puts(" failed\n");
+    /* A DOS block device request may ask for more than fits before its
+     * segment would have to change, so the transfer address is carried as a
+     * *linear* one here and split into segment:offset again per sector.  Adding
+     * to the offset alone (which is what this did) made the second sector of a
+     * request that starts near the end of a segment land at the start of the
+     * same segment: the caller's data went somewhere else and the bytes it
+     * asked for were never written.  A sector is 512 bytes, so it can never
+     * straddle a 64K boundary by itself. */
+    {
+        u32 lin = ((u32)trans.seg << 4) + trans.off;
+
+        if (lin + (u32)count * SECTOR > 0x10FFF0UL) {
             rh_set16(h, RH_COUNT, 0);
-            rh_fail(h, E_READ);
+            rh_fail(h, E_READ);         /* past what a segment can name */
             return;
         }
-        /* the transfer address can be anywhere in the first megabyte and can
-         * cross a 64K boundary, so the copy goes through the linear helper
-         * one sector at a time (a sector never crosses one) */
-        rmcpy(RMK(trans.seg, (u16)(trans.off + (u16)(i * SECTOR))),
-              RMK(my_ds, (u16)(u32)secbuf), SECTOR);
+        for (i = 0; i < count; i++) {
+            u32 at = lin + (u32)i * SECTOR;
+
+            if (vfat_read(start + i, 1, secbuf) < 0) {
+                dbg_puts("V9PFAT: read of sector ");
+                dbg_dec(start + i);
+                dbg_puts(" failed\n");
+                rh_set16(h, RH_COUNT, 0);
+                rh_fail(h, E_READ);
+                return;
+            }
+            rmcpy(RMK((u16)(at >> 4), (u16)(at & 0xF)),
+                  RMK(my_ds, (u16)(u32)secbuf), SECTOR);
+        }
     }
     rh_set16(h, RH_COUNT, count);
     rh_done(h, ST_DONE);

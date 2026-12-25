@@ -42,6 +42,7 @@
 #define VNET9X_MAX_FRAME    VNET_FRAME_MAX
 #define VNET9X_HDR_SIZE     14          /* the 802.3 header NDIS is told about */
 #define VNET9X_MCAST_MAX    32          /* addresses we will accept */
+#define VNET9X_RX_FRAMES    4           /* received frames kept for TransferData */
 
 typedef struct _VNET9X_ADAPTER {
     NDIS_HANDLE         handle;         /* the wrapper's adapter handle */
@@ -53,8 +54,14 @@ typedef struct _VNET9X_ADAPTER {
     u8                  link;           /* last link state we told NDIS about */
     u8                  mac[6];
     u8                  txframe[VNET9X_MAX_FRAME + 16];
-    u8                  cur_frame[VNET9X_MAX_FRAME + 16];
-    u32                 cur_len;        /* the frame TransferData can serve */
+    /* Received frames, one per indication slot: a protocol that asked for less
+     * lookahead than the frame is long calls MiniportTransferData afterwards,
+     * and with one "current frame" the second indication overwrote the first
+     * one's bytes - so TransferData served the wrong frame.  The slot index is
+     * what the indication carries as its MacReceiveContext. */
+    u8                  frames[VNET9X_RX_FRAMES][VNET9X_MAX_FRAME + 16];
+    u32                 frame_len[VNET9X_RX_FRAMES];
+    u32                 frame_next;
     u32                 filter;         /* OID_GEN_CURRENT_PACKET_FILTER */
     u32                 lookahead;      /* OID_GEN_CURRENT_LOOKAHEAD */
     u8                  mcast[VNET9X_MCAST_MAX * 6];
@@ -168,19 +175,24 @@ static u32 read_reg_u32(NDIS_HANDLE cfg, const char *name, u32 deflt)
 static void indicate_frame(VNET9X_ADAPTER *a, u8 *frame, u32 len)
 {
     PVOID filter = NDIS9X_ETH_FILTER(a->handle);
+    u32 slot = a->frame_next;
     PCHAR buf;
 
     if (len > VNET9X_MAX_FRAME)
         len = VNET9X_MAX_FRAME;
-    memcpy32(a->cur_frame, frame, len);
-    a->cur_len = len;
+    buf = (PCHAR)a->frames[slot];
+    memcpy32(buf, frame, len);
+    a->frame_len[slot] = len;
+    a->frame_next = (slot + 1) % VNET9X_RX_FRAMES;
     a->rx_ok++;
-    buf = (PCHAR)a->cur_frame;
 
     /* Address, HeaderBuffer and LookaheadBuffer are all inside the copy, and
-     * HeaderBufferSize is the 802.3 header the protocols are told about. */
-    EthFilterDprIndicateReceive(filter, (NDIS_HANDLE)a, buf, buf,
-                                VNET9X_HDR_SIZE, buf, len, len);
+     * HeaderBufferSize is the 802.3 header the protocols are told about.  The
+     * receive context is this frame's slot (1-based, so it is never a NULL
+     * handle): it is what MiniportTransferData is handed back when a protocol
+     * wants the rest of *this* frame. */
+    EthFilterDprIndicateReceive(filter, (NDIS_HANDLE)(u32)(slot + 1),
+                                buf, buf, VNET9X_HDR_SIZE, buf, len, len);
 }
 
 static void Vnet9xTick(PVOID sys1, PVOID context, PVOID sys2, PVOID sys3);
@@ -195,14 +207,21 @@ static void poll_receive(VNET9X_ADAPTER *a)
     int slot;
     u32 n = 0;
 
-    while ((slot = v32_net_rx_poll(&a->net, &frame, &len)) >= 0) {
+    for (;;) {
+        slot = v32_net_rx_poll(&a->net, &frame, &len);
+        if (slot < 0) {
+            /* -3 is a completion that carried only the virtio_net_hdr (the
+             * front end has already re-posted that slot); the old loop's
+             * `>= 0` condition could never see it, so the counter stayed 0 */
+            if (slot == -3)
+                a->rx_err++;
+            break;
+        }
         indicate_frame(a, (u8 *)frame, len);
         v32_net_rx_release(&a->net, slot);
         if (++n > 32)
             break;                      /* leave the rest for the next tick */
     }
-    if (slot == -3)
-        a->rx_err++;                    /* a header-only completion */
     if (n)
         EthFilterDprIndicateReceiveComplete(NDIS9X_ETH_FILTER(a->handle));
 }
@@ -342,10 +361,15 @@ static NDIS_STATUS Vnet9xTransferData(PNDIS_PACKET packet,
     PNDIS_BUFFER buf = 0;
     u32 left = bytes_to_transfer;
     u32 done = 0;
+    u32 slot = (u32)receive_context;
 
-    (VOID)receive_context;
     *bytes_transferred = 0;
-    if (!a->cur_len || byte_offset >= a->cur_len)
+    /* the slot the indication for *this* packet carried (see indicate_frame),
+     * not a single global "current frame" */
+    if (!slot || slot > VNET9X_RX_FRAMES)
+        return NDIS_STATUS_FAILURE;
+    slot--;
+    if (!a->frame_len[slot] || byte_offset >= a->frame_len[slot])
         return NDIS_STATUS_FAILURE;
 
     NdisQueryPacket(packet, 0, 0, &buf, 0);
@@ -359,9 +383,9 @@ static NDIS_STATUS Vnet9xTransferData(PNDIS_PACKET packet,
 
             if (n > left)
                 n = left;
-            if (byte_offset + done + n > a->cur_len)
-                n = a->cur_len - (byte_offset + done);
-            memcpy32(va, a->cur_frame + byte_offset + done, n);
+            if (byte_offset + done + n > a->frame_len[slot])
+                n = a->frame_len[slot] - (byte_offset + done);
+            memcpy32(va, a->frames[slot] + byte_offset + done, n);
             done += n;
             left -= n;
         }

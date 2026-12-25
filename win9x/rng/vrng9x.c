@@ -32,9 +32,14 @@
 #include "v9x32.h"
 
 /* The arena: the legacy interface cannot shrink a queue, so a 1024-descriptor
- * ring region costs about 28K; 8 pages is 32K and leaves room for the request
- * staging area and the data buffer. */
-#define VRNG9X_PAGES        8
+ * ring costs more than the old note here said.  For 1024 entries
+ * v32_q_setup() computes avail at 16K, used at 20K (page rounded) and the
+ * region as 28676 bytes, and the legacy arm asks for region + 4096 so it can
+ * page-align the base: 32772 bytes, plus the 512 byte staging offset the arena
+ * starts at = 33284.  Eight pages is 32768 - the queue setup could never
+ * succeed, which is one reason this VxD has never been seen to come up.  Sixteen
+ * pages is 65536 and leaves room for the pool. */
+#define VRNG9X_PAGES        16
 #define VRNG9X_MEM_SIZE     (VRNG9X_PAGES * 4096UL)
 #define VRNG9X_POOL_OFF     64          /* inside the arena, below the rings */
 #define VRNG9X_POOL         32

@@ -96,6 +96,13 @@ Vscsi9xFindAdapter(
     PVSCSI9X_DEVICE_EXTENSION ext = (PVSCSI9X_DEVICE_EXTENSION)DeviceExtension;
     PVOID mem;
 
+    /* The device extension is ours from the first instruction: SCSIPORT is
+     * not documented to hand over zeroed memory, and `ext->found` is what
+     * decides whether the adapter is brought up at all - a stale non-zero byte
+     * there would register the adapter with a garbage vdev32_t (a random
+     * iobase and ring addresses written to a device).  Cheap insurance. */
+    memset32(DeviceExtension, 0, sizeof(VSCSI9X_DEVICE_EXTENSION));
+
     (VOID)HwContext;
     (VOID)BusInformation;
     (VOID)ArgumentString;
@@ -118,8 +125,9 @@ Vscsi9xFindAdapter(
         v9x_log("\r\n");
     }
 
-    /* one bus, a handful of targets, one LUN each (virtio-scsi exposes a
-     * single level LUN space; we scan the targets in HwInitialize) */
+    /* one bus, a handful of targets (virtio-scsi exposes a single level LUN
+     * space; SCSIPORT scans these targets itself, and TargetId/Lun come back
+     * on every SRB) */
     ConfigInfo->NumberOfBuses = 1;
     ConfigInfo->MaximumNumberOfTargets = VSCSI9X_MAX_TARGETS;
     ConfigInfo->InitiatorBusId[0] = 7;
@@ -128,6 +136,10 @@ Vscsi9xFindAdapter(
     ConfigInfo->BusInterruptLevel = 0;
     ConfigInfo->BusInterruptVector = 0;
     ConfigInfo->InterruptMode = Latched;
+    /* We call ScsiPortGetPhysicalAddress() on the SRB's data buffer (through
+     * win9x/common/srb32.c), which is what this flag tells the port driver:
+     * it is the port driver that makes the buffer's pages addressable for us. */
+    ConfigInfo->NeedPhysicalAddresses = TRUE;
 
     /* memory the device can reach must be physically contiguous, which the
      * device extension is not promised to be */
@@ -238,6 +250,7 @@ Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     int dir = SCSI32_NONE;
     int nsg = 0;
     u8 target, cmd;
+    u16 lun;
 
     Srb->SrbStatus = SRB_STATUS_PENDING;
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI) {
@@ -255,7 +268,14 @@ Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
         return TRUE;
     }
 
-    target = (u8)Srb->PathId;           /* PathId carries the target here */
+    /* PathId is the *bus* - the adapter declares one, so it is 0 for every
+     * request - while TargetId is the target and Lun the LUN.  This read the
+     * target out of PathId until 2026-12-25, so every command went to target
+     * 0 / LUN 0: a second virtio-scsi disk was invisible and its I/O was sent
+     * to the first one.  SCSIPORT scans the targets it was told about
+     * (MaximumNumberOfTargets below) by itself, so nothing else is needed. */
+    target = (u8)Srb->TargetId;
+    lun = (u16)Srb->Lun;
     cmd = Srb->Cdb[0];
 
     if (Srb->DataTransferLength && Srb->DataBuffer) {
@@ -296,8 +316,14 @@ Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     }
 
     memset32(&res, 0, sizeof(res));
-    if (v32_scsi_cmd_sg(v, target, 0, (const u8 *)Srb->Cdb, Srb->CdbLength,
+    if (v32_scsi_cmd_sg(v, target, lun, (const u8 *)Srb->Cdb, Srb->CdbLength,
                         nsg ? ext->sg : 0, nsg, dir, &res)) {
+        /* A transport failure: the command never reached the device, so there
+         * is no SCSI status - and SRB_STATUS_AUTOSENSE_VALID is only
+         * meaningful together with CHECK CONDITION in ScsiStatus, which the
+         * class driver reads.  Leaving ScsiStatus at whatever the SRB carried
+         * is what this did. */
+        Srb->ScsiStatus = 0x02;                 /* CHECK CONDITION */
         Srb->SrbStatus = SRB_STATUS_ERROR;
         if (res.sense_len && Srb->SenseInfoBuffer) {
             u32 n = res.sense_len;

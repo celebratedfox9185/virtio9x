@@ -221,9 +221,19 @@ static void make_alias(u16 idx)
             char cand[13];
             u16 k = 0, m = 0;
 
+            /* An 8.3 name is 12 characters ("XXXXXXXX.XXX"); with a
+             * generation suffix that is 3 more ("~NN"), so the base has to
+             * give way at 5.  It used to break at 6, which made
+             * "readme~01.txt" *13* characters: cand[13] (one past the array)
+             * and then alias[13] - and alias is followed by the entry's
+             * `parent` byte, so a name that needed a suffix was re-parented
+             * into the wrong directory.  Two host names whose aliases collide
+             * and that end in a 3 character extension are enough to hit it
+             * (README.TXT next to readme.txt, which the case-insensitive
+             * compare makes a collision). */
             zero_bytes(cand, (u16)sizeof(cand));
             for (k = 0; k < nb && k < 8; k++) {
-                if (gen > 1 && k == 6)
+                if (gen > 1 && k == 5)
                     break;
                 cand[m++] = base[k];
             }
@@ -237,6 +247,9 @@ static void make_alias(u16 idx)
                 for (k = 0; k < ne; k++)
                     cand[m++] = ext[k];
             }
+            if (m > 12)                 /* cannot happen: the caps above are
+                                         * the fix, this is the belt */
+                m = 12;
             cand[m] = 0;
             conflict = 0;
             for (k = 0; k < idx; k++) {
@@ -907,6 +920,38 @@ static void fat_sector(u32 fat_sector, u8 *dst)
 /* ------------------------------------------------------------------ *
  * serving sectors
  * ------------------------------------------------------------------ */
+/* The host path of an entry: its own name under its parent's, built by walking
+ * `parent` up to the root (the share root is "" and a nested path is "a/b" -
+ * the same shape scan_dir() builds).  Opening by the bare basename, which is
+ * what this did, walks from the 9P *root*: a file in a subdirectory either
+ * failed to open, or - if the root happened to have a file of the same name -
+ * silently served that file's bytes as this file's content. */
+static char entpath[VFAT_NAME_MAX * (MAX_DEPTH + 1) + MAX_DEPTH + 2];
+
+static const char *ent_path(u16 idx)
+{
+    u16 chain[MAX_DEPTH + 2];
+    u16 n = 0, used = 0, i;
+
+    while (idx < nents && n < (u16)(MAX_DEPTH + 2)) {
+        chain[n++] = idx;
+        if (ents[idx].parent == 0xFF)
+            break;
+        idx = ents[idx].parent;
+    }
+    while (n) {
+        const char *nm = ents[chain[--n]].name;
+        u16 l = name_len(nm);
+
+        if (used && used < (u16)sizeof(entpath) - 1)
+            entpath[used++] = '/';
+        for (i = 0; i < l && used < (u16)sizeof(entpath) - 1; i++)
+            entpath[used++] = nm[i];
+    }
+    entpath[used] = 0;
+    return entpath;
+}
+
 static int file_sector(u16 idx, u32 cluster, u8 *dst)
 {
     u32 off = ((cluster - ents[idx].start) * SECTOR_SIZE_CLU);
@@ -915,9 +960,9 @@ static int file_sector(u16 idx, u32 cluster, u8 *dst)
     if (cur_ent != (s16)idx) {
         if (cur_ent >= 0)
             vfs_file_close(&cur_file);
-        if (vfs_file_open(ents[idx].name, &cur_file) < 0) {
+        if (vfs_file_open(ent_path(idx), &cur_file) < 0) {
             dbg_puts("vfat: cannot open ");
-            dbg_puts(ents[idx].name);
+            dbg_puts(ent_path(idx));
             dbg_puts("\n");
             cur_ent = -1;
             return -1;

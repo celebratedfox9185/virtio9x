@@ -57,9 +57,13 @@ int __cdecl vserial_init(vdev_t *v, u16 arena_seg, u32 arena_bytes)
     v->num_queues = 2;
     vdev_ready(v);
 
-    /* virtio_console_config: cols, rows, max_nr_ports (only the last one
-     * matters for a byte pipe; 0 or nonsense means "one port") */
-    maxports = io_ind((u16)(v->iobase + VQ_CONFIG + 8));
+    /* virtio_console_config: cols(2), rows(2), max_nr_ports(4), emerg_wr(4) -
+     * max_nr_ports is at offset 4.  This read offset 8 until 2026-12-25, which
+     * is emerg_wr (a write-only console-emergency register): QEMU answers 0,
+     * the clamp below turned that into "one port", and the log was right for
+     * the wrong reason.  A device that answered anything else there would have
+     * reported nonsense. */
+    maxports = io_ind((u16)(v->iobase + VQ_CONFIG + 4));
     if (maxports == 0 || maxports > 64)
         maxports = 1;
 

@@ -152,6 +152,10 @@ typedef struct {
     u16 next_idx;
     u16 desc_next;
     u16 notify_off;             /* modern: queue_notify_off for the doorbell */
+    u8  broken;                 /* a request timed out: the ring is out of step
+                                 * with the device until it is reset (see
+                                 * v32_submit - the timed-out chain is still in
+                                 * the avail ring) */
 } vq32_t;
 
 typedef struct {

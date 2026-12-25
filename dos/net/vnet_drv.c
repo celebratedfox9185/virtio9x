@@ -549,14 +549,28 @@ void __cdecl pkt_tick(void)
     tick_count++;
     if (!net || !rx_posted)
         return;
-    len = (u16)vnet_rx_poll(net);
-    if (!len) {
-        if (dbg_level >= 2 && (tick_count % 20) == 0) {
-            dbg_puts("  tick ");
-            dbg_dec(tick_count);
-            dbg_nl();
+    {
+        int rl = vnet_rx_poll(net);
+
+        if (!rl) {
+            if (dbg_level >= 2 && (tick_count % 20) == 0) {
+                dbg_puts("  tick ");
+                dbg_dec(tick_count);
+                dbg_nl();
+            }
+            return;
         }
-        return;
+        if (rl < 0) {
+            /* a completion that carried no frame: the used entry is consumed,
+             * so this buffer is ours again and has to be posted before
+             * anything else can arrive (see vnet_rx_poll) */
+            if (vnet_rx_post(net, RMK(my_ds, (u16)(u32)rxb)) == 0)
+                rx_posted = 1;
+            else
+                rx_posted = 0;
+            return;
+        }
+        len = (u16)rl;
     }
     if (dbg_level >= 2) {
         dbg_puts("  rx ");

@@ -164,8 +164,8 @@ int __cdecl vinput_name(char *dst, u16 max)
 {
     u16 size, i;
 
-    if (!i_ok)
-        return -1;
+    if (!i_ok || !dst || !max)
+        return -1;                      /* max == 0 used to underflow below */
     input_select(VINPUT_CFG_ID_NAME, 0);
     size = input_cfg8(2);
     if (!size)

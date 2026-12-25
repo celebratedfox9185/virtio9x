@@ -613,7 +613,12 @@ int vgpu_submit_3d(u32 ctx_id, const u8 *cmd, u32 phys, u32 len)
 int vgpu_blob_create(u32 res_id, u32 mem, u32 flags,
                      u32 size_lo, u32 size_hi, u32 id_lo, u32 id_hi)
 {
-    u8 body[24 + 16];
+    /* virtio_gpu_resource_create_blob is 32 bytes: resource_id, blob_mem,
+     * blob_flags, nr_entries, blob_id (u64), size (u64).  This said 24 + 16 =
+     * 40 and submitted all 40, so the last 8 bytes on the wire were whatever
+     * was on the stack - the blob path is never taken on the rigs (no host has
+     * RESOURCE_BLOB), which is exactly why nothing noticed. */
+    u8 body[32];
 
     put32(body + 0, res_id);
     put32(body + 4, mem);
@@ -621,7 +626,7 @@ int vgpu_blob_create(u32 res_id, u32 mem, u32 flags,
     put32(body + 12, 0);                /* nr_entries: none, host memory */
     put64(body + 16, id_lo, id_hi);
     put64(body + 24, size_lo, size_hi);
-    if (gpu_round_here(VGPU_CMD_RESOURCE_CREATE_BLOB, body, 40, 0) < 0)
+    if (gpu_round_here(VGPU_CMD_RESOURCE_CREATE_BLOB, body, 32, 0) < 0)
         return -1;
     return expect(VGPU_RESP_OK_NODATA);
 }

@@ -120,7 +120,14 @@ int vnet_rx_post(vdev_t *v, rmaddr buf)
 }
 
 /* Returns the number of bytes of the frame (header stripped) if a frame
- * arrived, 0 if none did. */
+ * arrived, 0 if none did, and -1 if a completion arrived that carried no frame
+ * at all (only the virtio_net_hdr, which a device is allowed to report).
+ *
+ * The distinction matters because vq_poll_used() *consumes* the used entry:
+ * after an empty completion the buffer is no longer the device's, so the caller
+ * has to post it again.  A caller that cannot tell "empty" from "nothing
+ * happened" never posts again and never receives another frame - which is what
+ * happened here until 2026-12-25. */
 int vnet_rx_poll(vdev_t *v)
 {
     u32 len = 0;
@@ -129,6 +136,6 @@ int vnet_rx_poll(vdev_t *v)
     if (rc)
         return 0;
     if (len <= VNET_HDR_LEN)
-        return 0;
+        return -1;
     return (int)(len - VNET_HDR_LEN);
 }

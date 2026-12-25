@@ -212,7 +212,10 @@ static void do_rw(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, int write)
     if (Srb->Cdb[0] == 0x08 || Srb->Cdb[0] == 0x0A) {       /* READ/WRITE(6) */
         lba = ((u32)(Srb->Cdb[1] & 0x1F) << 16) | ((u32)Srb->Cdb[2] << 8) |
               Srb->Cdb[3];
-        count = Srb->Cdb[4];
+        /* In a 6 byte CDB a length of 0 means 256 blocks (SCSI-2), not "no
+         * data": this used to complete the request with success and no data
+         * at all, which a class driver reads as a read of zeroes. */
+        count = Srb->Cdb[4] ? (u32)Srb->Cdb[4] : 256UL;
     } else {                                                /* READ/WRITE(10) */
         lba = cdb_be32(&Srb->Cdb[2]);
         count = ((u32)Srb->Cdb[7] << 8) | Srb->Cdb[8];
@@ -221,7 +224,10 @@ static void do_rw(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, int write)
         complete(DeviceExtension, Srb, SRB_STATUS_SUCCESS);
         return;
     }
-    if (ext->sectors_lo && lba + count > ext->sectors_lo) {
+    /* `lba + count` can wrap (LBA 0xFFFFFFFF + 1), so the bound is expressed
+     * as a subtraction after checking the start */
+    if (ext->sectors_lo && (lba >= ext->sectors_lo ||
+                            count > ext->sectors_lo - lba)) {
         fail(DeviceExtension, Srb, 0x05, 0x21);             /* LBA out of range */
         return;
     }
@@ -346,6 +352,10 @@ Vblk9xFindAdapter(
     PVBLK9X_DEVICE_EXTENSION ext = (PVBLK9X_DEVICE_EXTENSION)DeviceExtension;
     PVOID mem;
 
+    /* SCSIPORT is not documented to hand over a zeroed device extension, and
+     * `ext->found` is what decides whether the adapter comes up at all */
+    memset32(DeviceExtension, 0, sizeof(VBLK9X_DEVICE_EXTENSION));
+
     (VOID)HwContext;
     (VOID)BusInformation;
     (VOID)ArgumentString;
@@ -375,6 +385,8 @@ Vblk9xFindAdapter(
     ConfigInfo->BusInterruptLevel = 0;
     ConfigInfo->BusInterruptVector = 0;
     ConfigInfo->InterruptMode = Latched;
+    /* we translate the SRB's data buffer ourselves (win9x/common/srb32.c) */
+    ConfigInfo->NeedPhysicalAddresses = TRUE;
 
     mem = ScsiPortGetUncachedExtension(DeviceExtension, ConfigInfo,
                                        VBLK9X_MEM_SIZE);

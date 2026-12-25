@@ -836,14 +836,36 @@ int v32_submit(vdev32_t *v, vq32_t *q, vbuf32_t *bufs, int n, u32 *out_len)
         return -1;
     q->desc_next = (u16)((head + n) & (q->num - 1));
 
+    /* A queue that has already lost a request cannot be trusted again without
+     * a device reset (the timed-out chain is still in the avail ring and its
+     * used entry will be read as the answer to somebody else's request), so
+     * once that has happened every later submit fails *immediately* instead of
+     * spending the spin budget over and over. */
+    if (q->broken)
+        return -3;
+
     for (spins = 0; spins < 200000000UL; spins++) {
         u16 used_idx = *(volatile u16 *)(used + 2);
 
         if (used_idx != q->last_used) {
-            if (v32_poll_used(v, q, out_len, &id) == 0)
-                return 0;
+            if (v32_poll_used(v, q, out_len, &id) == 0) {
+                /* The used entry has to be *ours*.  Without this check a
+                 * request that timed out left its entry in the ring, and the
+                 * next submit consumed it and returned success with the
+                 * previous command's response - a wrong answer that looks like
+                 * a right one.  Comparing the descriptor index turns that into
+                 * a detected failure. */
+                if (id == head)
+                    return 0;
+                q->broken = 1;
+                v9x_log("virtio: used ring out of step - a request timed out; "
+                        "the device needs a reset\r\n");
+                return -3;
+            }
         }
     }
+    q->broken = 1;
+    v9x_log("virtio: request timed out; the device needs a reset\r\n");
     return -2;                          /* timed out */
 }
 

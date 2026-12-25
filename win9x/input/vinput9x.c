@@ -215,9 +215,13 @@ static int vinput_start(void)
     pages = VINPUT9X_PAGES;
     mem = (u8 *)vxd_block_alloc(pages, &phys);
     if (!mem) {
-        /* a modern device's rings are addressed individually, so one page is
-         * enough when the larger block is not available */
-        pages = 1;
+        /* A modern device's rings are addressed individually, so a smaller
+         * block can do - but not *one* page: this driver sets up two queues
+         * (event + status), and a 256 entry modern queue's region is 6724
+         * bytes, so two of them plus the 512 byte staging offset never fit in
+         * 4K.  The fallback used to be one page, which turned a clear "no
+         * memory" into a queue-setup failure two steps later. */
+        pages = 8;
         mem = (u8 *)vxd_block_alloc(pages, &phys);
     }
     if (!mem) {
