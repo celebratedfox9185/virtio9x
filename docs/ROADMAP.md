@@ -32,7 +32,7 @@ everything (tools, media, the installed 98 SE image, the QMP tricks, the traps):
 | virtio-gpu | **done for 2D** — `VGPU.EXE`, a VBE provider on INT 10h, banked window + shadow, checked from both sides (`gpu`, `gpu_sync`) | **device half runs on the machine** — `VGPU9X.VXD` puts eight colour bars on scanout 0 and `tests/win9x_gpu.sh vga` compares the host's screendump with the guest's claims (*new*).  What is left is the DIB-engine DDI, i.e. turning it into a desktop |
 | virtio-9p + FAT synthesis | **done (read-only)** — the host directory is a DOS drive letter (`V9PFAT.SYS`) | **the same three files recompiled** — `V9P9X.VXD` mounts the share and reads the synthesised volume back on 98 (*new*); what is missing is 9x's storage stack binding it to a letter, i.e. the same IOS/Enum wall as the miniports |
 | tools | VPROBE, VDIR, VMAP, RNGTEST, VNETTEST, PKTTEST, SEROUT, I13TST, I13READ, V9PTEST, VFATTEST, VINPUT, MOUSTEST, FLATEST, E820TEST, VGPUTEST | (none of its own: the 9x tests read COM1 and a screendump) |
-| test rigs | headless QEMU + FreeDOS floppy builder, 16 tests in `tests/run_all.sh`, **now also on `-M q35` via `MACHINE=`** (*new*), 86Box as a conformance target | Win98 SE unattended install (kept as an lfs image), headless deploy rig (`tests/win9x_deploy.py`), and the six 9x driver tests (`tests/win9x_*.sh`) behind `tests/win9x_run.sh` |
+| test rigs | headless QEMU + FreeDOS floppy builder, 16 tests in `tests/run_all.sh`, **now also on `-M q35` via `MACHINE=`** (*new*), 86Box as a conformance target | Win98 SE unattended install (one run on the rig machine, snapshotted to `images/` - not in the tree), headless deploy rig (`tests/win9x_deploy.py`), and the six 9x driver tests (`tests/win9x_*.sh`) behind `tests/win9x_run.sh` |
 
 Two findings shape everything below:
 
@@ -241,7 +241,8 @@ says so.
   the archive.org ISO's advertised key is rejected by its own setup).
 * **A 9x runtime CI job** on a runner that has the machine image: the six
   `tests/win9x_*.sh` tests are excluded from public CI only because each of
-  them boots the 700 MB lfs image twice under TCG.  `.forgejo/workflows/win9x-rig.yml`
+  them boots the 700 MB installed machine (made locally, not in the tree) twice
+  under TCG.  `.forgejo/workflows/win9x-rig.yml`
   is that job, dispatch-only, waiting for a runner with the image.
 * A **`-M q35` 9x machine**: the 98 machine boots `-M pc`; the same drivers on
   q35 would test the claim the pack exists for (no IDE, no ISA DMA, PIRQ

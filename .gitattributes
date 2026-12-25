@@ -1,11 +1,16 @@
-# The installed Windows 98 SE test machine, as tests/win9x_install.py leaves it
-# after an unattended setup.  Installing it takes the better part of an hour
-# under TCG and needs the retail ISO plus a product key, so the result is kept
-# in the repository instead of being rebuilt: the rig unpacks this into
-# build/win9x.img (tests/win9x_install.py --restore-base, which --start/--resume
-# do on their own when the disk is missing), every test works on that copy, and
-# a clean machine is one file-restore away.
+# The installed Windows 98 SE test machine is *not* in this repository.
 #
-# 700 MB of mostly-free FAT, so it is stored compressed (xz) and through
-# git-lfs - the working tree holds the ~100 MB .xz, not the 700 MB image.
-images/win98se-base.img.xz filter=lfs diff=lfs merge=lfs -text
+# It is a 700 MB raw disk with a Windows 98 SE as an unattended setup left it -
+# a copy of Windows, with the product key of whoever installed it inside - so
+# what is published is the rig that builds one, not the disk:
+#
+#   tests/win9x_install.py --start            # unattended setup from a retail ISO
+#   tests/win9x_install.py --snapshot         # build/win9x.img -> images/*.xz
+#   tests/win9x_install.py --restore-base     # images/*.xz -> build/win9x.img
+#
+# `images/` is gitignored (see .gitignore) and `tools/check_pitfalls.py` fails a
+# commit that tracks the image anyway.  Installing it takes the better part of
+# an hour under TCG, so the file is kept between runs on the machine that runs
+# the 9x tests: `--restore-base` (which `--start`/`--resume` do on their own
+# when the disk is missing) puts a clean machine back, and none of the tests
+# touch the snapshot itself.  docs/RUNBOOK.md section 5 is the recipe.

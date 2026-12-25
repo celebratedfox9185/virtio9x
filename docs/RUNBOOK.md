@@ -20,7 +20,7 @@ kill of a running 9x).  Read this before running anything for the first time;
 | FreeDOS 1.3 floppy edition (`x86BOOT.img`) | `~/dl/fd/144m/x86BOOT.img` (`FD_BOOT`) | `tools/ci_deps.sh` |
 | **Windows 98 DDK** (headers + `scsiport.lib`) | e.g. `~/ddk/win98ddk` (`DDKROOT`), *not in this tree* | the retail "Windows 98 DDK" CD/self-extractor; it is not redistributable |
 | **Windows 98 SE ISO** | `~/dl/win98se.iso` (`WIN9X_ISO`), *not in this tree* | archive.org; product key `K4HVD-Q9TJ9-6CRX9-C9G68-RQ2D3` (`WIN9X_KEY`) |
-| **Windows 98 SE machine image** | `images/win98se-base.img.xz` (git-lfs) → `build/win9x.img` | already in the repository: `tests/win9x_install.py --restore-base` |
+| **Windows 98 SE machine image** | `images/win98se-base.img.xz` → `build/win9x.img` | made locally, once, on the machine that runs the 9x tests: install from the retail ISO (§5), `--snapshot` it, then `tests/win9x_install.py --restore-base` |
 | 86Box (for the conformance runs) | separate checkout | `docs/86box-virtio-bugs.md` |
 
 ```sh
@@ -31,7 +31,8 @@ export FD_BOOT=$HOME/dl/fd/144m/x86BOOT.img MTOOLS_DIR=$HOME/tools/sysroot/usr/b
 export DDKROOT=$HOME/ddk/win98ddk          # only for the 9x drivers
 ```
 
-`git lfs` is needed only when the 98 SE image is fetched (a fresh clone).
+No `git lfs` is needed: nothing in this tree is an lfs file.  The 98 SE image
+is made locally and gitignored (§5).
 
 ---
 
@@ -119,13 +120,14 @@ reviewer) cares about.
 
 ### The 98 SE machine
 
-The machine is *kept*, not rebuilt: `images/win98se-base.img.xz` (218 MB, in
-git-lfs) is a fully installed Windows 98 SE as setup left it, and every test
-works on a copy.
+The machine is *kept*, not rebuilt: `images/win98se-base.img.xz` is a fully
+installed Windows 98 SE as setup left it, and every test works on a copy of it.
+It is *not* in this repository - it is a copy of Windows, 218 MB compressed and
+700 MB unpacked - so it is made here, once, from the retail ISO.
 
 ```sh
 tests/win9x_install.py --restore-base      # images/…xz -> build/win9x.img
-tests/win9x_install.py --snapshot          # build/win9x.img -> images/…xz (lfs)
+tests/win9x_install.py --snapshot          # build/win9x.img -> images/…xz (gitignored)
 tests/win9x_install.py --resume            # boot the installed disk (-boot c)
 tests/win9x_install.py --start             # boot the setup floppy (fresh install)
 tests/win9x_install.py --stop              # quit the VM (its own pid only)
@@ -135,7 +137,8 @@ tests/win9x_install.py --drive             # the keys the EULA page waits for
 ```
 
 * `--start`/`--resume` unpack the base image automatically if
-  `build/win9x.img` is missing, so a fresh clone needs nothing else.
+  `build/win9x.img` is missing, so a host that already has `images/…xz` needs
+  nothing else.  Making that file is the one-time install below.
 * Installing from scratch takes ~1 hour of TCG and needs the ISO plus the
   product key; it also needs a click sequence (`--drive` for the EULA, and
   Esc for the dialogs listed in the troubleshooting table).  Only do it to
@@ -223,11 +226,12 @@ occasionally needs a second try: take a screenshot before the final `Enter`.
 
 * `build/` — everything generated (gitignored): DOS images and tools, the 9x
   `.mpd`, the working `win9x.img`, logs, screenshots, the QEMU pid file.
-* `images/win98se-base.img.xz` — the installed machine (git-lfs).  A clean
+* `images/win98se-base.img.xz` - the installed machine (gitignored, made by
+  `--snapshot`; not distributed - it is a copy of Windows).  A clean
   machine is one `--restore-base` away; nothing else in the tree needs to be
   preserved between runs.
-* `git lfs ls-files` lists the tracked image; `tools/check_pitfalls.py` fails a
-  commit that would track it outside lfs.
+* `tools/check_pitfalls.py` fails a commit that would track the image at all:
+  it is a Windows install, and 700 MB of FAT in every clone forever.
 * Static checks without a checkout of media: `bash tools/sast.sh` (pitfall
   linter + the compiler syntax checks + a secret scan).
 

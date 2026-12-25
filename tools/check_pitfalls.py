@@ -215,11 +215,18 @@ for rel in tracked:
         fail("VENDORED-DDK", rel, 0, "closed-source DDK file in the tree")
 
 # --- rule 9: no absolute home paths in scripts/code -------------------
+# The machine this pack was developed on is not the machine it runs on, so a
+# script that names /home/<someone>/... only works for one user: `$HOME`, or an
+# environment variable with a `$HOME` default, is the form to use.  The rule
+# fires on the shape of the path, not on one developer's name (it used to match
+# a single hardcoded home directory, which is why *that* home directory was
+# written down in this file - see docs/repo-audit.md).
+HOME_PATH = re.compile(r"/(home|Users)/[A-Za-z0-9._-]+")
 for rel in files("tools") + files("tests") + files("dos") + files("win9x"):
     if rel.endswith(".md"):
         continue
     for i, line in enumerate(read(rel), 1):
-        if "$HOME" in line and "getenv" not in line and "environ" not in line:
+        if HOME_PATH.search(line):
             warn("ABS-PATH", rel, i, line)
 
 # --- rule 10: commit identity (warning only, CI merges may differ) -----
@@ -265,17 +272,22 @@ if src9x and "mpdpost.py" not in "\n".join(read("tools/build_win9x.sh")):
                     "import module as SCSIPORT.dll (it renames the DDK library "
                     "member); run tools/mpdpost.py after the link")
 
-# --- rule 15: the installed 9x base image goes through git-lfs ---------
+# --- rule 15: the installed 9x base image is never tracked -------------
+# It is 700 MB of FAT with an unattended Windows 98 SE install on it - a copy of
+# Windows, product key included - so it is not something to publish and not
+# something a clone should ever carry: images/ is gitignored and the file is
+# made locally (tests/win9x_install.py --snapshot, docs/RUNBOOK.md section 5).
 try:
-    attrs = subprocess.run(
-        ["git", "-C", ROOT, "check-attr", "filter", "--",
+    tracked = subprocess.run(
+        ["git", "-C", ROOT, "ls-files", "--error-unmatch",
          "images/win98se-base.img.xz"], capture_output=True, text=True).stdout
 except OSError:
-    attrs = ""
-if "lfs" not in attrs:
-    problems.append("BASE-IMAGE-LFS: images/win98se-base.img.xz must be a "
-                    "git-lfs path (.gitattributes): it is 700 MB of FAT, and "
-                    "a raw blob would live in every clone forever")
+    tracked = ""
+if tracked.strip():
+    problems.append("BASE-IMAGE: images/win98se-base.img.xz must not be "
+                    "tracked (images/ is gitignored): it is an installed "
+                    "Windows 98 SE, not something to redistribute, and 700 MB "
+                    "of FAT would live in every clone forever")
 
 # --- rule 17: an assembly file has to say which segment it is in ---------
 # An .asm file with no `segment` directive is assembled into a segment of its

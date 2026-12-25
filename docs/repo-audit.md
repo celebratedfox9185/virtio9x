@@ -1,5 +1,35 @@
 # Repo audit - 2026-12-23, re-run 2026-12-25
 
+**This is the published mirror, and it is a mirror.**  The project is developed
+in a private tree; what is published here is the same repository with three
+things taken out of it, because none of them belongs on the public internet:
+
+* the **installed Windows 98 SE machine** (`images/win98se-base.img.xz`, 218 MB
+  of git-lfs - a full Windows install with the product key inside it).  The rig
+  that *makes* one is here (`tests/win9x_install.py`, `docs/RUNBOOK.md` §5); the
+  disk is not, and `images/` is gitignored;
+* the **guest memory dumps** that were scratch files for three commits
+  (`vxd*.bin`, dropped from the tree at the time anyway) and one stray Watcom
+  warning log (`vq.err`);
+* the **private remote's hostname**, and the absolute home directory of the
+  machine the audit ran on - both rewritten to `$HOME` / "the private upstream
+  repository" below;
+* and, found while doing that: `tools/check_pitfalls.py`'s own rule 9 matched
+  one hardcoded home directory, so the string it was written to prevent was
+  *in the linter*, and it could not have caught the same mistake under any
+  other name.  The rule matches the shape of an absolute home path now
+  (`/(home|Users)/<someone>`).
+
+The history was rewritten for the first two (the commits are otherwise exactly
+what the development tree has, all 80 of them); the remote is re-pointed rather
+than rewritten, because it is configuration, not content.
+
+The dated entries below and in `STATUS.md` still say "lfs image": that is what
+the development tree had, and an entry that records a day is left as it was
+written - the file itself is not here (see the top of this page).
+
+---
+
 A pass over `~/win98/virtio9x` to answer "is what is in here what it says it
 is?", before adding to it.  Everything below was checked on the machine, with
 the command that checks it.  The 2026-12-25 pass is at the top; the original
@@ -94,7 +124,7 @@ the logger).
 | `git remote -v` | `upstream the private upstream repository` |
 | `git ls-remote upstream` | `refs/heads/master = 4a7b41b...` - **the local tree and the Gitea repository were in sync** |
 | `git config user.name/email` | `Celebratedfox9185` / `celebratedfox9185@users.noreply.github.com` - the pseudonym rule holds (and is in `~/.gitconfig`, so no per-command overrides) |
-| `git lfs env` | endpoint `the private upstream forge's LFS endpoint`; `images/win98se-base.img.xz` is the only lfs file (218 MB on disk) |
+| `git lfs env` | on the dev machine: endpoint `the private upstream forge's LFS endpoint`, with `images/win98se-base.img.xz` as the only lfs file (218 MB on disk) - **this published mirror does not carry it** (see the top of this page) |
 
 ## Does it build, and does it still pass?
 

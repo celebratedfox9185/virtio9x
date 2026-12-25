@@ -4,8 +4,12 @@ build/
 *.map
 *.log
 *.err
-build/
 __pycache__/
+
+# the installed Windows 98 SE test machine (tests/win9x_install.py --snapshot):
+# a copy of Windows, 700 MB of mostly-free FAT, never distributed - see
+# .gitattributes and docs/RUNBOOK.md section 5
+images/
 
 # scratch: guest memory dumps taken through the QEMU monitor
 *.bin

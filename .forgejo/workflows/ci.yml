@@ -59,9 +59,10 @@
 #
 # The 9x *runtime* tests (tests/win9x_*.sh) are not in this file, and that is
 # deliberate: each of them boots the installed Windows 98 SE machine twice,
-# which needs the 700 MB image (git-lfs) and several minutes per boot under
+# which needs the 700 MB image (made locally on the rig runner, not in the
+# repository) and several minutes per boot under
 # TCG.  They have their own workflow, `win9x-rig.yml`, which is dispatch-only
-# and runs on a self-hosted runner that already has the image (this machine).
+# and runs on a self-hosted runner that already has the image (the rig machine).
 # CI's job for that side here is the build and the DDB check above, plus
 # tools/check_pitfalls.py's rules about the file shape 9x loads.
 

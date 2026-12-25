@@ -40,10 +40,12 @@ DEFAULT_KEY = "K4HVD-Q9TJ9-6CRX9-C9G68-RQ2D3"   # Win98 SE retail
 KEY = os.environ.get("WIN9X_KEY", DEFAULT_KEY)
 ISO = os.environ.get("WIN9X_ISO", ISO_98)
 
-# The installed base image, kept in git-lfs: an unattended 98 SE install takes
-# the better part of an hour under TCG (and needs the ISO plus a product key),
-# while the image is 700 MB of mostly-free FAT and compresses to a fraction of
-# that.  So the rig does not install a machine twice: a fresh one is unpacked
+# The installed base image is kept between runs on the machine that runs the 9x
+# tests (images/, gitignored - it is a copy of Windows, so it is not
+# distributed).  An unattended 98 SE install takes the better part of an hour
+# under TCG (and needs the ISO plus a product key), while the image is 700 MB of
+# mostly-free FAT and compresses to a fraction of that.  So the rig does not
+# install a machine twice: a fresh one is unpacked
 # from this file, and everything a test does afterwards is expected to be
 # undone by simply putting the base image back (tests/win9x_deploy.py never
 # writes to it - it always works on build/win9x.img).
@@ -96,16 +98,17 @@ def restore_base(force=True):
 
 
 def snapshot_base():
-    """Compress the installed disk into the lfs-tracked base image."""
+    """Compress the installed disk into images/win98se-base.img.xz.
+
+    That file is what --restore-base unpacks and what every test works on a
+    copy of; it is gitignored (a Windows install is not something to publish)
+    and tools/check_pitfalls.py refuses a commit that tracks it.
+    """
     os.makedirs(os.path.dirname(BASEIMG), exist_ok=True)
     tmp = BASEIMG + ".new"
     with open(tmp, "wb") as out:
         subprocess.run(["xz", "-T0", "-6", "-c", DISK], stdout=out, check=True)
     os.replace(tmp, BASEIMG)
-    # make sure the path is lfs-tracked (the .gitattributes entry is what
-    # matters; this is idempotent)
-    subprocess.run(["git", "-C", ROOT, "lfs", "track", "--filename",
-                    os.path.relpath(BASEIMG, ROOT)], check=False)
     print(f"[win9x] snapshot: {BASEIMG} "
           f"({os.path.getsize(BASEIMG)} bytes)")
     return BASEIMG
@@ -243,8 +246,9 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="boot the installed disk (setup's GUI phase) instead of the installer floppy")
     ap.add_argument("--snapshot", action="store_true",
-                    help="compress build/win9x.img into the lfs-tracked base "
-                         "image (do this with the VM stopped, before any test "
+                    help="compress build/win9x.img into images/"
+                         "win98se-base.img.xz, what --restore-base unpacks "
+                         "(do this with the VM stopped, before any test "
                          "touches the install)")
     ap.add_argument("--restore-base", action="store_true",
                     help="unpack the base image into build/win9x.img")

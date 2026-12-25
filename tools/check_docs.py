@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOPDIRS = ("docs", "dos", "win9x", "tests", "tools")
 
 # code spans that start with one of these look like paths but are not files in
-# the tree: build output, the lfs image, and the 9x paths a sentence quotes
+# the tree: build output, the machine image, and the 9x paths a sentence quotes
 ALLOW_MISSING = {
     "build", "images",
 }

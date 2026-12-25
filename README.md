@@ -98,8 +98,8 @@ tools/build_win9x.sh serial            # vscon9x.vxd    (virtio-console)
 tools/build_win9x.sh input             # vinput9x.vxd   (virtio-input)
 tools/build_win9x.sh rng               # build/vrng9x.vxd
 
-# Windows 9x machine: unpack the installed base image, then run the deploy
-tests/win9x_install.py --restore-base  # images/win98se-base.img.xz (git-lfs)
+# Windows 9x machine: unpack the locally made base image, then run the deploy
+tests/win9x_install.py --restore-base  # images/…xz -> build/win9x.img
 tests/win9x_deploy.py --install build/vscsi9x.mpd
 tests/win9x_deploy.py --start --hotplug-scsi build/scsi9x.img
 
@@ -110,13 +110,18 @@ tests/win9x_deploy.py --start --hotplug-scsi build/scsi9x.img
 tools/make_release.sh                  # -> build/release/ + SHA256SUMS
 ```
 
-Two things are deliberately *not* in this tree, because they are not
+Three things are deliberately *not* in this tree, because they are not
 redistributable: the **Windows 98 DDK** (headers + `scsiport.lib`; point
-`DDKROOT` at an unpacked copy) and the **Windows 98 SE ISO** (needed only to
-build a new machine image).  The installed machine itself *is* in the tree, as
-an xz-compressed git-lfs file, so nobody has to install 98 SE twice.
-`docs/RUNBOOK.md` has every environment variable, path and troubleshooting
-note, and is the page to read before a test run.
+`DDKROOT` at an unpacked copy), the **Windows 98 SE ISO** (needed only to build
+a machine image) and the **installed 98 SE machine itself** - a disk with
+Windows on it is a copy of Windows, and the product key of whoever installed it
+is inside.  What is published instead is the rig that makes one:
+`tests/win9x_install.py` installs 98 SE unattended from a retail ISO (~1 hour
+of TCG), `--snapshot` keeps the result as `images/win98se-base.img.xz`, and
+every test from then on works on a copy of that file (`--restore-base`);
+`images/` is gitignored for this reason.  `docs/RUNBOOK.md` has every
+environment variable, path and troubleshooting note, and is the page to read
+before a test run.
 
 ## Layout
 
@@ -134,7 +139,7 @@ note, and is the page to read before a test run.
 | `tests/` | the DOS harness and suite, the 9x machine rig, deploy rig and checks |
 | `tools/` | build scripts, CI dependency fetch, the pitfall linter, PE/mpd inspection tools |
 | `docs/` | plan, roadmap, runbook, the DOS packet driver notes, 86Box findings |
-| `images/` | the installed Windows 98 SE base image (git-lfs) |
+| `images/` | where the rig keeps the installed Windows 98 SE base image (`win98se-base.img.xz`) - made locally by `tests/win9x_install.py --snapshot`, gitignored, not distributed |
 
 ## Docs
 
@@ -192,5 +197,15 @@ puts the fast subset in front of a commit.
 
 The 9x *runtime* tests are a separate, dispatch-only workflow
 (`.forgejo/workflows/win9x-rig.yml`): each of them boots the installed 98 SE
-machine twice under TCG over a 700 MB lfs image, so they belong on a runner
-that already has that image rather than in the public matrix.
+machine twice under TCG over a 700 MB image, so they belong on a runner that
+already has that image (made locally, see above) rather than in the public
+matrix.
+
+CI is Forgejo's: the project is developed on a private Forgejo instance and
+published here as a mirror, so GitHub runs none of these workflows - there is
+deliberately no `.github/` directory.
+
+## License
+
+**GPL-2.0-only** - see `LICENSE`.  Copyright (C) 2026 Celebratedfox9185.
+

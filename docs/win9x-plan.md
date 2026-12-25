@@ -257,8 +257,9 @@ Start menu; `build/d4.png`), after two rig bugs that had made it impossible:
 **The installed machine is kept, not rebuilt.**  An unattended install takes
 the better part of an hour under TCG, needs the retail ISO and a product key,
 and every test wants the same starting point.  So `build/win9x.img` is
-snapshotted once into the repository as an xz-compressed, git-lfs-tracked
-`images/win98se-base.img.xz` (~220 MB), and
+snapshotted once as an xz-compressed `images/win98se-base.img.xz` (~220 MB),
+**on the machine that runs the 9x tests** - it is a copy of Windows, so it is
+gitignored and not part of the tree - and
 
     tests/win9x_install.py --snapshot        # the install -> the base image
     tests/win9x_install.py --restore-base    # the base image -> build/win9x.img
@@ -266,7 +267,7 @@ snapshotted once into the repository as an xz-compressed, git-lfs-tracked
 unpack it into `build/win9x.img`, which `--start` and `--resume` do themselves
 when the disk is missing.  Tests always work on that copy, so a clean machine
 is one file copy away - and `tools/check_pitfalls.py` refuses a commit that
-tries to track the image outside lfs.
+tries to track the image at all (images/ is gitignored).
 
 `tests/win9x_deploy.py` then puts a driver in and watches it run:
 

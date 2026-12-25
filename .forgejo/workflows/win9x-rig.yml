@@ -5,11 +5,11 @@
 #
 # Why this is not part of ci.yml: every test here boots the installed Windows
 # 98 SE machine twice (once to import the registry key, once to load the
-# driver), and that machine is a 700 MB raw disk the repository keeps as a
-# git-lfs file (`images/win98se-base.img.xz`).  A public CI container cannot
-# have it - the clone would be three quarters of a gigabyte and each boot is
-# minutes under TCG - so the build-and-shape check stays in `ci.yml` and the
-# *behaviour* check lives here, on a runner that already holds the image.
+# driver), and that machine is a 700 MB raw disk with Windows on it, which a
+# repository cannot ship (it is built locally, once, on the runner - see the
+# requirements below and docs/RUNBOOK.md section 5).  So the build-and-shape
+# check stays in `ci.yml` and the *behaviour* check lives here, on a runner
+# that has the image.
 #
 # It is dispatch-only on purpose: these tests take the machine image for
 # themselves (there is one, and QEMU takes a write lock on it), so two of them
@@ -18,15 +18,22 @@
 #
 # Runner requirements (labels `self-hosted` and `win9x`):
 #
-#   qemu-system-i386 (QEMU 8 or newer), python3, mtools, xorriso, 7z, git-lfs
+#   qemu-system-i386 (QEMU 8 or newer), python3, mtools, xorriso, 7z
 #   ~/tools/ow            OpenWatcom v2 (tools/ci_deps.sh makes it)
 #     -M pc, TCG is enough; no display and no KVM are needed
 #   ~/ddk/win98ddk        the closed 98 DDK, for the two miniports (optional:
 #                         without it the storage tests only build against the
 #                         CI stubs, and those two inputs are skipped)
-#   ~/dl/win98se.iso      the 98 SE ISO, only for `--restore-base` of a new
-#                         image from scratch - not needed once the lfs image
-#                         is checked out
+#   ~/dl/win98se.iso      the 98 SE ISO, only needed once to make the machine
+#                         image from scratch (`--start`, then `--snapshot`);
+#                         nothing needs it afterwards
+#
+# The image itself (`images/win98se-base.img.xz`) is not in the repository:
+# the runner has to have made it once (docs/RUNBOOK.md section 5).
+#
+# The paths above are the scripts' own defaults (`~/tools/ow`, `~/dl/...`,
+# `~/ddk/win98ddk`); export WATCOM / FD_BOOT / MTOOLS_DIR / DDKROOT in the job
+# if this runner keeps them somewhere else.
 #
 # What a run proves is what `STATUS.md` means by "verified on the machine":
 # the driver's own lines on COM1, plus - for the display - the host's
@@ -67,25 +74,22 @@ jobs:
   runtime:
     runs-on: [self-hosted, win9x]
     timeout-minutes: 60
-    env:
-      WATCOM: $HOME/tools/ow
-      FD_BOOT: $HOME/dl/fd/144m/x86BOOT.img
-      MTOOLS_DIR: $HOME/tools/sysroot/usr/bin
-      DDKROOT: $HOME/ddk/win98ddk
     steps:
-      - name: checkout (with the 98 SE image from lfs)
+      - name: checkout
         uses: actions/checkout@v4
-        with:
-          lfs: true
 
       - name: the machine image has to be there
         run: |
           ls -la images/win98se-base.img.xz
-          head -c 40 images/win98se-base.img.xz | grep -q "git-lfs" && {
-            echo "! the image is still an lfs pointer - checkout with lfs: true"; exit 1; }
+          [ -s images/win98se-base.img.xz ] || {
+            echo "! the 98 SE image is missing - this runner has to make it once:"
+            echo "  install 98 SE from the retail ISO, then --snapshot it"
+            echo "  (docs/RUNBOOK.md section 5)"; exit 1; }
+          [ "$(od -An -tx1 -N2 images/win98se-base.img.xz | tr -d ' \n')" = "fd37" ] || {
+            echo "! images/win98se-base.img.xz is not an xz file"; exit 1; }
           qemu-system-i386 --version | head -1
           (mtools --version || true) | head -1
-          ls "$WATCOM/binl/wcc386" "$WATCOM/binl/wlink"
+          ls "$HOME/tools/ow/binl/wcc386" "$HOME/tools/ow/binl/wlink"
 
       - name: no leftover VM
         run: |
