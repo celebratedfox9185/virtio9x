@@ -85,15 +85,42 @@ typedef struct _DDB {
 #define PageLocked      0x00000080UL    /* locked in memory */
 
 /* system pages (PG_SYS), physically contiguous, fixed, locked and zeroed:
- * `flags` is the _PageAllocate flag word.  *(u32*)physOut gets the physical
- * address; the linear one comes back as the return value. */
-void *vxd_page_alloc(u32 nPages, u32 flags, u32 *physOut);
+ * `flags` is the _PageAllocate flag word, `alignMask` is the alignment the
+ * pages must have (0xFFF for page alignment, and it is *required*: VMM only
+ * fills in the physical address when PageUseAlign is set) and `maxPhys` limits
+ * how high the physical memory may be (-1 for anywhere).  *(u32*)physOut gets
+ * the physical address; the linear one comes back as the return value.
+ *
+ * The recipe is the DDK's own DMA driver's (BASE/SAMPLES/VDMAD/VDMAD.ASM,
+ * RB_Alloc_Buffer - see win9x/common/vmmsvc.asm): PageUseAlign in the flags, a
+ * non-zero AlignMask, and the physical address read back from the argument. */
+void *vxd_page_alloc(u32 nPages, u32 flags, u32 alignMask, u32 maxPhys,
+                     u32 *physOut);
+
+/* the flag word and the two numbers every driver here passes: page aligned
+ * (PageUseAlign *with* a non-zero AlignMask - that is what makes VMM fill in
+ * the physical address), physically contiguous, fixed, locked in memory and
+ * zeroed.  This is the DDK's DMA recipe, and it is the one combination that
+ * has been measured to work on this machine. */
+#define VXD_ALLOC_FLAGS  (PageUseAlign | PageContig | PageFixed | PageLocked | \
+                          PageZeroInit)
+#define VXD_ALLOC_ALIGN  0xFFF          /* page aligned */
+#define VXD_ALLOC_ANY    0xFFFFFFFFUL   /* any physical address */
 u32   vxd_page_free(u32 hMem, u32 flags);
 
 /* _MapPhysToLinear (VMM): the linear address for a physical range - how a
  * ring-0 VxD reaches device MMIO (the modern virtio windows) and firmware
  * ROM. */
 void *vxd_map_phys(u32 phys, u32 nBytes, u32 flags);
+
+/* _CopyPageTable (VMM, service 97): the page table entry for one linear page
+ * (the argument is a *linear page number*, address >> 12), which is where the
+ * physical page frame of a page-locked block can be read - the high 20 bits.
+ * This is the only way to learn it: _PageAllocate's PhysAddr output comes back
+ * 0 on this machine, and a VxD's linear addresses (0xC0000000 and up) are not
+ * the physical ones (see v32_phys_claim() in win9x/common/virtio32.c).
+ * Returns 1 if the entry was copied into *pteOut. */
+u32   vxd_pte_of(u32 linPage, u32 *pteOut);
 
 /* VMM time-outs, which is how a plain VxD polls periodically: the callback is
  * one-shot and re-arms itself.  The signature is the DDK's own wrapper's

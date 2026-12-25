@@ -130,10 +130,14 @@ static int vrng9x_start(void)
     loghex32(v->iobase);
     v9x_log("\r\n");
 
-    mem = (u8 *)vxd_page_alloc(VRNG9X_PAGES,
-                               PageContig | PageFixed | PageLocked | PageZeroInit, &phys);
-    if (!mem || !phys) {
+    mem = (u8 *)vxd_page_alloc(VRNG9X_PAGES, VXD_ALLOC_FLAGS,
+                               VXD_ALLOC_ALIGN, VXD_ALLOC_ANY, &phys);
+    if (!mem) {
         v9x_log("VRNG9X: no contiguous page locked memory\r\n");
+        return -1;
+    }
+    if (!phys) {
+        v9x_log("VRNG9X: _PageAllocate did not report a physical address\r\n");
         return -1;
     }
     v9x_log("VRNG9X: arena lin ");

@@ -50,7 +50,23 @@ void pci_write8(u8 bus, u8 dev, u8 fn, u8 reg, u8 val);
 #define VTYPE_CONSOLE   3
 #define VTYPE_RNG       4
 #define VTYPE_SCSI      8
+#define VTYPE_9P        9          /* virtio-9p: 1af4:1009 (BAR0, the 0.9.5
+                                    * window) or 1af4:1049 (modern only) -
+                                    * the host directory the driver mounts */
+#define VTYPE_GPU       16         /* virtio-gpu: 1af4:1050 (modern) or
+                                    * 1af4:1010 (the legacy numbering), the
+                                    * same device DOS drives as VGPU.EXE */
 #define VTYPE_INPUT     18
+
+/* The types this tree drives, in one place *next to the definitions*: the PCI
+ * scan only picks up a function whose type is in this list, so a device that
+ * is not named here is silently not found ("devices seen: 0"), which is what
+ * happened to virtio-gpu and virtio-9p while the list lived inside the scanner
+ * and was not extended with them. */
+#define VTYPE_DRIVEN(t) ((t) == VTYPE_NET  || (t) == VTYPE_BLK   || \
+                         (t) == VTYPE_SCSI || (t) == VTYPE_RNG   || \
+                         (t) == VTYPE_CONSOLE || (t) == VTYPE_INPUT || \
+                         (t) == VTYPE_GPU  || (t) == VTYPE_9P)
 
 #define VQ_HOST_FEATURES    0x00
 #define VQ_GUEST_FEATURES   0x04
@@ -165,6 +181,9 @@ typedef struct {
     u16 sense_len, cdb_len;
     u8  mac[6];                     /* net */
     u8  link_up;
+    u16 num_queues;                 /* the DOS core's vdev_t carries it and
+                                     * the shared 9P client sets it; nothing
+                                     * on 9x reads it */
 } vdev32_t;
 
 /* a place to keep the request staging area and a small bounce buffer */
@@ -205,6 +224,12 @@ int  v32_poll_used(vdev32_t *v, vq32_t *q, u32 *out_len, u16 *out_id);
  * (0 = leave the addresses as they are). */
 extern u32 (*v32_map_phys)(u32 phys, u32 bytes);
 
+/* The cross-check v32_phys_claim() uses: the page table entry of a linear
+ * page (win9x/common/vmmsvc.asm wraps VMM's _CopyPageTable).  A driver that
+ * hands a device blocks of its own installs it; one that leaves it 0 simply
+ * gets no cross-check for VMM's answer. */
+extern u32 (*v32_pte_of)(u32 linPage, u32 *pteOut);
+
 /* the device-specific configuration space, through whichever transport the
  * device has */
 u8   v32_cfg_read8(vdev32_t *v, u32 off);
@@ -214,11 +239,20 @@ void v32_cfg_write8(vdev32_t *v, u32 off, u8 val);
 void v32_cfg_write32(vdev32_t *v, u32 off, u32 val);
 
 /* Memory out of the caller's page-locked block, addressed both ways: the
- * device needs the physical address, this CPU the linear one, and on 9x they
- * are not promised to be equal (they are for VxD memory, and the drivers log
- * it if they are not). */
+ * device needs the *physical* address, this CPU the linear one - and on 9x they
+ * are not the same thing (a VxD's pages are mapped high), which is what
+ * v32_phys_claim() below settles, once, per driver. */
 u32  v32_arena(u32 bytes);
+u32  v32_arena_page(u32 bytes);
 u32  v32_lin(u32 phys);
+
+/* The physical address of a page-locked block, checked before it is used:
+ * `*phys` is what _PageAllocate reported (VXD_ALLOC_FLAGS is what makes VMM
+ * fill it in), and the page table has to agree with it.  Returns 0 and leaves
+ * the address in *phys, or -1 having said why in the log.  Every driver that
+ * hands a device an address of its own calls this once, after its block is
+ * allocated and before the first command. */
+int  v32_phys_claim(u32 lin, u32 bytes, u32 *phys);
 
 int  v32_blk_attach(vdev32_t *v);
 int  v32_blk_rw(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,

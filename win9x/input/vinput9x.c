@@ -200,6 +200,7 @@ static int vinput_start(void)
     v9x_log("\r\nVINPUT9X: virtio-input VxD for Windows 9x\r\n");
 
     v32_map_phys = input_map_phys;
+    v32_pte_of = vxd_pte_of;        /* the probe below needs both hooks */
     v32_scan();
     v = v32_find(VTYPE_INPUT, 0);
     if (!v) {
@@ -211,9 +212,8 @@ static int vinput_start(void)
     input = v;
 
     pages = VINPUT9X_PAGES;
-    mem = (u8 *)vxd_page_alloc(pages,
-                               PageContig | PageFixed | PageLocked | PageZeroInit,
-                               &phys);
+    mem = (u8 *)vxd_page_alloc(pages, VXD_ALLOC_FLAGS, VXD_ALLOC_ALIGN,
+                               VXD_ALLOC_ANY, &phys);
     v9x_log("VINPUT9X: _PageAllocate(16, contig|fixed|locked|zero) -> ");
     loghex((u32)mem, 8);
     v9x_log(" phys ");
@@ -224,9 +224,8 @@ static int vinput_start(void)
          * enough when the large allocation fails */
         pages = 1;
         phys = 0;
-        mem = (u8 *)vxd_page_alloc(pages,
-                                   PageContig | PageFixed | PageLocked | PageZeroInit,
-                                   &phys);
+        mem = (u8 *)vxd_page_alloc(pages, VXD_ALLOC_FLAGS, VXD_ALLOC_ALIGN,
+                                   VXD_ALLOC_ANY, &phys);
         v9x_log("VINPUT9X: _PageAllocate(1, contig|fixed|locked|zero) -> ");
         loghex((u32)mem, 8);
         v9x_log(" phys ");
@@ -237,18 +236,22 @@ static int vinput_start(void)
         v9x_log("VINPUT9X: no contiguous page locked memory\r\n");
         return -1;
     }
-    if (!phys) {
-        /* _PageAllocate returned a linear address but wrote nothing back
-         * through the PhysAddr argument (arg7).  Either the ...98 VMM does
-         * not fill it in, or ring-0 pages are identity mapped; take the linear
-         * address and let the device tell us which (the ring addresses go to
-         * the device as physical ones). */
-        phys = (u32)mem;
-        v9x_log("VINPUT9X: phys := linear (0 not written back)\r\n");
-    }
+    /* Where the block really is in *physical* memory.  _PageAllocate's PhysAddr
+     * output comes back 0 on this machine (the log above says so), and the
+     * linear address is *not* a usable substitute: a VxD's ring-0 pages live at
+     * 0xC0000000 and above, where the identity mapping does not reach.  This
+     * driver used to take it anyway, which is why its events never arrived -
+     * the device was told to write them into memory that does not exist.
+     * VXD_ALLOC_FLAGS makes VMM report the address, and v32_phys_claim()
+     * checks it against the page table before it is used
+     * (win9x/common/virtio32.c). */
     v9x_mem = mem;
     v9x_mem_phys = phys;
     v9x_mem_size = pages * 4096UL;
+    if (v32_phys_claim((u32)mem, v9x_mem_size, &v9x_mem_phys) < 0) {
+        v9x_log("VINPUT9X: no physical address for the arena: stopping\r\n");
+        return -1;
+    }
     vx.arena_next = 0;
 
     v9x_log("VINPUT9X: at ");

@@ -24,6 +24,11 @@ u32   v9x_mem_size;
 /* see v9x32.h: the VxD drivers map MMIO before using it */
 u32 (*v32_map_phys)(u32 phys, u32 bytes);
 
+/* The page-table lookup v32_phys_claim() cross-checks VMM's physical address
+ * with.  A VxD installs win9x/common/vmmsvc.asm's _CopyPageTable wrapper here;
+ * a target that leaves it 0 simply gets no cross-check. */
+u32 (*v32_pte_of)(u32 linPage, u32 *pteOut);
+
 /* a tiny hex logger for the bring-up paths (v9x_log is each driver's) */
 static void v32_loghex(u32 v)
 {
@@ -183,17 +188,22 @@ u64 ticks32(void)
  * by over-allocating and rounding up - so a modern device, whose three ring
  * addresses are handed over individually and whose 64-entry queues fit in a
  * single page, can use the block without the page of slack. */
-static u32 arena_alloc(u32 bytes)
+static u32 arena_alloc_aligned(u32 bytes, u32 align)
 {
     u32 off;
 
     if (!vx.arena_next)
         vx.arena_next = 512;
-    off = (vx.arena_next + 15) & ~15UL;
+    off = (vx.arena_next + align - 1) & ~(align - 1);
     if (off + bytes > v9x_mem_size)
         return 0;
     vx.arena_next = off + bytes;
     return v9x_mem_phys + off;
+}
+
+static u32 arena_alloc(u32 bytes)
+{
+    return arena_alloc_aligned(bytes, 16);
 }
 
 #define DEV_AT(p)   ((volatile u8 *)(v9x_mem) + ((p) - v9x_mem_phys))
@@ -205,9 +215,109 @@ u32 v32_arena(u32 bytes)
     return arena_alloc(bytes);
 }
 
+/* the same, page aligned: a resource's backing has to be (the device refuses
+ * an entry whose address has low bits set), and so does anything a device
+ * writes a whole page into */
+u32 v32_arena_page(u32 bytes)
+{
+    return arena_alloc_aligned(bytes, 4096);
+}
+
 u32 v32_lin(u32 phys)
 {
     return LIN(phys);
+}
+
+/* ------------------------------------------------------------------ *
+ * the physical address of a page-locked block: what VMM says, cross-checked
+ *
+ * Everything this core hands a device is a *guest physical* address, and the
+ * pages a VxD gets from _PageAllocate are not: their ring-0 linear addresses
+ * live at 0xC0000000 and above, where the machine's 1 GB identity mapping does
+ * not reach.  Three drivers here used to take "the linear address is the
+ * physical one" from a note in vinput9x and hand the device addresses like
+ * 0xCB739200 on a machine with 128 MB of RAM.  The device was being told to
+ * read descriptors and write events into memory that does not exist - every
+ * request timed out (`control queue failed (2)`), and it looked exactly like a
+ * driver bug.
+ *
+ * The answer was in the DDK all along: its own DMA driver allocates
+ * device-reachable memory with
+ *
+ *     _PageAllocate(pages, PG_SYS, 0, align, 0, maxPhys, &phys,
+ *                   PageUseAlign|PageContig|PageFixed)
+ *
+ * and *reads the physical address back* (BASE/SAMPLES/VDMAD/VDMAD.ASM,
+ * RB_Alloc_Buffer).  Without PageUseAlign - which the first version of this
+ * did not pass - this VMM does not fill that argument in at all, which is why
+ * it came back 0 and why the drivers then fell back to the linear address.
+ * The call that passes it is win9x/common/vmmsvc.asm, the flags are
+ * VXD_ALLOC_FLAGS in win9x/inc/vxd9x.h, and this function is what a driver
+ * calls afterwards to have the answer checked before anything is given to a
+ * device.
+ *
+ * What is checked, and why not more:
+ *
+ *   - the address is plausible (page aligned, non-zero, inside the 2 GB a 9x
+ *     machine can have).  A linear address fails all three.
+ *   - the page table entry for the block's first page (_CopyPageTable) agrees
+ *     with it.  A disagreement is printed rather than hidden: it means one of
+ *     the two answers is being read wrongly, and the *device* is then the
+ *     judge - a wrong physical address makes the first command time out, which
+ *     is precisely the failure this function exists to make impossible.
+ *
+ * _MapPhysToLinear is deliberately *not* used to check: it maps memory-mapped
+ * I/O and ROM, and the DDK's samples never map a RAM page back with it.  That
+ * measurement is how the previous version of this function got it wrong - the
+ * mapping did not show the bytes the CPU had written, and the driver refused
+ * to run with a perfectly good block.
+ *
+ * Returns 0 and the physical address in *phys, or -1 (having said why).
+ * ------------------------------------------------------------------ */
+int v32_phys_claim(u32 lin, u32 bytes, u32 *phys)
+{
+    u32 pte = 0;
+    u32 have_pte = 0;
+    u32 p;
+
+    (void)bytes;
+    if (!lin || !phys)
+        return -1;
+    p = *phys;
+    if (v32_pte_of && v32_pte_of(lin >> 12, &pte) &&
+        (pte & 0xFFFFF000UL) && !(pte & 0x80))
+        have_pte = 1;
+
+    v9x_log("virtio: physical address ");
+    v32_loghex(p);
+    v9x_log(", page table entry ");
+    v32_loghex(pte);
+
+    if (!p) {
+        if (!have_pte) {
+            v9x_log(" - no physical address at all for the block at ");
+            v32_loghex(lin);
+            v9x_log("\r\n");
+            return -1;
+        }
+        p = pte & 0xFFFFF000UL;
+        v9x_log(" (from the page table: ");
+        v32_loghex(p);
+        v9x_log(")\r\n");
+    } else if ((p & 0xFFF) || p >= 0x80000000UL) {
+        v9x_log(" - not a plausible physical address\r\n");
+        return -1;
+    } else if (!have_pte) {
+        v9x_log(" (no page table to cross-check)\r\n");
+    } else if ((pte & 0xFFFFF000UL) == p) {
+        v9x_log(" (the page table agrees)\r\n");
+    } else {
+        v9x_log(" - but the page table says ");
+        v32_loghex(pte & 0xFFFFF000UL);
+        v9x_log(": using VMM's answer, and the device will settle it\r\n");
+    }
+    *phys = p;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ *
@@ -237,6 +347,8 @@ static u8 type_from(u16 vendor, u16 device, u16 subsys)
         case 0x1043: return VTYPE_CONSOLE;
         case 0x1044: return VTYPE_RNG;
         case 0x1048: return VTYPE_SCSI;
+        case 0x1049: return VTYPE_9P;
+        case 0x1050: return VTYPE_GPU;
         case 0x1052: return VTYPE_INPUT;
         default: return 0;
         }
@@ -252,6 +364,8 @@ static u8 type_from(u16 vendor, u16 device, u16 subsys)
         case 0x03: return VTYPE_CONSOLE;
         case 0x04: return VTYPE_SCSI;
         case 0x05: return VTYPE_RNG;
+        case 0x09: return VTYPE_9P;
+        case 0x10: return VTYPE_GPU;
         case 0x12: return VTYPE_INPUT;
         default: return 0;
         }
@@ -348,12 +462,16 @@ void v32_scan(void)
                 {
                     u8 t = type_from(vendor, device, subsys);
 
-                    /* every type a driver in this tree drives.  A device of
-                     * another type is skipped here; scanning it would only
-                     * give it a BAR it may not need */
-                    if (t != VTYPE_NET && t != VTYPE_BLK && t != VTYPE_SCSI &&
-                        t != VTYPE_RNG && t != VTYPE_CONSOLE &&
-                        t != VTYPE_INPUT)
+                    /* every type a driver in this tree drives, and the list
+                     * is VTYPE_DRIVEN() in v9x32.h - next to the definitions
+                     * rather than here, because when it lived here virtio-gpu
+                     * and virtio-9p were added to type_from() and not to it,
+                     * and both drivers spent a round reporting "no device on
+                     * the PCI bus (devices seen: 0)" with the device sitting
+                     * in the machine.  A device of another type is skipped,
+                     * which is deliberate: scanning it would only give it a
+                     * BAR and state it may not need */
+                    if (!t || !VTYPE_DRIVEN(t))
                         continue;
                     if (device >= 0x1000 && device <= 0x103F) {
                         /* legacy (transitional) function: the 0.9.5 window

@@ -31,6 +31,7 @@
 %define SVC_Cancel_Time_Out     62      ; VMM_Service Cancel_Time_Out
 %define SVC_PageAllocate        83      ; VMM_Service _PageAllocate
 %define SVC_PageFree            85      ; VMM_Service _PageFree
+%define SVC_CopyPageTable       97      ; VMM_Service _CopyPageTable
 %define SVC_MapPhysToLinear     108     ; VMM_Service _MapPhysToLinear
 ; (the numbers are the position of the service in the DDK's own VMM service
 ; table, INC_WIN98_VMM.INC - `Begin_Service_Table VMM` counts from 0, and
@@ -43,10 +44,29 @@
 [bits 32]
 section _TEXT class=CODE use32
 
-; PVOID vxd_page_alloc(ULONG nPages, ULONG flags, ULONG *physOut)
-;   system pages (PG_SYS) with the flag word in arg8 (PageContig|PageFixed|
-;   PageLocked|PageZeroInit - VMM.INC's values, see win9x/inc/vxd9x.h); the
-;   linear address comes back in eax, the physical one through physOut.
+; PVOID vxd_page_alloc(ULONG nPages, ULONG flags, ULONG alignMask,
+;                      ULONG maxPhys, ULONG *physOut)
+;   system pages (PG_SYS) with the flag word in arg8 (PageUseAlign|PageContig|
+;   PageFixed|PageLocked|PageZeroInit - VMM.INC's values, see
+;   win9x/inc/vxd9x.h); the linear address comes back in eax, the physical one
+;   through physOut.
+;
+;   `alignMask` and `maxPhys` are the two arguments this used to leave at 0 and
+;   -1, and they are why the physical address came back **0**: the DDK's own
+;   DMA driver (BASE/SAMPLES/VDMAD/VDMAD.ASM, RB_Alloc_Buffer) allocates
+;   device-reachable memory as
+;
+;       push edx                       ; a dword on the stack
+;       mov  edx, esp                  ; "Phys addr saved here"
+;       VMMCall _PageAllocate <pages, PG_SYS, 0, align, 0, maxPhys, edx,
+;                              PageUseAlign+PageContig+PageFixed>
+;       pop  [buf.DB_Phys]             ; get it back
+;
+;   i.e. **PageUseAlign in the flags, a non-zero AlignMask, and the physical
+;   address read back from the argument.**  Without PageUseAlign this VMM does
+;   not fill that argument in at all, which is what made three drivers believe
+;   a linear address was a physical one (see win9x/common/virtio32.c,
+;   v32_phys_claim()).
 ;
 ;   _PageAllocate is one of the services whose DDK wrapper is `MakeCDecl`
 ;   (BASE/VXDWRAPS/VMM/VMM2BZ.ASM in the DDK): it is entered with the C
@@ -62,20 +82,20 @@ section _TEXT class=CODE use32
 ;   entry is [return][arg1][arg2]...[arg8].  That is what the trampoline below
 ;   arranges: the service returns to `pa_tramp`, which drops the eight
 ;   arguments and returns to our C caller.
-global _vxd_page_alloc@12
-_vxd_page_alloc@12:
+global _vxd_page_alloc@20
+_vxd_page_alloc@20:
         push    ebp
         mov     ebp, esp
         push    ebx
         push    esi
         push    edi
 
-        push    dword [ebp + 12]        ; arg8  flags (PageContig|PageFixed|...)
-        push    dword [ebp + 16]        ; arg7  &phys
-        push    dword -1                ; arg6  maxPhys (-1 = no limit)
+        push    dword [ebp + 12]        ; arg8  flags (PageUseAlign|PageContig|...)
+        push    dword [ebp + 24]        ; arg7  &phys
+        push    dword [ebp + 20]        ; arg6  maxPhys (-1 = no limit)
         xor     eax, eax
-        push    eax                     ; arg5  minPhys
-        push    eax                     ; arg4  AlignMask
+        push    eax                     ; arg5  minPhys (0 = anywhere)
+        push    dword [ebp + 16]        ; arg4  AlignMask (PageUseAlign wants it)
         push    eax                     ; arg3  hvm (0 = the system VM)
         push    dword 1                 ; arg2  pType = PG_SYS
         push    dword [ebp + 8]         ; arg1  nPages
@@ -90,7 +110,45 @@ pa_tramp:
         pop     esi
         pop     ebx
         pop     ebp
-        ret     12
+        ret     20
+
+; ULONG vxd_pte_of(ULONG linPage, ULONG *pteOut)
+;   _CopyPageTable(PageNumber, nPages, ppte, flags) - one cdecl service, so
+;   the same trampoline shape as _PageAllocate above.  This is how the
+;   *physical* address of a page-locked VxD block is found: the page table
+;   entry's high 20 bits are the page frame, and there is no other way, because
+;   _PageAllocate's own PhysAddr output is not filled in on this machine (it
+;   comes back 0, which the first version of these drivers took to mean "the
+;   linear address is the physical one" - and every submit to a device then
+;   timed out, because 0xCBxxxxxx is not an address the machine's 128 MB has).
+;
+;   `linPage` is a *linear page number* (the address >> 12), which is the
+;   numbering VMM's own headers use (HLinPgNum in _LinMapIntoV86 and friends).
+;   Returns 1 if the entry was copied.
+global _vxd_pte_of@8
+_vxd_pte_of@8:
+        push    ebp
+        mov     ebp, esp
+        push    ebx
+        push    esi
+        push    edi
+
+        push    dword 0                 ; arg4  flags
+        push    dword [ebp + 12]        ; arg3  &pte
+        push    dword 1                 ; arg2  nPages
+        push    dword [ebp + 8]         ; arg1  linear page number
+        mov     eax, cp_tramp
+        push    eax                     ; where the service returns
+        int     20h
+        dd      (VMM_DEVICE_ID << 16) | SVC_CopyPageTable | DL_Jmp_Mask
+cp_tramp:
+        add     esp, 16
+
+        pop     edi
+        pop     esi
+        pop     ebx
+        pop     ebp
+        ret     8
 
 ; ULONG vxd_set_time_out(PVOID callback, ULONG centiseconds, ULONG refdata)
 ;   VMM calls the callback when the time is up; it is a one-shot, so the

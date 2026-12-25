@@ -160,6 +160,15 @@ void VscOn9x_Poll(void)
 /* ------------------------------------------------------------------ *
  * bring-up
  * ------------------------------------------------------------------ */
+
+/* A modern device's windows are physical addresses and a VxD reaches them
+ * through VMM's _MapPhysToLinear; the same hook is what the physical-address
+ * probe uses to map an answer back and check it */
+static u32 vscon_map_phys(u32 phys, u32 bytes)
+{
+    return (u32)vxd_map_phys(phys, bytes, 0);
+}
+
 static int vscon_start(void)
 {
     vdev32_t *v;
@@ -172,6 +181,8 @@ static int vscon_start(void)
 
     v9x_log("\r\nVSCON9X: virtio-console VxD for Windows 9x\r\n");
 
+    v32_map_phys = vscon_map_phys;
+    v32_pte_of = vxd_pte_of;        /* the probe below needs both hooks */
     v32_scan();
     v = v32_find(VTYPE_CONSOLE, 0);
     if (!v) {
@@ -189,9 +200,9 @@ static int vscon_start(void)
     v9x_log("\r\n");
     cons = v;
 
-    mem = (u8 *)vxd_page_alloc(VSCON9X_PAGES,
-                               PageContig | PageFixed | PageLocked | PageZeroInit, &phys);
-    if (!mem || !phys) {
+    mem = (u8 *)vxd_page_alloc(VSCON9X_PAGES, VXD_ALLOC_FLAGS,
+                               VXD_ALLOC_ALIGN, VXD_ALLOC_ANY, &phys);
+    if (!mem) {
         v9x_log("VSCON9X: no contiguous page locked memory\r\n");
         return -1;
     }
@@ -201,9 +212,20 @@ static int vscon_start(void)
     loghex(phys, 8);
     v9x_log("\r\n");
 
+    /* The receive buffer is handed to the device as a *physical* address, and
+     * _PageAllocate's PhysAddr output comes back 0 on this machine - which this
+     * driver used to read as "no memory" and stop on.  It was a wrong
+     * conclusion twice over: the memory is there, and its physical address is
+     * simply not the linear one.  VXD_ALLOC_FLAGS makes VMM report it, and
+     * v32_phys_claim() checks it against the page table before it is used
+     * (win9x/common/virtio32.c). */
     v9x_mem = mem;
     v9x_mem_phys = phys;
     v9x_mem_size = VSCON9X_MEM_SIZE;
+    if (v32_phys_claim((u32)mem, v9x_mem_size, &v9x_mem_phys) < 0) {
+        v9x_log("VSCON9X: no physical address for the receive buffer: stopping\r\n");
+        return -1;
+    }
     vx.arena_next = 0;
 
     if (v32_setup(v, 0)) {
