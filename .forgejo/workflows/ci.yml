@@ -25,6 +25,18 @@
 #               need no DDK at all (console, input, rng, virtio-gpu,
 #               virtio-9p) are built and their DDB checked (the .MPD link needs
 #               the closed 98/ME DDK, so it is not part of public CI)
+#   release     the download artifacts, after both builds are green: one
+#               `tar.zst` and one `zip` per guest, packed by
+#               tools/make_release.sh from an explicit file list (never a
+#               `build/*` glob - that directory also holds the 700 MB test
+#               image).  Each archive carries a MANIFEST.txt with the file
+#               list, the checksums and the CONFIG.SYS / SYSTEM.INI lines,
+#               plus the documentation.  A tag also attaches them to the
+#               release through the Forgejo API.  The two SCSIPORT miniports
+#               are only in the win9x archive when the runner has the closed
+#               DDK (`win9x-rig.yml` runs on such a machine and packs the
+#               complete set); without it MANIFEST.txt says what is absent
+#               rather than shipping a bundle that quietly lacks a driver.
 #
 # The DOS tests need no hardware and no display: FreeDOS boots from a
 # generated floppy, results come back on COM1 and are checked with grep.  A
@@ -138,3 +150,72 @@ jobs:
             build/*.vxd
             build/*.map
           if-no-files-found: ignore
+
+  # ---------------------------------------------------------------- release --
+  # The bundles a user downloads: a tar.zst and a zip for DOS, the same two for
+  # Windows 9x.  It runs after both builds are green (it packs what they built,
+  # so a broken build must not produce a "release"), and it is the same
+  # tools/make_release.sh anyone can run by hand - which is how it was tested.
+  release:
+    runs-on: docker
+    container:
+      image: debian:trixie-slim
+    needs: [dos-tests, win9x-build]
+    steps:
+      - name: install prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip zip xz-utils zstd nasm \
+            qemu-system-x86 python3 mtools dpkg file git make
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          # the archive's version string is `git describe`
+          fetch-depth: 0
+      - name: fetch toolchain
+        run: |
+          bash tools/ci_deps.sh
+          echo "$HOME/tools/ow/binl" >> "$GITHUB_PATH"
+      - name: build the DOS side
+        run: bash tools/build_dos.sh all
+      - name: build the 9x side
+        env:
+          # A public runner has no 98/ME DDK, so the two SCSIPORT miniports
+          # cannot be linked here; everything else (the five VxDs and the NDIS
+          # miniport) needs no DDK.  `|| true` because the script stops at the
+          # first target that needs one, and what it did build is what we pack.
+          DDKROOT: /nonexistent
+        run: bash tools/build_win9x.sh all || true
+      - name: pack the archives
+        env:
+          # a runner without the DDK still produces a usable bundle, and
+          # MANIFEST.txt names the two files that are not in it
+          ALLOW_PARTIAL: "1"
+        run: bash tools/make_release.sh all
+      - name: what was packed
+        run: |
+          ls -l build/release
+          cat build/release/SHA256SUMS
+          for z in build/release/*.zip; do
+            echo "=== $z"
+            unzip -l "$z" | sed -n '1,40p'
+          done
+      - name: upload the bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtio9x-release-bundles
+          path: |
+            build/release/*.tar.zst
+            build/release/*.zip
+            build/release/SHA256SUMS
+          if-no-files-found: error
+      - name: attach them to the release (tags only)
+        # the same API call a `gitea release` would make; it replaces an asset
+        # of the same name, so re-running a tag is safe
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          FORGEJO_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_TAG: ${{ github.ref_name }}
+        run: bash tools/make_release.sh upload

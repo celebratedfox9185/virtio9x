@@ -53,6 +53,10 @@ on:
         description: "the test's own argument (gpu: vga|pci|gl-vga|gl-pci, 9p: 1|modern, input: mouse|tablet|keyboard)"
         type: string
         default: ""
+      pack:
+        description: "also pack the complete Windows 9x bundle (tar.zst + zip) - this runner has the DDK, so it is the one place the two SCSIPORT miniports can be in the archive"
+        type: boolean
+        default: false
 
 concurrency:
   # one 9x machine, and QEMU write-locks the image: never two of these at once
@@ -141,3 +145,25 @@ jobs:
             build/vcon-*.log
             build/*.png
           if-no-files-found: ignore
+
+      # The complete 9x bundle: ci.yml packs one too, but its runner has no
+      # closed DDK, so the two SCSIPORT miniports are missing from that archive.
+      # This runner has one, and that is the difference the input is for.
+      - name: pack the complete 9x bundle
+        if: ${{ inputs.pack }}
+        run: |
+          bash tools/build_win9x.sh all
+          bash tools/make_release.sh win9x
+          ls -l build/release
+          cat build/release/SHA256SUMS
+
+      - name: upload the 9x bundle
+        if: ${{ inputs.pack }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtio9x-win9x-bundle
+          path: |
+            build/release/*.tar.zst
+            build/release/*.zip
+            build/release/SHA256SUMS
+          if-no-files-found: error
