@@ -94,6 +94,29 @@ Four checks keep it honest:
   *inside* them does not say `Class=SCSIAdapter`.  It immediately caught the
   release built an hour earlier missing `OEMSETUP.INF`, which is the point.
 
+### Both virtio transports claimed, not just the legacy one
+
+The INFs listed only the legacy ids (`1af4:1004`, `1af4:1001`, `1af4:1000`) on
+the reasoning that a modern-only function has capability-list BARs instead of
+the 0.9.5 I/O window "this driver drives".  The driver drives both:
+`win9x/common/virtio32.c` branches on `v->modern` for the queue registers, the
+notify doorbell (`notify_off_multiplier`) and the device's own configuration
+(`v32_cfg_read8/16/32`), so the same code runs against a function with no I/O
+BAR at all.  Measured, not asserted - the VxDs have been run against a
+modern-only function (virtio-input is modern-only, `1af4:1052`), and the pack's
+DOS drivers ship a modern build.
+
+What that cost: a machine handed the modern-only function gets *no driver
+offered* - it is not "the driver fails", it is "the installer never matches" -
+and the machine that matters is a fresh install whose disk is on a modern-only
+virtio controller, which is exactly what Proxmox hands a guest
+(`disable-legacy=on` is the default for a virtio function behind a PCIe port).
+So `VSCSI9X.INF`, `VBLK9X.INF`, `VNET9X.INF` and `OEMSETUP.INF` claim both
+(`1048`/`1042`/`1041` next to `1004`/`1001`/`1000`), the network INF grows a
+second model section because `Ndi\DeviceID` has to name the id of the function
+actually present, and `INF-MODERN` in `tools/check_pitfalls.py` fails a build
+that claims one transport and not the other.
+
 ### Next
 
 * the isolation test on the reporting machine (`qm set 212 --ide0 none`, boot):

@@ -16,10 +16,14 @@
 ;
 ; The file goes into WINDOWS\SYSTEM (DirID 11), next to NDIS.VXD.
 ;
-; Only the legacy (transitional) virtio-net device is claimed: 1af4:1000 with
-; the subsystem id 1af4:0001.  The modern-only device (1af4:1041) has
-; capability-list BARs instead of the 0.9.5 register window this driver
-; drives, and is deliberately not matched.
+; Both virtio-net functions are claimed: the transitional 1af4:1000 with the
+; subsystem id 1af4:0001 (virtio type 1 = net) and the modern-only 1af4:1041
+; (0x1040 + 1).  The MAC and the link bit are device-configuration fields, and
+; win9x/common/virtio32.c reads them through whichever window the function has
+; (v32_cfg_read*, v->modern); the miniport itself has been run against the
+; modern transport.  A machine handed the transitional function is matched by
+; the first model line, one handed the modern-only function (disable-legacy=on,
+; the default for a virtio function behind a PCIe port) by the second.
 
 [version]
 signature  = "$CHICAGO$"
@@ -32,15 +36,29 @@ DriverVer  = 12/23/2026
 %Virtio9x% = Virtio9x
 
 [Virtio9x]
-%Vnet9x.DeviceDesc% = vnet9x.ndi, PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4
+%Vnet9x.DeviceDesc% = vnet9x.ndi,  PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4
+%Vnet9x.DeviceDesc% = vnet9x.ndi2, PCI\VEN_1AF4&DEV_1041&SUBSYS_00011AF4
 
 [vnet9x.ndi]
 AddReg    = vnet9x.ndi.reg, vnet9x.driver.reg, vnet9x.pci.reg
 CopyFiles = vnet9x.copyfiles
 Description = %Vnet9x.DeviceDesc%
 
+; the modern-only function builds the same node, but Ndi\DeviceID has to name
+; *its* hardware id: NDIS matches the installed device by that value, and a
+; node naming the other function binds nothing
+[vnet9x.ndi2]
+AddReg    = vnet9x.ndi2.reg, vnet9x.driver.reg, vnet9x.pci.reg
+CopyFiles = vnet9x.copyfiles
+Description = %Vnet9x.DeviceDesc%
+
 [vnet9x.ndi.reg]
 HKR,Ndi,DeviceID,,"PCI\VEN_1AF4&DEV_1000&SUBSYS_00011AF4"
+HKR,Ndi,Service,,"VNET9X"
+HKR,,AdapterCFID,,0011AF4
+
+[vnet9x.ndi2.reg]
+HKR,Ndi,DeviceID,,"PCI\VEN_1AF4&DEV_1041&SUBSYS_00011AF4"
 HKR,Ndi,Service,,"VNET9X"
 HKR,,AdapterCFID,,0011AF4
 

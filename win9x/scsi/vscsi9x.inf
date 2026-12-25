@@ -19,13 +19,26 @@
 ; headless test rig see tests/win9x_deploy.py, which does the same with a
 ; registry file instead of the wizard.
 ;
-; The hardware IDs: the legacy virtio function is 1af4:1004 and its subsystem
-; device id carries the virtio type (8 = scsi, the "...&SUBSYS_00081AF4"
-; entries - QEMU reports 1af4:0008 there, and Windows prints that dword as the
-; subsystem device then the subsystem vendor).  Only the legacy-transport IDs
-; are listed: 1af4:1048 is the modern-only transport, whose BARs carry the
-; capability structures instead of the 0.9.5 register window this driver
-; drives, so it is deliberately not claimed here.
+; The hardware IDs: the transitional virtio function is 1af4:1004, the
+; modern-only one is 1af4:1048 (modern numbering is 0x1040 + the virtio device
+; id, 8 = scsi).  The subsystem device id carries the virtio type - the
+; "...&SUBSYS_00081AF4" entries - QEMU reports 1af4:0008 there, and Windows
+; prints that dword as the subsystem device then the subsystem vendor.
+;
+; *Both* are claimed, because the driver drives both.  The 32-bit transport in
+; win9x/common/virtio32.c reads a device's own configuration out of whichever
+; window its function has (v32_cfg_read8/16/32 branch on v->modern: MMIO at
+; m_device for a modern function, the 0.9.5 I/O window for a transitional one)
+; and the queue setup follows the same split, so a function with no I/O BAR at
+; all - which is what "modern-only" means - is as usable as the old one.  That
+; is measured, not asserted: the VxDs have been run against a modern-only
+; function (virtio-input is modern-only, 1af4:1052) and the pack's DOS drivers
+; ship a modern build.  A host presenting the transitional function (QEMU's
+; default, disable-legacy=auto/off) is matched by the 1af4:1004 entries, one
+; presenting the modern-only function (disable-legacy=on - the default for a
+; virtio function behind a PCIe port, and what Proxmox uses) by the 1af4:1048
+; ones.  A guest that lists only the legacy ids is simply not offered a driver
+; on such a machine, which is a silly way to lose.
 
 [Version]
 Signature="$CHICAGO$"
@@ -57,6 +70,8 @@ VSCSI9X.MPD = 1
 %VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004
 %VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4
 %VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00000000
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1048
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1048&SUBSYS_00081AF4
 
 [VSCSI9X.Install]
 CopyFiles = VSCSI9X.Files

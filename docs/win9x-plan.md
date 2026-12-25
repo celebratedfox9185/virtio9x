@@ -170,11 +170,26 @@ values on the device node, and `DestinationDirs` `12`:
 
 DirID 12 is `WINDIR\SYSTEM\IOSUBSYS` (confirmed from the 98 SE CD: that is
 where `SCSIPORT.PDR` ships).  `win9x/scsi/vscsi9x.inf` is that file for
-virtio-scsi; the hardware IDs are `PCI\VEN_1AF4&DEV_1004` with
-`SUBSYS_00081AF4` (the subsystem device id carries the virtio type, 8 = scsi;
-QEMU reports `1af4:0008` for `virtio-scsi-pci`).  Only the legacy transport is
-claimed: `1af4:1048` is the modern-only device, whose BARs are capability
-structures rather than the 0.9.5 register window this driver drives.
+virtio-scsi; the hardware IDs are `PCI\VEN_1AF4&DEV_1004` (transitional) and
+`PCI\VEN_1AF4&DEV_1048` (modern-only - the modern numbering is `0x1040` + the
+virtio device id), with `SUBSYS_00081AF4` (the subsystem device id carries the
+virtio type, 8 = scsi; QEMU reports `1af4:0008` for `virtio-scsi-pci`).
+
+**Both transports are claimed**, and that is a policy change: the first INFs
+listed only the legacy ids, on the reasoning that a modern-only function has
+capability-list BARs instead of the 0.9.5 window "this driver drives".  The
+*driver* drives both, though - `win9x/common/virtio32.c` branches on
+`v->modern` for the queue registers, the notify doorbell and the device's own
+configuration (`v32_cfg_read8/16/32`), so the same `.MPD` runs on a function
+with no I/O BAR at all.  Claiming only the legacy ids meant that a machine
+handed the modern-only function - which is what QEMU does when the function sits
+behind a PCIe port (`disable-legacy=on`), and what a Proxmox guest gets - was
+offered no driver at all, at the one moment it matters: a fresh install whose
+disk is on that controller.  `tools/check_pitfalls.py` (`INF-MODERN`) now fails
+a build where one transport is claimed and the other is not, for all three
+device-noded drivers, and `INF-OEMSETUP-IDS` compares the two id sets of a
+device family (`1004`+`1048`, `1001`+`1042`) between the setup disk and the
+per-driver INFs.
 
 For the headless test rig, `tests/win9x_deploy.py` does the same thing without
 the wizard: the .MPD goes into `WINDOWS/SYSTEM/IOSUBSYS` with mtools while the

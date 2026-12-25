@@ -29,11 +29,17 @@
 ;   * signature="$Windows 95$", not "$CHICAGO$".  That is the form 9x's setup
 ;     reads off a driver disk; the per-driver INFs keep $CHICAGO$.
 ;
-; Both hardware ids below are the *legacy* (transitional) virtio functions.
-; 1af4:1048 and 1af4:1042 are modern-only: their BARs carry capability
-; structures instead of the 0.9.5 register window these drivers drive, so they
-; are deliberately not claimed.  QEMU presents the transitional functions when
-; the device is not forced modern-only (`disable-legacy=off`).
+; Both transports are offered for both devices - 1af4:1004 / 1af4:1048 for
+; virtio-scsi and 1af4:1001 / 1af4:1042 for virtio-blk - because the drivers
+; drive either: win9x/common/virtio32.c reads the device's configuration and
+; sets its queues up out of the window the function actually has (v->modern).
+; A transitional function has the 0.9.5 I/O window; a modern-only one has no
+; I/O BAR at all and is driven through its capability windows.  QEMU hands out
+; the transitional function by default (`disable-legacy=auto`/`off`) and the
+; modern-only one when the function is forced modern (`disable-legacy=on`,
+; which is also what a virtio function behind a PCIe port defaults to).  Both
+; id sets are here for exactly that reason: the machine that needs this disk
+; most is a fresh install whose disk sits on a modern-only virtio controller.
 
 [Version]
 Signature="$Windows 95$"
@@ -47,9 +53,13 @@ Provider=%Virtio9x%
 %VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004
 %VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4
 %VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00000000
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1048
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1048&SUBSYS_00081AF4
 %VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001
 %VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_00021AF4
 %VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_10021AF4
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1042
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1042&SUBSYS_00021AF4
 
 [VSCSI9X.Install]
 CopyFiles=VSCSI9X.Files

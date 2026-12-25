@@ -399,10 +399,13 @@ if not re.search(r"DevLoader\s*,\s*,\s*\*IOS", oem_text, re.I):
 oem_ids = hw_ids(oem_text)
 if not oem_ids:
     fail("INF-OEMSETUP-IDS", oem, 0, "no hardware ids in the models section")
-for rel, dev in (("win9x/scsi/vscsi9x.inf", "DEV_1004"),
-                 ("win9x/blk/vblk9x.inf", "DEV_1001")):
-    driver_ids = {i for i in hw_ids("\n".join(read(rel))) if dev in i.upper()}
-    disk_ids = {i for i in oem_ids if dev in i.upper()}
+for rel, devs in (("win9x/scsi/vscsi9x.inf", ("DEV_1004", "DEV_1048")),
+                  ("win9x/blk/vblk9x.inf", ("DEV_1001", "DEV_1042"))):
+    def in_family(ids):
+        return {i for i in ids if any(d in i.upper() for d in devs)}
+
+    driver_ids = in_family(hw_ids("\n".join(read(rel))))
+    disk_ids = in_family(oem_ids)
     missing = driver_ids - disk_ids
     extra = disk_ids - driver_ids
     if missing:
@@ -413,6 +416,27 @@ for rel, dev in (("win9x/scsi/vscsi9x.inf", "DEV_1004"),
         fail("INF-OEMSETUP-IDS", oem, 0,
              "the setup disk offers %s, which %s does not"
              % (", ".join(sorted(extra)), rel))
+
+# --- rule 21: both virtio transports are claimed ------------------------
+# A virtio function is either *transitional* (1af4:100x, the 0.9.5 I/O window
+# plus the modern capability windows) or *modern-only* (1af4:104x, capability
+# windows and no I/O BAR at all) - QEMU picks by disable-legacy, and a function
+# behind a PCIe port defaults to modern-only, which is what Proxmox hands a
+# guest.  The 9x transport in win9x/common/virtio32.c drives either window
+# (v->modern), so a driver that lists only the legacy id is simply not offered
+# a driver on half the machines it runs on - and the one machine that needs it
+# most is a fresh install whose disk is on a modern-only controller.  Both id
+# sets belong in the INF, for every driver that has one.
+for rel, legacy, modern in (("win9x/scsi/vscsi9x.inf", "DEV_1004", "DEV_1048"),
+                            ("win9x/blk/vblk9x.inf", "DEV_1001", "DEV_1042"),
+                            ("win9x/net/vnet9x.inf", "DEV_1000", "DEV_1041")):
+    ids = hw_ids("\n".join(read(rel)))
+    has_legacy = any(legacy in i.upper() for i in ids)
+    has_modern = any(modern in i.upper() for i in ids)
+    if has_legacy != has_modern:
+        fail("INF-MODERN", rel, 0,
+             "claims %s but not %s (or the other way round): the driver drives "
+             "both transports" % (legacy, modern))
 
 for w in warnings:
     print("warning: " + w)

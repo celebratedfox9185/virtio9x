@@ -4,9 +4,16 @@
 ; Same shape as VSCSI9X.INF (see the notes there): the .MPD is an IOS port
 ; driver, the file goes to WINDIR\SYSTEM\IOSUBSYS (DirID 12) and the device
 ; node carries DevLoader=*IOS plus PortDriver=<the file>.  The only difference
-; is which function is claimed: virtio-blk's legacy PCI id is 1af4:1001, and
-; its subsystem device id carries the virtio type (2 = block), which is what
-; the SUBSYS_ entries below name.
+; is which function is claimed: virtio-blk's transitional PCI id is 1af4:1001
+; and its modern-only one is 1af4:1042 (0x1040 + 2); the subsystem device id
+; carries the virtio type (2 = block), which is what the SUBSYS_ entries name.
+;
+; Both are claimed.  The capacity of the disk is a device-configuration field
+; and v32_cfg_read32() reads it out of the window the function actually has, so
+; a modern-only virtio-blk - no I/O BAR at all - works here; the spec's
+; atomic-write rule for a 1af4:1042 function is a promise to the *host* about
+; write atomicity, and a guest that does not rely on it loses nothing.  See the
+; long note in vscsi9x.inf.
 
 [Version]
 Signature="$CHICAGO$"
@@ -33,9 +40,10 @@ VBLK9X.MPD = 1
 %VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001
 %VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_00021AF4
 %VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_10021AF4
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1042
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1042&SUBSYS_00021AF4
 
-; the modern-only transport (1af4:1042) is deliberately not claimed: its BARs
-; are capability structures, not the 0.9.5 register window this driver drives
+; both transports are listed above (1af4:1001 transitional, 1af4:1042 modern)
 
 [VBLK9X.Install]
 CopyFiles = VBLK9X.Files
