@@ -8,6 +8,158 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 5b): the two deep reviews, and what they found that the first pass missed
+
+The round-5 pass reviewed the tree by hand.  Two read-only adversarial reviews
+(one per guest) then went over the same ground with fresh eyes and a full
+budget, and between them found **seventeen more real bugs** (and one contract
+gap) - several of them in code the test suite cannot reach, which is the
+category worth having a reviewer for.  Everything below was re-verified
+against the source before it was touched; one of the two reviews' findings was
+checked and **refuted** (see the end).
+
+### The DOS side
+
+* `dos/common/vfat.c` - **the 8.3 alias could be 13 characters in a 13 byte
+  buffer.**  With a generation suffix ("~NN") the base was capped at 6, so
+  `readme` + `~01` + `.txt` = 13 characters: `cand[13]` (one past the array)
+  and then `alias[13]` - and `alias` is followed by the entry's `parent` byte,
+  so a name that needed a suffix was **re-parented into the wrong directory**.
+  Two host names whose aliases collide and that end in a three character
+  extension are enough (the compare is case-insensitive, so `README.TXT` next
+  to `readme.txt`).  The base now gives way at 5 and `m` is capped at 12, which
+  is what an 8.3 name is.
+* `dos/9p/v9pfat_drv.c` - **a request that crosses a 64K boundary wrote the
+  second sector to the wrong address.**  The copy added to the *offset* only
+  (`trans.off + i * 512`), so a request starting at `off = 0xFE00` put sector 1
+  at the start of the same segment: the caller's bytes went somewhere else and
+  the ones it asked for were never written.  DOS block device requests are
+  allowed to cross, so the address is carried as a linear one now and split
+  again per sector (a sector never straddles the boundary), with a bound check
+  for an address a segment cannot name.
+* `dos/common/vfat.c` - **a file in a subdirectory was opened by its bare
+  basename**, which walks from the 9P *root*: a nested `a/inner.txt` either
+  failed to open or - if the root had a file of that name - silently served
+  that file's bytes as its content.  The entry's full path is built from the
+  `parent` chain now.
+* `dos/common/vnet.c` + `dos/net/vnet_drv.c` - **a completion that carried no
+  frame stalled the receive path forever.**  `vnet_rx_poll()` returned 0 both
+  for "nothing arrived" and for "a header-only completion", and the used entry
+  is consumed either way, so the buffer was never posted again and no frame
+  ever arrived after it.  The poll returns -1 for the empty case now and the
+  tick re-posts.
+* `dos/common/vserial.c` - `max_nr_ports` was read at config offset 8, which
+  is `emerg_wr` (a write-only console-emergency register): QEMU answers 0, the
+  clamp turned that into "one port", and the log was right for the wrong
+  reason.  Offset 4 is the field.
+* `dos/common/vgpu.c` - `RESOURCE_CREATE_BLOB` submitted 40 bytes for a 32
+  byte wire struct, so the last 8 bytes on the wire were stack garbage.  Never
+  taken on these rigs (no host has `RESOURCE_BLOB`), which is why nothing saw
+  it.
+* `dos/common/util.c` - the segment bump after a 64K wrap was `n / 16` instead
+  of one segment (0x1000), which continues the copy low by the old offset.
+  Latent (no caller passes more than 0x4000 in one go), fixed anyway.
+* `dos/common/vinput.c` - `vinput_name(dst, 0)` underflowed to `size = 0xFFFF`
+  and wrote `dst[0xFFFF]`.  A guard.
+
+### The 9x side
+
+* `win9x/scsi/vscsi9x.c` - **the target came from `Srb->PathId`.**  PathId is
+  the *bus* (the adapter declares one, so it is 0 for every request) while
+  `TargetId`/`Lun` are the target and LUN: every command went to target 0 /
+  LUN 0, so a second virtio-scsi disk was invisible and its I/O was sent to the
+  first one.  The file's own comment ("PathId carries the target here", "we
+  scan the targets in HwInitialize") was wrong on both counts - SCSIPORT scans
+  the targets it is told about itself.
+* `win9x/scsi/vscsi9x.c`, `win9x/blk/vblk9x.c` - **the device extension was
+  used before it was initialised**: `ext->found` is the first thing both
+  `*FindAdapter` functions read, and SCSIPORT is not documented to hand over
+  zeroed memory.  A stale non-zero byte would have registered the adapter with
+  a garbage `vdev32_t` - a random I/O base and ring addresses written to a
+  device.  Both zero the extension now, and both set
+  `ConfigInfo->NeedPhysicalAddresses = TRUE`, which is the flag that tells the
+  port driver we translate SRB buffers ourselves (the field is in 9x's
+  `srb.h`, and it is what makes the `srb32.c` walk the documented way to do
+  it).
+* `win9x/rng/vrng9x.c` - **the arena was too small for the queue it sizes
+  for.**  A 1024 entry legacy ring needs `region` 28676 plus a page for the
+  alignment, i.e. 33284 bytes from the start of the block; 8 pages is 32768,
+  so `v32_q_setup()` could never succeed and the VxD could never come up.  16
+  pages now.  (It has never been seen to run - `docs/win9x-vxd-load.md` lists
+  only input, gpu and 9p as having done so - and this is one reason why.)
+* `win9x/net/vnet9x.c` - **`MiniportTransferData` served a single global
+  "current frame".**  Two indications before a protocol drained the first one
+  left the second's bytes in that buffer, so a `TransferData` for the first
+  returned the wrong frame's data (and `receive_context` was ignored
+  altogether).  The driver keeps four frames now and the indication's
+  `MacReceiveContext` is the slot, which is the model NDIS describes.  Also
+  fixed there: the header-only completion counter in `poll_receive()` could
+  never fire (the loop's `>= 0` condition swallowed -3).
+* `win9x/common/virtio32.c` - **a timed-out request made the next one report
+  success with the wrong answer.**  `v32_submit()` did not check which
+  descriptor the used entry belonged to, so after a timeout the stale entry
+  was consumed as the answer to the *next* request and its response buffer was
+  handed back as that request's.  The id is checked now (a mismatch is -3 and a
+  once-only log), and a queue that has lost a request is marked broken so the
+  later submits fail immediately instead of spinning 200M times each.  The
+  full fix is a device reset after a timeout (virtio 1.0 says so explicitly);
+  what is here is the honest half - *detected* failure instead of silent wrong
+  data - and the log says the device needs a reset.
+* `win9x/blk/vblk9x.c` - READ(6)/WRITE(6) with a length byte of 0 means 256
+  blocks (SCSI-2), not "no data": the request was completed successfully with
+  no transfer.  And the capacity bound `lba + count > sectors_lo` can wrap
+  (LBA 0xFFFFFFFF + 1), so it is a subtraction now.
+* `win9x/input/vinput9x.c` - the "one page is enough" fallback could never
+  satisfy two modern queues (two 256 entry regions plus the staging offset is
+  over 13K): it turned a clear "no memory" into a queue-setup failure two
+  steps later.  8 pages.
+
+### Refuted
+
+One review reported that `v32_scsi_cmd()`/`dos/common/vscsi.c` read the
+response's `status`/`response`/`sense` two bytes early (at 10/11/12 instead of
+8/9/10), on the theory that `virtio_scsi_resp_cmd` has no `status_qualifier`.
+It does have one - `docs/86box-virtio-bugs.md` documents the layout as
+`sense_len` (le32) at 0, `residual` at 4, `status_qualifier` (le16) at 8,
+`status` at 10, `response` at 11, `sense` at 12, and that page exists because
+the 86Box device was the thing that got it wrong.  The code is right and the
+finding is closed as wrong.
+
+### Documented rather than changed
+
+These findings are real but are *design* decisions to make deliberately, not
+edits to slip in with a bug fix, so they are written down here:
+
+* the DOS core's timeout path (`vq.c`, `virtio1.c`) also leaves the queue out
+  of step - it already fails *loudly* (`-3` on the id check) rather than
+  returning a wrong answer, so nothing is corrupted, but the only real fix is a
+  queue reset, and in a 64K DOS driver that is a project (the 9x side got the
+  detection half above);
+* `VGPU.EXE`'s present-from-the-timer runs a blocking virtio command inside
+  the `INT 08h` handler with interrupts off, and its timeout is 30 s: a device
+  that never answers hangs the machine instead of dropping a frame.  The
+  test's `SYNC=3` run passes, so it is a bound to tighten, not a broken path;
+* the five 9x VxDs never return their `_PageAllocate` block in
+  `SYS_DEVICE_EXIT` (the handle is not kept), and `asm16.asm`'s `lin_copy`
+  would mis-handle a single copy that crosses a 64K boundary (no caller can
+  reach it today);
+* the DOS packet driver's `driver_info` (AH=1) and `get_statistics` (AH=6)
+  return an **offset** in `SI` while the entry stub restores the caller's `DS`
+  before the `iret` - the Crynwr spec says those calls return the driver's
+  `DS:SI`.  Our own `PKTTEST` never dereferences `SI`, so the test cannot see
+  it and a real client (mTCP, Trumpeter) that reads the adapter name or the
+  counters would read the caller's segment.  The fix is in
+  `dos/net/vnet_hdr.asm` (load the driver's `DS` for those two functions, or
+  put the far pointer in `ES:DI`, which the stub does return) - and it needs a
+  client that actually reads it to be worth changing, so it is written down
+  rather than guessed at;
+* both reviews also flagged `win9x/net/vnet9x.c`'s indication passing
+  `LookaheadBufferSize == PacketSize`, i.e. telling NDIS the whole frame is the
+  lookahead - which is why `MiniportTransferData` never runs in the tests and
+  why the frame-ring bug above could hide for so long.  That is a deliberate
+  trade (a frame fits in one buffer, so no protocol needs the rest), not a bug,
+  but it is the reason the tests cannot see that path.
+
 ## 2026-12-25 (round 5): a review round - four bugs, and the bundles CI was missing
 
 Round 4 ended with the 9x list.  This round was a *review* round: virtio-scsi
