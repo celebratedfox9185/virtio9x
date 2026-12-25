@@ -115,12 +115,18 @@ it tractable:
   directory writes are parsed back into create/delete/rename/metadata ops.
   Read-only mode first (no `.metadata` needed at all), then read-write.
 
-Effort: **L** read-only for DOS, **XL** read-write; 9x reuses the whole thing
-once the miniport links, because it is *still just a disk*.
+Effort: **L** read-only for DOS, **XL** read-write.  Since 2026-12-25 the 9x
+side is *not* a second implementation at all: `dos/common/{v9p.c,vfs.c,vfat.c}`
+are compiled a second time against the 9x transport
+(`win9x/inc/v9p32compat.h`, `tools/build_win9x.sh 9p`) and `V9P9X.VXD` mounts the
+share and reads the volume back on 98 - so what is left on 9x is not the code
+but the *drive letter*, which is a property of the storage stack it has to go
+through (`docs/dos-9p.md` §8: IOS and a port driver bound to a device instance,
+and this machine's 98 install enumerates no PCI function at all).
 
 | Device | What it buys | DOS | 9x |
 |---|---|---|---|
-| **virtio-9p** + FAT synthesis | mount a host directory as a drive letter | L (RO), XL (RW) | free once the miniport links |
+| **virtio-9p** + FAT synthesis | mount a host directory as a drive letter | **done (RO)** - `V9PFAT.SYS` + `tests/run_all.sh 9pfat` | **the same three files, recompiled** (`V9P9X.VXD`); the share mounts and the volume reads back on 98 - what is missing is 9x's own storage stack binding it (drive letter, `docs/dos-9p.md` §8) |
 | **virtio-fs** (same layer, other transport) | same, higher performance | +M | " |
 | **virtio-balloon** | return unused DOS memory / 9x pages to the host | M (XMS/EMS reporting is mostly cosmetic) | M (VMM page lists) - low value, skip unless asked |
 

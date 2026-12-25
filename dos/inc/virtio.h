@@ -356,23 +356,10 @@ u16 __cdecl seg_cs(void);
  * VNET.SYS's: two 1024-entry rings do not fit in a driver's 64K segment.
  * ------------------------------------------------------------------ */
 /* virtio-9p (dos/common/v9p.c): a 9P2000.L client over one queue - the host
- * directory QEMU's -virtfs serves, one request/reply pair at a time */
-int  __cdecl v9p_init(vdev_t *v);
-const char *__cdecl v9p_mount_tag(void);
-int  __cdecl v9p_version(void);
-int  __cdecl v9p_attach(u32 fid, const char *aname);
-int  __cdecl v9p_walk(u32 fid, u32 newfid, const char *name);
-int  __cdecl v9p_open(u32 fid, u32 flags);
-int  __cdecl v9p_read(u32 fid, u32 off, void *dst, u32 count, u16 max);
-int  __cdecl v9p_readdir(u32 fid, u32 off_lo, u32 off_hi, void *dst, u32 count,
-                         u16 max);
-int  __cdecl v9p_clunk(u32 fid);
-int  __cdecl v9p_walkpath(u32 fid, u32 newfid, const char *path);
-int  __cdecl v9p_getattr(u32 fid, u32 *mode, u32 *size, u32 *mtime);
-int  __cdecl v9p_is_modern(void);
-u16  __cdecl v9p_dirent(const u8 *p, const u8 **name, u16 *name_len);
-u32  __cdecl v9p_dirent_offset(const u8 *p);
-u32  __cdecl v9p_dirent_offset_hi(const u8 *p);
+ * directory QEMU's -virtfs serves, one request/reply pair at a time.  The
+ * prototype list is in a header of its own because the 9x build of the same
+ * source calls it too (see dos/inc/v9p_api.h). */
+#include "v9p_api.h"
 
 /* virtio-input (dos/common/vinput.c): the event queue, 8-byte events, plus
  * the device's configuration request window (its name, its event bits and a

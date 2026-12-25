@@ -369,11 +369,177 @@ a driver can present 2D through `TRANSFER_TO_HOST_2D` and later grow a 3D HAL
 that submits streams into a context, because both use the same control queue
 and the same engine choice.
 
-## 5. Windows 9x: the same core, a DIB-engine display driver
+## 5. Windows 9x: the same core, and a VxD that puts pixels on the scanout
 
-The 9x side is designed, not written: 9x's own display stack gives a driver
-almost exactly the shape the DOS side already has, which is why this is a port
-rather than a project.
+9x's own display stack gives a driver almost exactly the shape the DOS side
+already has, which is why this is a port rather than a project.  What is
+written today is the *device* half of it, and it runs on the machine:
+`win9x/gpu/vgpu9x.c` over `win9x/common/vgpu32.c`, which is the same command
+layer as `dos/common/vgpu.c` - the same requests, the same fence rule, the same
+format table, and (through `dos/inc/vgpu_wire.h`) the same definitions, so the
+2D path, the format probe, the capsets and the 3D plumbing exist on both guests
+as one piece of code.
+
+| | DOS (real mode, 16-bit) | Windows 9x (32-bit VxD) |
+|---|---|---|
+| what runs today | `VGPU.EXE`, a VBE provider on `INT 10h` | `VGPU9X.VXD`: device bring-up, format probe, resource + scanout, colour bars |
+| the program's view | VBE (`4F00`-`4F07`, `4FF0`-`4FF2`) | *not yet*: GDI is the next step, and it is the DDI (below) |
+| the pixels it draws into | a 64 KB banked window, or the LFB | the VxD's own page-locked framebuffer, drawn into directly |
+| the guest-side framebuffer | a shadow in guest RAM above 1 MB | the same shape: a page-locked, page-contiguous block |
+| what proves it | `tests/run_all.sh gpu` / `gpu_sync` | `tests/win9x_gpu.sh` (same checker, same claims) |
+
+### 5.1 What the VxD does, and what it deliberately does not
+
+`VGPU9X.VXD` is a *complete, testable device driver first*, for the same reason
+`vinput9x.vxd` was: what a 9x display driver needs on top of the device (GDI's
+DIB engine, `BeginAccess`/`EndAccess`, the mode list, the DDI entry points) is a
+different kind of work, and none of it can be debugged until the pixels really
+reach the host.  So it:
+
+* finds the virtio-gpu function and brings the **modern (virtio 1.0)** transport
+  up - the same capability walk, `FEATURES_OK`, per-queue addresses and notify
+  multiplier that `vinput9x.vxd` uses (virtio-gpu is modern-only, like
+  virtio-input);
+* asks the *device* which 2D pixel format it accepts instead of assuming one,
+  and builds a mode's colours from the negotiated masks (the DOS core's rule,
+  and the same table);
+* takes a page-locked, page-contiguous block from VMM's page allocator
+  (`_PageAllocate(PageContig|PageFixed|PageLocked)`), cuts the request buffer,
+  the response buffer and the framebuffer out of it, and attaches the
+  framebuffer as a 2D resource's backing - the memory the device actually reads
+  and writes has to be memory it can be *given*, which a VxD's static data is
+  not (`docs/dos-9p.md` §8 makes the same point for the 9P messages);
+* puts the resource on scanout 0, draws eight colour bars into it, transfers and
+  flushes - and prints, for each bar, where it is and what colour it should be
+  (`GPUBAR 1 160,120 255 0 0`), which is the same claim `VGPUTEST.EXE` makes, so
+  `tests/gpu_pixels.py` can compare the host's screenshot with what the guest
+  drew *on either guest*;
+* re-issues the scanout and presents again from a VMM time-out (see 5.3).
+
+What is **not** there: GDI.  The next step is the DIB engine - 9x draws into a
+system-memory DIB and asks the driver for `BeginAccess`/`EndAccess`, which is
+*the same shape* as the DOS banked window plus shadow, and the copy from that
+DIB into the resource is exactly the transfer this file already does (5.4).
+
+### 5.2 The bug that kept it from finding its device
+
+For a round, `VGPU9X.VXD` loaded on the machine and reported
+
+```
+VGPU9X: SYS_DEVICE_INIT
+VGPU9X: virtio-gpu VxD for Windows 9x
+VGPU9X: no virtio-gpu device on the PCI bus (devices seen: 0)
+```
+
+with the device plainly present in QEMU's command line.  The cause was in the
+9x core's own PCI scan (`win9x/common/virtio32.c`), which keeps a *list of the
+types this tree drives* and skips everything else - and that list had been
+written when the tree had five devices: virtio-gpu and virtio-9p were added to
+`type_from()` and never to the list, so both functions were recognized by name
+and then dropped before they got a BAR.  It is `VTYPE_DRIVEN()` in
+`win9x/inc/v9x32.h` now, next to the type definitions, so that adding a device
+means editing the place a reader would look - the failure it prevents is silent
+("no device") rather than loud.
+
+The *second* bug was one layer down and hit every 9x driver: the block a device
+is given memory from was named by its *linear* address, which on 9x is not a
+physical address at all.  Every command then timed out
+(`VGPU9X: control queue failed (2)`), which is exactly what a broken driver
+looks like.  The story, the DDK recipe it turned out to be (`PageUseAlign` plus
+the physical address read back from `_PageAllocate`), and the one-place fix
+(`win9x/common/vxdmem.c`, checked by `v32_phys_claim()`) are in `STATUS.md`'s
+2026-12-25 round-2 section; the driver here just asks for a block and gets one
+it can give to the device.
+
+### 5.3 Why the picture is re-presented from a time-out
+
+The driver takes the scanout at `SYS_DEVICE_INIT`, i.e. *before* 9x's own VGA
+driver has set a mode, and on this device (`virtio-vga`: the same control queue
+plus a VGA compatibility window and a video BIOS) 9x's display driver keeps
+drawing into the *legacy* window and its mode changes take the display back.  A
+driver that set the scanout once and walked away would show a 9x desktop.  So
+`VGPU9X.VXD` re-issues `SET_SCANOUT` + transfer from a VMM time-out (one
+rectangle, on the driver's own stack, every 2 s) for five minutes - long enough
+for the test to reach the desktop and take its screendump, which is what that
+number is about.
+
+The real driver will not need that: `EndAccess` is the moment it already knows
+what GDI drew changed, so it will present then (`BeginAccess`/`EndAccess` *is*
+the banked window of §3.1, with 9x's own callback as the bank move).  The
+time-out is the honest stand-in until then, and it is also the first half of
+that work.
+
+### 5.4 The test, and the two-sided proof on 9x
+
+`tests/win9x_gpu.sh [vga|pci|gl-vga|gl-pci]` boots the installed 98 SE twice
+(once to import the registry key, once with `--virtio-gpu vga`), reads COM1 for
+the driver's bring-up and its `GPUBAR` claims, takes a QMP screendump and runs
+`tests/gpu_pixels.py` on the two - the same checker the DOS test uses, because
+the same thing is being proved: the pixels left the guest.  With `vga` the
+machine has `-vga none -device virtio-vga`, so the screenshot *is* scanout 0 -
+there is no second console to pick - and a screenshot whose size is not the mode
+the driver announced fails on its own.
+
+`pci`, `gl-vga` and `gl-pci` are the other functions: the plain
+`virtio-gpu-pci`, and the 3D-capable `virtio-vga-gl` / `virtio-gpu-gl-pci`.
+The last two need the host to have a GL implementation (`egl-headless` wants a
+DRM render node), which is a property of the host and not of the driver - on a
+host without one QEMU does not come up at all, and the driver's capset line is
+the measurement either way.
+
+What the passing run says (2026-12-25, the run that closed the two bugs of
+5.2), with the host's half of it on the right:
+
+```
+VGPU9X: at 00:03.00 (modern, virtio 1.0)                    |  bar 0 at (40,120): (0,0,0) ok
+VXD: alloc usealign 0x1F: linear CB739000 physical 00D20000|  bar 1 at (120,120): (255,0,0) ok
+virtio: physical address 00D20000, page table entry
+        00D20207 (the page table agrees)                    |  bar 2 ... (0,255,0) ok
+virtio: modern queue 00000000 size 00000400                 |  bar 3 ... (0,0,255) ok
+VGPU9X: pixel format 2 (32bpp, red@16 green@8 blue@0)       |  bar 4 ... (255,255,0) ok
+VGPU9X: EDID from the host (248 bytes)                      |  bar 5 ... (0,255,255) ok
+VGPU9X: resource 1 640x480 backed by 00D22000               |  bar 6 ... (255,0,255) ok
+VGPU9X: mode 640x480x32 on scanout 0                        |  bar 7 ... (255,255,255) ok
+VGPU9X: drew 8 bars, presenting                             |
+VGPU9X: presents=1 commands=10 errors=0                     |  (tests/gpu_pixels.py: the host
+VGPU9X: re-presenting every 200 cs, time-out handle ...     |   shows every bar)
+VGPU9X: result ok=1                                         |
+```
+
+Every command in that list went through the same shared command layer the DOS
+driver uses, and the screenshot on the right is 640x480 - the mode the driver
+announced, which the checker checks rather than assumes.
+
+One thing in that run is *not* finished, and it is written down here rather than
+left as a surprise: after the first present, the re-present from the time-out
+begins to fail (`control queue failed (2)` on `SET_SCANOUT`) while the picture
+stays on the screen, so the loop is not yet the reliable "keep it on scanout 0"
+it is meant to be.  The first present is what the test depends on (the window is
+five minutes wide), and `EndAccess` - the real driver's present - will be called
+from a *thread*, not from a VMM time-out, so this is a property of the stand-in
+rather than of the path.  Worth one measurement when the DDI is written.
+
+### 5.5 What is left on 9x: the display driver proper
+
+The DDI, and the machinery around it:
+
+1. a `.DRV`/VxD that answers 9x's display DDI (`Enable`/`Disable`/`SetMode`,
+   `BeginAccess`/`EndAccess`, `BitBlt`/`BitBltToScreen`, `MoveCursor`,
+   `SetPalette`), with the mode list published through 9x's own path and a
+   `SetMode` for a mode we do not take chained to the VDD (the same "remember
+   somebody else's mode" case as `4F02` on DOS, §3.2);
+2. the cursor: `UPDATE_CURSOR`/`MOVE_CURSOR` are already in the command layer
+   and unused on both guests, so the hardware cursor is a matter of calling
+   them from the DDI;
+3. the install: a display driver's INF and 9x's own Add-New-Hardware path
+   (the storage miniport's install is `docs/win9x-plan.md`'s story, and this one
+   has the same shape).
+
+The order matters and it is the DOS order backwards: on DOS the VBE provider
+came first and GDI's equivalent came second; here the device path is proved and
+the DDI is what turns it into a desktop.
+
+### 5.6 The DDI in detail: 9x's side of the contract
 
 **What 9x does.**  In 9x, GDI does not ask a driver to draw.  It draws into a
 **system-memory DIB** - the "DIB engine" - and asks the display driver only for
@@ -401,37 +567,18 @@ for it.  So the 9x driver is:
                                                      + RESOURCE_FLUSH --> scanout
 ```
 
-with a 32-bit copy of `dos/common/vgpu.c` as its command layer and the
-`virtio32.c` transport the pack already runs on the machine (the modern one:
-`vinput9x.vxd` proves the capability walk, `FEATURES_OK`, the per-queue
-addresses and the notify multiplier work under 9x).
+with the *same* command layer as the DOS side (`dos/common/vgpu.c` and its
+32-bit sibling `win9x/common/vgpu32.c` are one design and one protocol, and
+`dos/inc/vgpu_wire.h` is literally the same file) and the `virtio32.c`
+transport the pack already runs on the machine.
 
-**What has to be established first**, in the order this pack did it for the
-storage and network drivers: (1) the file shape 9x loads (a display driver on
-9x is a VxD - the loader lesson of `docs/win9x-vxd-load.md` is solved, so this
-is the same recipe as `vinput9x.vxd`); (2) the DDI's exact names and argument
-layouts, read off an in-box display driver rather than guessed
-(`tools/dumppe.py`); (3) the mode list (`IOCTL`/`EnumModes`) and how the VDD
-reacts to a driver that owns the display; (4) the cursor (`UPDATE_CURSOR` /
-`MOVE_CURSOR` are already in the command layer of `dos/inc/vgpu.h`, unused).
-
-**The plan, in testable steps** (each one a test rig like
-`tests/win9x_input.sh`: boot the installed 98 SE, load the driver, read COM1,
-and for the display cases take a QMP screendump and check the pixels with
-`tests/gpu_pixels.py` - the same two-sided proof the DOS test uses):
-
-1. `win9x/gpu/vgpu9x.vxd` - bring the device up on the machine, read the
-   display info and the capsets, create a 2D resource from a framebuffer in the
-   VxD's own memory, set the scanout, fill it with colour bars, transfer and
-   flush, and have the host's screenshot show them.  No GDI involved: this is
-   the 9x twin of `VGPUTEST.EXE`, and it proves the whole pixel path on 9x.
-2. A `BeginAccess`/`EndAccess` pair over that path: publish the shadow, copy
-   the changed rectangle at `EndAccess` - the DIB engine, still without a
-   `.DRV`.
-3. The display driver proper (the DDI entry points, the mode list, the INF, and
-   an install through 9x's own path like the storage miniport's), at which
-   point `DIR`'s console, `MSPAINT` and a full-screen DOS box are drawing
-   through it.
+**What has to be established for the DDI**, in the order this pack did it for
+the storage and network drivers: (1) the DDI's exact names and argument layouts,
+read off an in-box display driver rather than guessed (`tools/dumppe.py`);
+(2) the mode list (`IOCTL`/`EnumModes`) and how the VDD reacts to a driver that
+owns the display; (3) the cursor - which is only a matter of calling
+`UPDATE_CURSOR`/`MOVE_CURSOR`, because both commands are already in the shared
+command layer and unused on either guest.
 
 ## 6. Tests, and CI
 
@@ -444,6 +591,8 @@ because it built.
 | `tests/run_all.sh gpu` | the whole 2D path with the program driving it: VBE interface, mode list, mode set, drawing through the banked window, the three present calls, the shadow read back from above 1 MB, and the host's screenshot compared with the eight colour bars the guest says it drew (`tests/gpu_pixels.py`) |
 | `tests/run_all.sh gpu_sync` | the same picture, presented by the *driver's own timer*: the program (`VGPUTEST.EXE TICK`) draws and presents nothing, so a picture on the host can only have come from `SYNC=3` noticing the dirty window - the case that found the `INT 08h` chaining bug of §3.4 |
 | `tests/run_all.sh flat` | the unreal-mode window (§1.1), which the modern transport and the shadow both need - including the bulk `flat_copy`/`flat_fill` a framebuffer move uses (`FLATEST.EXE` now fills 256 KB, copies it, and checks both ends and an odd-length tail) |
+| `tests/win9x_gpu.sh vga` | the same 2D path on Windows 98, through `VGPU9X.VXD`: the modern transport on the machine, the format the device took, a page-locked block attached as the resource's backing, the scanout, the eight bars - and the host's screendump against the guest's own `GPUBAR` claims, checked by the *same* `tests/gpu_pixels.py` |
+| `tests/win9x_9p.sh` | the 9x host-directory driver (`V9P9X.VXD`, §5 of `docs/dos-9p.md` §8): the share mounts, a file reads by name, and the synthesised volume's sectors read back with `V9PATRESULT` - the DOS tool's own line |
 
 The two GPU tests are two-sided by construction, because a headless guest
 cannot see its own screen: the guest prints, for every bar, *where it is and
@@ -465,5 +614,11 @@ expected to have no VGA at all).
 
 For 9x, the rig pieces are the ones the other 9x tests already use
 (`tests/win9x_deploy.py --start --serial`, COM1 for the result, a QMP
-screendump for the pixels); the two display tests above are the shape the 9x
-ones will take (§5, step 1).
+screendump for the pixels), and the two 9x tests above are built on them:
+`tests/win9x_deploy.py --virtio-gpu vga` puts the machine on `-vga none
+-device virtio-vga` so the screenshot is our scanout, `--virtio-9p DIR` shares a
+host directory the way the DOS rig does (same `-virtfs`, same mount tag, same
+share tree - `tests/win9x_deploy.py --virtio-9p 1` builds it), and
+`tests/win9x_run.sh` is the wrapper that makes sure only one 9x VM is up at a
+time (two of them fight over the one disk image, and the loser's QEMU exits
+while the rig used to say nothing about it).

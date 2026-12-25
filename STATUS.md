@@ -7,6 +7,125 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 2): virtio-gpu and virtio-9p on Windows 98, and the two bugs in the layer both sit on
+
+Two devices reached Windows 98 in this round: the display (`VGPU9X.VXD`) and
+the host directory (`V9P9X.VXD`, the *DOS* code compiled a second time).  Both
+run on the machine, and both were blocked by the same two bugs - neither of
+them in the drivers.
+
+### The two bugs in the 9x device layer (they were not driver bugs)
+
+**1. The PCI scan only looked at the devices it already knew.**
+`v32_scan()` keeps a list of "the types this tree drives" and skips everything
+else, and the list had been written when the tree had five devices: virtio-gpu
+and virtio-9p were added to `type_from()` and never to the list.  Both drivers
+therefore brought up an empty device list - *"no virtio-gpu device on the PCI
+bus (devices seen: 0)"*, with the device in QEMU's command line - and the
+failure was silent rather than loud.  The list is `VTYPE_DRIVEN()` in
+`win9x/inc/v9x32.h` now, next to the `VTYPE_*` definitions, so the next device
+is added in the place a reader looks first.
+
+**2. Every address handed to a device was wrong.**
+`_PageAllocate`, asked for a page-locked, physically contiguous block, returns
+the *linear* address and writes the *physical* one through its `PhysAddr`
+argument - and it only fills that argument in for the flag combinations it
+likes.  The 9x drivers read the 0 it came back with as "the linear address is
+the physical one" (a note in `vinput9x` said so) and passed addresses like
+`0xCB739200` to a machine with 128 MB of RAM, so the device was being told to
+read descriptors and write events into memory that does not exist.  What that
+looks like is a *timeout*:
+
+    VGPU9X: control queue failed (2) on command 0x0100      (get_display_info)
+
+and it is the same bug behind the 2026-12-23 note about virtio-input, "the
+device came up, no events arrived".
+
+The recipe was in the DDK all along - its own DMA driver allocates
+device-reachable memory with `_PageAllocate(pages, PG_SYS, 0, align, 0,
+maxPhys, &phys, PageUseAlign|PageContig|PageFixed)` and *reads the physical
+address back* (`BASE/SAMPLES/VDMAD/VDMAD.ASM`, `RB_Alloc_Buffer`; the 95 DDK
+is in this box, so it was read rather than remembered).  Passing `PageUseAlign`
+with a non-zero alignment is what makes this VMM report the address at all.
+
+`win9x/common/vxdmem.c` is now the one place that knows this: it tries the
+DDK's flag combinations in order, logs each attempt (linear and physical), gives
+a block back if VMM did not say where it is, and hands the winner to the driver.
+The address is then *checked* by `v32_phys_claim()` in
+`win9x/common/virtio32.c` - page aligned, non-zero, inside the 2 GB a 9x machine
+can have, and agreeing with the page table entry for the block's first page
+(`_CopyPageTable`, VMM service 97, wrapped in `win9x/common/vmmsvc.asm`).  A
+disagreement is printed; the device is the judge.
+
+One dead end is worth recording, because it cost a boot: verifying the address
+by mapping it back with `_MapPhysToLinear` does **not** work.  That service maps
+memory-mapped I/O and ROM (every use in the DDK's samples is `0xA0000`,
+`0xC0000`, `0x472` - adapter memory and BIOS), and mapping a RAM page back did
+not show the bytes the CPU had written, so the driver refused to run with a
+perfectly good block.
+
+All five VxDs that hand out device memory use it now (input, console, rng, GPU,
+9P); the storage miniports are untouched, because SCSIPORT hands them memory
+that is already flat.
+
+### virtio-gpu on 9x (`VGPU9X.VXD`)
+
+`win9x/gpu/vgpu9x.c` over `win9x/common/vgpu32.c` - the 32-bit sibling of
+`dos/common/vgpu.c`, sharing the protocol and the state through
+`dos/inc/vgpu_wire.h`.  It finds the device, brings the modern (virtio 1.0)
+transport up, probes the pixel format the device accepts, takes a page-locked
+block and attaches a page-aligned framebuffer out of it as a 2D resource's
+backing, sets scanout 0, draws eight colour bars and presents them - and
+prints, for each bar, where it is and what colour it should be.  The
+re-present is repeated from a VMM time-out (every 2 s, for five minutes)
+because 9x's own VGA driver keeps taking the display back; `EndAccess` will be
+the real moment, and this is the first half of that work.
+
+`tests/win9x_gpu.sh vga` proves it the way the DOS test is proved: COM1 for the
+guest's claims, a QMP screendump for the host's pixels, and
+`tests/gpu_pixels.py` compares the two - the same checker, on a second guest.
+The machine runs `-vga none -device virtio-vga`, so the screenshot *is* scanout
+0 and a screenshot of the wrong size fails on its own.
+
+### virtio-9p on 9x (`V9P9X.VXD`) - one copy of the host-directory code
+
+The interesting part is that there is no 9x 9P client and no 9x FAT synthesis.
+`dos/common/{v9p.c,vfs.c,vfat.c}` are compiled a *second* time, with
+`win9x/inc/v9p32compat.h` force-included: it maps the DOS transport names onto
+the 9x core (`vdev_setup`/`vq_submit` -> `v32_setup`/`v32_submit`),
+`OWN_PHYS()` onto a function over the driver's page-locked block, and the
+`dbg_*` loggers onto `v9x_log`.  A bug fixed in one guest is fixed in both, and
+the bring-up lines are the same lines (`docs/dos-9p.md` §8 has the table).
+
+The one edit the shared file needed is the message buffers: they are memory the
+*device* reads and writes, so on 9x the driver takes them out of its block and
+hands them in (`v9p_set_buffers()`), where DOS uses the client's own arrays in
+its single segment.  Everything else - the 64-bit readdir cookie, the FAT
+geometry, the long names - is the same code.
+
+`tests/win9x_9p.sh` boots 98 with `-virtfs` on the same share the DOS tests
+use, and checks the file-level path (mount, list, read by name) *and* the
+volume (boot record, FAT chains, root directory with the VFAT long name, a
+file's data through both routes), ending with the DOS tool's own
+`V9PATRESULT` line.
+
+### What is open on the 9x side
+
+* **the drive letter** (`docs/dos-9p.md` §8): the volume is proved, but 98
+  reaches a volume through `IOS` and a port driver bound to a *device
+  instance*, and this install enumerates no PCI function at all - so the
+  miniport that is already in `IOSUBSYS` is never loaded and the 9P volume has
+  nothing to be mounted on.  Three routes are written down, cheapest first
+  (the DOS block driver in `CONFIG.SYS`; a root-enumerated device node; an IFS
+  driver).
+* **GDI** (`docs/virtio-gpu.md` §5.5): the display device works; the DDI is
+  what turns it into a desktop, and the command layer already has everything it
+  needs (including the cursor commands).
+* **virtio-input and virtio-console on 9x should now work** - they were hit by
+  bug 2 as well - and both tests are worth re-running: `tests/win9x_input.sh`
+  (its events never arrived before) and `tests/win9x_console.sh`.  Neither is
+  re-verified in this round, so neither is claimed.
+
 ## 2026-12-25: virtio-gpu for DOS (a VBE provider that presents), and the timer that had to learn to tail-jump
 
 virtio-gpu is the display device both guests were missing.  The DOS half is

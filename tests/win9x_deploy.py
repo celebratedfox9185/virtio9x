@@ -30,6 +30,7 @@ so the result is readable without a display.
 """
 import argparse
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -105,6 +106,37 @@ def make_scsi_disk(path, mb=16):
     print("[win9x_deploy] built %s (%d MB, MBR + Fat16 + HELLO.TXT)"
           % (path, mb))
     return path
+
+
+SHARE9P = os.path.join(BUILD, "share9p")
+
+
+def make_share_dir(root=None, clean=False):
+    """The host directory the virtio-9p tests share, byte for byte the same one
+    the DOS suite uses (`tests/run_all.sh` vfat/9pfat): two levels of
+    subdirectory, a long name, a plain 8.3 name, and sizes a test can check.
+
+    The point of keeping it identical is that the two guests' logs can be read
+    against the *same* expectations ("hello.txt" is 30 bytes on both), so a 9x
+    run that prints the same lines is the same result, not a coincidence.
+    """
+    root = root or SHARE9P
+    if clean:
+        shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(os.path.join(root, "sub", "deeper"), exist_ok=True)
+    files = {
+        "hello.txt":            "hello from the host 9p share\r\n",
+        "two.txt":              "second file\r\n",
+        "README.TXT":           "plain name\r\n",
+        "sub/inner.txt":        "nested\r\n",
+        "sub/deeper/third.txt": "third level\r\n",
+    }
+    for name, text in files.items():
+        with open(os.path.join(root, name), "w", newline="") as f:
+            f.write(text)
+    print("[win9x_deploy] share %s: %d files, 2 levels of subdirectory"
+          % (root, len(files)))
+    return root
 
 
 GEOM = (16, 63)          # what QEMU's BIOS reports for this disk
@@ -775,6 +807,47 @@ def start(args):
         # the card the input driver drives; the option ROM is off for the same
         # reason it is off on the network card: nothing should try to boot it
         cmd += ["-device", "virtio-%s-pci,romfile=" % args.virtio_input]
+    if args.virtio_gpu:
+        # The display device, and *which* function matters: `vga` is
+        # virtio-vga - one control queue plus a VGA compatibility window and a
+        # video BIOS, so the machine has a console for 98's own VGA driver and
+        # the same device is the scanout our VxD takes over.  `-vga none`
+        # leaves it as the machine's *only* display, which is what makes the
+        # QMP screendump show exactly what our driver put on scanout 0 (with a
+        # second console there would be two pictures to choose between and no
+        # display in the guest to say which).  `pci` is the plain
+        # virtio-gpu-pci function, for a guest expected to have no VGA at all;
+        # `gl` is the 3D-capable device (virtio-gpu-gl-pci) - it only comes up
+        # on a host with a GL implementation, which is why the rig reports the
+        # failure rather than pretending.
+        what = args.virtio_gpu
+        if what == "vga":
+            cmd += ["-vga", "none", "-device", "virtio-vga"]
+        elif what == "pci":
+            cmd += ["-device", "virtio-gpu-pci"]
+        elif what == "gl-pci":
+            cmd += ["-display", "egl-headless", "-device", "virtio-gpu-gl-pci"]
+        else:                       # gl-vga: the 3D device with a VGA window
+            cmd += ["-vga", "none", "-display", "egl-headless",
+                    "-device", "virtio-vga-gl"]
+    if args.virtio_9p:
+        # A host directory as a 9P share: the same `-virtfs` the DOS rig uses,
+        # so a 9x driver attaches to the same mount tag over the same protocol
+        # (the device 98 sees is the transitional 1af4:1009, which has the
+        # 0.9.5 window in BAR0 *and* the 1.0 capability set).
+        share = args.virtio_9p
+        if share == "1":
+            share = make_share_dir()
+        os.makedirs(share, exist_ok=True)
+        if args.virtio_9p_modern:
+            # the modern-only function (no legacy I/O BAR): the same client,
+            # over the virtio 1.0 transport
+            cmd += ["-fsdev", "local,id=fs9,path=%s,security_model=none" % share,
+                    "-device",
+                    "virtio-9p-pci-non-transitional,fsdev=fs9,mount_tag=host0"]
+        else:
+            cmd += ["-virtfs",
+                    "local,path=%s,mount_tag=host0,security_model=none" % share]
     for extra in args.extra or []:
         cmd += extra.split()
     # A virtio disk may *not* be attached at boot: SeaBIOS boots every hard
@@ -797,6 +870,23 @@ def start(args):
     open(os.path.join(BUILD, "win9x.pid"), "w").write(str(p.pid))
     print("[win9x_deploy] started pid %d" % p.pid)
     print("               " + " ".join(cmd))
+    # QEMU can refuse to start - most often "Failed to get write lock" because
+    # another VM still holds the disk image - and a rig that reports success for
+    # a machine that never ran makes a driver look like it did nothing (the COM1
+    # log of the *previous* boot is then what a test reads).  So the process is
+    # checked once it has had a moment to die.
+    time.sleep(3)
+    if p.poll() is not None:
+        print("[win9x_deploy] QEMU exited immediately (rc=%s); tail of %s:"
+              % (p.returncode, os.path.join(BUILD, "win9x-qemu.log")))
+        try:
+            with open(os.path.join(BUILD, "win9x-qemu.log"), "r",
+                      errors="replace") as f:
+                for line in f.read().splitlines()[-6:]:
+                    print("    " + line)
+        except OSError:
+            pass
+        return 1
     for i, _ in enumerate(args.hotplug_scsi or []):
         time.sleep(args.hotplug_delay)
         print("[win9x_deploy] hot-plugging the virtio-scsi controller + disk")
@@ -891,6 +981,23 @@ def main():
                          "host end of that console)")
     ap.add_argument("--virtio-input", choices=["mouse", "keyboard", "tablet"],
                     help="attach that virtio-input device")
+    ap.add_argument("--virtio-gpu",
+                    choices=["vga", "pci", "gl-vga", "gl-pci"],
+                    help="attach the display device: vga = virtio-vga as the "
+                         "machine's only console (the screendump is then our "
+                         "driver's scanout), pci = plain virtio-gpu-pci, "
+                         "gl-* = the 3D-capable functions")
+    ap.add_argument("--virtio-9p", metavar="DIR",
+                    help="share this host directory over virtio-9p "
+                         "(mount_tag=host0); DIR may be `1` for a generated "
+                         "test share")
+    ap.add_argument("--virtio-9p-modern", action="store_true",
+                    help="with --virtio-9p: use the modern-only function "
+                         "(virtio-9p-pci-non-transitional, no legacy I/O BAR)")
+    ap.add_argument("--virtio-9p-mkdir", action="store_true",
+                    help="(re)build the test share directory under build/ "
+                         "before a run - the same tree tests/run_all.sh gives "
+                         "the DOS tests")
     ap.add_argument("--input-event", action="append", metavar="SPEC",
                     help="push one input event (abs:x=100, btn:left=1, "
                          "key:a=1, rel:y=-1)")
@@ -961,6 +1068,9 @@ def main():
 
     if args.make_disk:
         make_scsi_disk(args.make_disk)
+        return 0
+    if args.virtio_9p_mkdir:
+        make_share_dir(clean=True)
         return 0
     if args.input_event:
         return input_event(args)

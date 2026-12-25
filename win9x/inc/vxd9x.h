@@ -97,15 +97,11 @@ typedef struct _DDB {
 void *vxd_page_alloc(u32 nPages, u32 flags, u32 alignMask, u32 maxPhys,
                      u32 *physOut);
 
-/* the flag word and the two numbers every driver here passes: page aligned
- * (PageUseAlign *with* a non-zero AlignMask - that is what makes VMM fill in
- * the physical address), physically contiguous, fixed, locked in memory and
- * zeroed.  This is the DDK's DMA recipe, and it is the one combination that
- * has been measured to work on this machine. */
-#define VXD_ALLOC_FLAGS  (PageUseAlign | PageContig | PageFixed | PageLocked | \
-                          PageZeroInit)
-#define VXD_ALLOC_ALIGN  0xFFF          /* page aligned */
-#define VXD_ALLOC_ANY    0xFFFFFFFFUL   /* any physical address */
+/* Which flag word actually gets a device-reachable block out of VMM - and
+ * which one makes VMM report its physical address - is not something to guess
+ * per driver: vxd_block_alloc() in win9x/common/vxdmem.c is the one place that
+ * knows, and it says what it tried in the log.  The flag *names* are below
+ * (VMM.INC's values); the recipe is that function's. */
 u32   vxd_page_free(u32 hMem, u32 flags);
 
 /* _MapPhysToLinear (VMM): the linear address for a physical range - how a

@@ -32,6 +32,7 @@
  * procedure).
  */
 #include "vxd9x.h"
+#include "vxdmem.h"
 #include "v9x32.h"
 
 #define VSCON9X_PAGES       32
@@ -200,10 +201,9 @@ static int vscon_start(void)
     v9x_log("\r\n");
     cons = v;
 
-    mem = (u8 *)vxd_page_alloc(VSCON9X_PAGES, VXD_ALLOC_FLAGS,
-                               VXD_ALLOC_ALIGN, VXD_ALLOC_ANY, &phys);
+    mem = (u8 *)vxd_block_alloc(VSCON9X_PAGES, &phys);
     if (!mem) {
-        v9x_log("VSCON9X: no contiguous page locked memory\r\n");
+        v9x_log("VSCON9X: no device-reachable block on this machine\r\n");
         return -1;
     }
     v9x_log("VSCON9X: arena lin ");
@@ -212,20 +212,14 @@ static int vscon_start(void)
     loghex(phys, 8);
     v9x_log("\r\n");
 
-    /* The receive buffer is handed to the device as a *physical* address, and
-     * _PageAllocate's PhysAddr output comes back 0 on this machine - which this
-     * driver used to read as "no memory" and stop on.  It was a wrong
-     * conclusion twice over: the memory is there, and its physical address is
-     * simply not the linear one.  VXD_ALLOC_FLAGS makes VMM report it, and
-     * v32_phys_claim() checks it against the page table before it is used
-     * (win9x/common/virtio32.c). */
+    /* The block and the *physical* address of its first page: the receive
+     * buffer is handed to the device that way, and this driver used to stop
+     * here because VMM reported no physical address - the memory was there all
+     * along and its physical address is simply not the linear one
+     * (win9x/common/vxdmem.c). */
     v9x_mem = mem;
     v9x_mem_phys = phys;
     v9x_mem_size = VSCON9X_MEM_SIZE;
-    if (v32_phys_claim((u32)mem, v9x_mem_size, &v9x_mem_phys) < 0) {
-        v9x_log("VSCON9X: no physical address for the receive buffer: stopping\r\n");
-        return -1;
-    }
     vx.arena_next = 0;
 
     if (v32_setup(v, 0)) {

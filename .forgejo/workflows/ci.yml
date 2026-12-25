@@ -12,12 +12,26 @@
 #               tests/gpu_pixels.py reads the PPM a screendump is by itself)
 #   sast        static analysis: project pitfall rules, cppcheck, shellcheck,
 #               python syntax, secret scan
-#   win9x-build compile-only for the 32-bit side (the .MPD link needs the
-#               closed 98/ME DDK, so it is not part of public CI)
+#   win9x-build compile-and-check for the 32-bit side: the import library
+#               generator's output is compared against the DDK's own
+#               scsiport.lib where a DDK is present, and the five VxDs that
+#               need no DDK at all (console, input, rng, virtio-gpu,
+#               virtio-9p) are built and their DDB checked (the .MPD link needs
+#               the closed 98/ME DDK, so it is not part of public CI)
 #
 # The DOS tests need no hardware and no display: FreeDOS boots from a
 # generated floppy, results come back on COM1 and are checked with grep.  A
 # full run is a couple of minutes on plain TCG.
+#
+# The 9x *runtime* tests (tests/win9x_*.sh) are not in this file, and that is
+# deliberate: each of them boots the installed Windows 98 SE machine twice,
+# which needs the 700 MB image (git-lfs) and several minutes per boot under
+# TCG.  They run on the machine that has the image - `tests/win9x_gpu.sh` and
+# `tests/win9x_9p.sh` are the two display-and-host-directory ones - and what
+# they check is what the 9x drivers really did, through COM1 and a QMP
+# screendump (tests/gpu_pixels.py decides the latter, with no display and no
+# extra package).  CI's job for that side is the build and the DDB check
+# above, plus tools/check_pitfalls.py's rules about the file shape 9x loads.
 
 name: ci
 

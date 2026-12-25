@@ -281,9 +281,23 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             # exactly what our driver put on the scanout (there is no second
             # console to pick).  `pci` is the plain virtio-gpu-pci function,
             # for when the guest is expected to have no VGA at all.
+            # `gl` and `gl-pci` are the 3D-capable functions (virtio-vga-gl /
+            # virtio-gpu-gl-pci), i.e. the same control queue with a capset
+            # behind it: what VGPU.EXE's `3D` option asks about and what a 3D
+            # front end (a virgl/venus client) would end up using.  They need
+            # the host to have a GL implementation (QEMU's egl-headless wants a
+            # DRM render node), so on a host without one they do not come up at
+            # all - which is a property of the *host*, and the reason the
+            # driver's capset probe is a probe and not an assumption.
             what = path or "vga"
             if what == "pci":
                 cmd += ["-device", "virtio-gpu-pci,id=g0"]
+            elif what == "gl-pci":
+                cmd += ["-display", "egl-headless",
+                        "-device", "virtio-gpu-gl-pci,id=g0"]
+            elif what == "gl":
+                cmd += ["-vga", "none", "-display", "egl-headless",
+                        "-device", "virtio-vga-gl,id=g0"]
             else:
                 cmd += ["-vga", "none", "-device", "virtio-vga,id=g0"]
         elif name == "input":

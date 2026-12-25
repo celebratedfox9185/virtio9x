@@ -31,8 +31,9 @@
 
 #define V9P_NAME    "V9P: "
 
-#define V9P_BUF     4200            /* one message, 4096 + header slack */
-#define V9P_MSIZE   4096
+/* V9P_BUF (one message: 4096 + header slack) and V9P_MSIZE are in
+ * dos/inc/v9p_api.h, because the 9x driver has to know the buffer size to give
+ * the client its memory (see V9P_BUF_FROM_CALLER below) */
 
 #define P9_TVERSION 100
 #define P9_RVERSION 101
@@ -60,8 +61,27 @@ static u16     p9_msize = V9P_MSIZE;
 static u16     p9_tag = 1;
 static u16     p9_replen;
 static char    p9_mount[40];
+#ifdef V9P_BUF_FROM_CALLER
+/* The message buffers are memory the *device* reads and writes, so they have
+ * to be somewhere it can be pointed at.  On DOS that is this file's own
+ * arrays: a driver's single segment is physical memory and OWN_PHYS() knows
+ * how to name its bytes.  On 9x it cannot be - a VxD's static data is not
+ * guest physical memory at an address we could work out - so the driver takes
+ * the two buffers out of its page-locked, page-contiguous block and hands them
+ * in here before v9p_init().  Same client, same protocol, different memory.
+ */
+static u8     *reqbuf;
+static u8     *repbuf;
+
+void __cdecl v9p_set_buffers(void *req, void *rep)
+{
+    reqbuf = (u8 *)req;
+    repbuf = (u8 *)rep;
+}
+#else
 static u8      reqbuf[V9P_BUF];
 static u8      repbuf[V9P_BUF];
+#endif
 
 /* ------------------------------------------------------------------ *
  * little-endian field helpers (9P is little-endian on the wire)

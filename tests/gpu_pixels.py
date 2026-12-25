@@ -10,9 +10,11 @@ to be that colour:
 which is a claim about the *display* that no guest-side check can make: the
 pixels have left the guest.  This script reads those lines out of the COM1 log
 and compares them with the QMP screendump the harness took at the end of the
-run.  A colour bar is right only if the host really shows what the guest drew
-through its banked window - which covers the whole chain: the window copy, the
-shadow memory, TRANSFER_TO_HOST_2D, RESOURCE_FLUSH and the scanout.
+run.  The 9x VxD (win9x/gpu/vgpu9x.c) prints the same lines, so the same
+checker proves the same chain on both guests.  A colour bar is right only if
+the host really shows what the guest drew through its banked window - which
+covers the whole chain: the window copy, the shadow memory,
+TRANSFER_TO_HOST_2D, RESOURCE_FLUSH and the scanout.
 
 The screenshot is taken by QEMU's `screendump`, so its size is the display's,
 i.e. the resolution the driver put on the scanout (800x600 for the test's mode
@@ -167,7 +169,14 @@ def main():
         return (pixels[d], pixels[d + 1], pixels[d + 2])
 
     ok = True
-    want_size = re.search(r"VGPUTEST: mode \d+ set: (\d+)x(\d+)x(\d+)", text)
+    # the mode the guest says it put on the scanout.  Two guests print it, each
+    # in its own voice: the DOS tool answers VBE, so it reports the mode it set
+    # ("VGPUTEST: mode 0x141 set: 800x600x32"), and the 9x VxD has no VBE call
+    # to answer and says "VGPU9X: mode 640x480x32 on scanout 0".  Either way
+    # the host's screenshot has to be exactly that size - which is why it is
+    # checked and not assumed.
+    want_size = (re.search(r"VGPUTEST: mode \d+ set: (\d+)x(\d+)x(\d+)", text)
+                 or re.search(r"VGPU9X: mode (\d+)x(\d+)x(\d+)", text))
     if want_size:
         gw, gh = int(want_size.group(1)), int(want_size.group(2))
         if (w, h) != (gw, gh):

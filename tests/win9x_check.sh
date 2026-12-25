@@ -37,7 +37,12 @@ if [ "${1:-}" != "--no-build" ]; then
     # its Device Descriptor Block is really in the image and that the entry
     # point's descriptor is wired to something: tools/dumple.py finds the DDB
     # and says where its control procedure lands.
-    for vxd in serial input rng; do
+    #
+    # `gpu` and `9p` are the two VxDs that carry a *device* core: the GPU one
+    # links win9x/common/vgpu32.c (the 32-bit command layer), and the 9P one
+    # links the DOS host-directory sources compiled for 9x - so these two steps
+    # are also what checks that the shared code still compiles for both guests.
+    for vxd in serial input rng gpu 9p; do
         step "build the $vxd VxD"
         bash "$ROOT/tools/build_win9x.sh" "$vxd" > "$BUILD/$vxd.build.log" 2>&1 || {
             rc=1; tail -5 "$BUILD/$vxd.build.log"; continue; }
@@ -46,6 +51,8 @@ if [ "${1:-}" != "--no-build" ]; then
         serial) f="$BUILD/vscon9x.vxd";;
         input)  f="$BUILD/vinput9x.vxd";;
         rng)    f="$BUILD/vrng9x.vxd";;
+        gpu)    f="$BUILD/vgpu9x.vxd";;
+        9p)     f="$BUILD/v9p9x.vxd";;
         esac
         d=$(python3 "$ROOT/tools/dumple.py" "$f")
         if printf '%s\n' "$d" | grep -q "DDB '"; then

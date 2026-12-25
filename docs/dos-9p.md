@@ -202,3 +202,147 @@ tests/dos_harness.py --role 9p=/some/dir \
 The 9P device can be transitional or modern: the harness's `9p` role uses
 QEMU's `-virtfs`, and `-device virtio-9p-pci-non-transitional` exercises the
 same client over the 1.0 transport.
+
+## 8. The 9x side: one copy of the code, and the wall that is not ours
+
+Windows 98 gets the same host directory from the *same three files*.  There is
+no second 9P client and no second FAT synthesis:
+
+```
+  win9x/9p/v9p9x.c        V9P9X.VXD   - the 9x driver: find the device, bring
+                                          the transport up, hand the client its
+                                          message buffers, then prove the
+                                          volume the way VFATTEST.EXE does
+  win9x/inc/v9p32compat.h             - the DOS names, mapped onto the 9x core
+  win9x/common/doscompat32.c          - dbg_*, ci_eq, OWN_PHYS, the device list
+  dos/common/v9p.c        \
+  dos/common/vfs.c         > compiled a second time, with -fi v9p32compat.h
+  dos/common/vfat.c       /
+```
+
+`tools/build_win9x.sh 9p` is the target, and what it passes is the whole
+difference between the two guests:
+
+| the DOS core says | 16-bit build | 9x build |
+|---|---|---|
+| `vdev_setup` / `vq_setup` / `vdev_ready` | the legacy transport (dos/common/vq.c) | `v32_setup` / `v32_q_setup` / `v32_ready` - which do *both* transports inside one call |
+| `vdev1_*` (under `WITH_MODERN`) | the virtio 1.0 transport | the same `v32_*` calls (the 1.0 case is not a separate arm here) |
+| `io_inb(iobase + ...)` | port I/O | `x_inb` (the same instructions, ring 0) |
+| `OWN_PHYS(p)` | `phys_of(my_ds, p)` - a segment | `v9p_own_phys(p)` - an offset into the driver's page-locked block |
+| `dbg_puts` / `dbg_dec` / ... | the DOS serial logger | the 9x driver's `v9x_log` (COM1) |
+| `copy_bytes` / `zero_bytes` / `str_len` / `ci_eq` | dos/common/util.c | `memcpy32` / `memset32` / `strlen32` / doscompat32.c |
+| `vdev_count()` / `vdev_get(i)` | dos/common/vdev.c's array | `vx.ndev` / `vx.dev[]` |
+
+Two things are *not* hidden by that table, and both are real properties of the
+9x world:
+
+* **the 9P messages are device memory.**  The device reads the request out of
+  guest physical memory and writes the reply back into it, so those two
+  buffers cannot be the client's own static arrays: a VxD's data has no
+  address the device can be given.  The driver takes a page-locked,
+  page-contiguous block from `_PageAllocate(PageContig|PageFixed|PageLocked)`,
+  cuts the two buffers out of it and hands them in with `v9p_set_buffers()`
+  (the `V9P_BUF_FROM_CALLER` half of `dos/common/v9p.c`, which is the one edit
+  the shared file needed for a second guest).  A Tversion round trip that comes
+  back is the measurement that the addresses were right.
+* **a VxD's stack is not a DOS program's.**  `vfs_dir` cursors live on the
+  caller's stack because the FAT builder recurses; that is ~430 bytes per
+  level, and the driver runs it at `SYS_DEVICE_INIT` - which is fine, but it is
+  the reason the checks in `v9p9x.c` are a condensed set rather than the DOS
+  tool's whole sector walk.
+
+### What 98 says when it works
+
+`tests/win9x_9p.sh` boots the installed 98 SE twice (once to import the
+registry key, once to load the driver) with
+`tests/win9x_deploy.py --start --virtio-9p 1`, i.e. QEMU's `-virtfs` on the
+same share the DOS tests use, and then reads COM1:
+
+```
+V9P9X: virtio-9p at 00:04.00 (legacy transport)
+VXD: alloc usealign 0x1F: linear CB739000 physical 00E20000
+virtio: physical address 00E20000, page table entry 00E20207 (the page table agrees)
+V9P: Rversion msize 4096 version 9P2000.L
+V9P: Rattach qid type 80 path 68044500
+V9P9X: backend 9P2000.L, tag "host0"
+V9P9X: entry 0 hello.txt file 30 bytes
+V9P9X: entry 1 two.txt file 13 bytes
+V9P9X: entry 2 README.TXT file 12 bytes
+V9P9X: entry 3 sub dir 4096 bytes
+V9P9X: the share has 7 entries
+vfat: 7 entries, 7 clusters used of 4085, volume 16405 sectors (16 per FAT)
+V9P9X: volume 16405 sectors, 7 entries, 7 clusters used of 4085, label VIRTIO9X
+V9P9X: boot bytes/sector 512 sectors/cluster 4 reserved 1 FATs 2 root entries 512
+        total 16405 sectors/FAT 16 media F8 sig 55AA oem VIRTIO9X
+V9P9X: fat 2 -> end
+V9P9X: root: label VIRTIO9X
+V9P9X: root: README.TXT type 20 size 12 clu 4
+V9P9X: root: LFN "hello.txt" as HELLO.TXT type 20 size 30 clu 5
+V9P9X: root: LFN "sub" as SUB type 10 size 4096 clu 2
+V9P9X: data of hello.txt at lba 77: hello from the host 9p share
+V9P9X: file hello.txt (30 bytes): hello from the host 9p share
+V9PATRESULT mount=1 build=1 bpb=1 fat=1 dir=1 data=1 lfn=1
+```
+
+Every one of those lines is a claim, and three of them are worth pointing at:
+
+* the `V9P:` and `vfat:` lines are `dos/common/v9p.c`'s and
+  `dos/common/vfat.c`'s *own* - literally the same `dbg_puts()` calls the DOS
+  tool makes, reaching COM1 through the compat header's logger - which is the
+  point of compiling the same file for the second guest;
+* the file's content is printed **twice**, through two different routes: the
+  *sectors* the FAT layer hands out (`data of hello.txt at lba 77`, which is
+  what a block driver would serve) and the vfs layer by name
+  (`file hello.txt (30 bytes)`); both routes read from the host over 9P, and
+  both have to agree with the host's copy or `data=0`;
+* `V9PATRESULT` is `dos/tools/vfattest.c`'s line, so the same numbers can be
+  read out of either guest's log with the same `grep`.
+
+And the line above them all is the one that had to be got right before any of
+it could work: `physical 00E20000` is a *physical* address, checked against the
+page table, because the two 9P messages are memory the device reads and writes
+(see `STATUS.md` on the `_PageAllocate` bug - with the linear address it would
+have been `CB739000`, and no Tversion would ever have come back).
+
+### The drive letter: what is missing, and the routes to it
+
+On DOS the drive letter is a *block device*: `V9PFAT.SYS` answers sector reads
+and DOS's own enumeration gives it a letter (§5).  On 9x that same answer is
+not enough, because Windows reaches a volume through `IOS` and a *port driver
+bound to a device instance* - and this machine has no device instance to bind:
+the 98 install's `HKLM\Enum` has no PCI branch at all, so CONFIGMG never
+starts the virtio function, and the hand-written class node
+(`DevLoader=*IOS`, `PortDriver=VSCSI9X.MPD`, `MatchingDeviceId`) sits in the
+hive unused (`docs/win9x-plan.md`, `STATUS.md`).  That wall is a property of
+the *install and the enumerator*, not of the 9P work: the volume below it is
+now proved.
+
+Three ways past it, cheapest first - and each one is worth an experiment
+before the next is written:
+
+1. **The DOS driver, one boot.**  Windows 9x still processes `CONFIG.SYS`
+   in real mode before it starts, so `V9PFAT.SYS` should be able to give 9x's
+   DOS a drive letter.  Whether Windows' *protected-mode* VFAT can then use it
+   is the open question, and the answer is in this machine's `IOSUBSYS`:
+   `ESDI_506.PDR`, `HSFLOP.PDR`, `RMM.PDR`, `SCSIPORT.PDR` - there is no
+   generic INT 13h port driver, so a volume that exists only in real mode is
+   visible to a DOS box at best.  One boot answers it (`V9PFAT.SYS` in
+   CONFIG.SYS, then `DIR` in a box and `My Computer` in Explorer).
+2. **A root-enumerated device node.**  A non-PnP device whose class node names
+a port driver is how the in-box floppy controller works (`Enum\Root\*PNP0700`
+-> `HSFLOP.PDR`), so the question is whether CONFIGMG will start a device from
+a hand-written `HKLM\Enum\Root\<id>\0000` node the way it starts one its own
+Add-New-Hardware created.  If it does, `VSCSI9X.MPD` binds (it is already in
+`IOSUBSYS`), `DISKTSD` reads the volume's BPB through it and the share becomes
+a drive letter - and a 9P miniport would be a second instance of the same
+trick.
+3. **An IFS file-system driver.**  `IFSMGR_RegisterNet` plus an FSD entry
+table is how 9x's network redirectors mount a drive letter, and it needs no
+FAT synthesis at all (a 9P walk/read maps straight onto the FSD's find/open/
+read).  It is also a much larger contract (VRP/`IO_REQ` structures, the entry
+table, the DMD hooks) and it goes against the pack's first rule - which is why
+it stays the third option rather than the plan.
+
+The read-only limit of §3 applies to all three: the synthesis refuses writes,
+so what 9x would mount is a read-only volume until the `.metadata` work in
+`docs/ROADMAP.md` is done.

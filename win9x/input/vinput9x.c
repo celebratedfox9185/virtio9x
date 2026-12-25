@@ -28,6 +28,7 @@
  * INT 33h mouse driver.
  */
 #include "vxd9x.h"
+#include "vxdmem.h"
 #include "v9x32.h"
 
 #define VINPUT9X_PAGES      16
@@ -212,46 +213,26 @@ static int vinput_start(void)
     input = v;
 
     pages = VINPUT9X_PAGES;
-    mem = (u8 *)vxd_page_alloc(pages, VXD_ALLOC_FLAGS, VXD_ALLOC_ALIGN,
-                               VXD_ALLOC_ANY, &phys);
-    v9x_log("VINPUT9X: _PageAllocate(16, contig|fixed|locked|zero) -> ");
-    loghex((u32)mem, 8);
-    v9x_log(" phys ");
-    loghex(phys, 8);
-    v9x_log("\r\n");
+    mem = (u8 *)vxd_block_alloc(pages, &phys);
     if (!mem) {
-        /* a modern device's rings are addressed individually; one page is
-         * enough when the large allocation fails */
+        /* a modern device's rings are addressed individually, so one page is
+         * enough when the larger block is not available */
         pages = 1;
-        phys = 0;
-        mem = (u8 *)vxd_page_alloc(pages, VXD_ALLOC_FLAGS, VXD_ALLOC_ALIGN,
-                                   VXD_ALLOC_ANY, &phys);
-        v9x_log("VINPUT9X: _PageAllocate(1, contig|fixed|locked|zero) -> ");
-        loghex((u32)mem, 8);
-        v9x_log(" phys ");
-        loghex(phys, 8);
-        v9x_log("\r\n");
+        mem = (u8 *)vxd_block_alloc(pages, &phys);
     }
     if (!mem) {
-        v9x_log("VINPUT9X: no contiguous page locked memory\r\n");
+        v9x_log("VINPUT9X: no device-reachable block on this machine\r\n");
         return -1;
     }
-    /* Where the block really is in *physical* memory.  _PageAllocate's PhysAddr
-     * output comes back 0 on this machine (the log above says so), and the
-     * linear address is *not* a usable substitute: a VxD's ring-0 pages live at
-     * 0xC0000000 and above, where the identity mapping does not reach.  This
-     * driver used to take it anyway, which is why its events never arrived -
-     * the device was told to write them into memory that does not exist.
-     * VXD_ALLOC_FLAGS makes VMM report the address, and v32_phys_claim()
-     * checks it against the page table before it is used
-     * (win9x/common/virtio32.c). */
+    /* The block and the *physical* address of its first page come from
+     * vxd_block_alloc(), which is the one place that knows how to ask VMM for
+     * memory a device can be given and how to check the answer: this driver
+     * used to take the linear address for a physical one, and its events never
+     * arrived because the device was told to write them into memory that does
+     * not exist (win9x/common/vxdmem.c has the story). */
     v9x_mem = mem;
     v9x_mem_phys = phys;
     v9x_mem_size = pages * 4096UL;
-    if (v32_phys_claim((u32)mem, v9x_mem_size, &v9x_mem_phys) < 0) {
-        v9x_log("VINPUT9X: no physical address for the arena: stopping\r\n");
-        return -1;
-    }
     vx.arena_next = 0;
 
     v9x_log("VINPUT9X: at ");
