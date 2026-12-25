@@ -149,7 +149,7 @@ def build_floppy():
     """Boot disk with himem + the CD-ROM driver, running setup unattended."""
     if os.path.exists(FLOPPY):
         os.unlink(FLOPPY)
-    subshell = subprocess.run(["cp", BOOTIMG, FLOPPY], check=True)
+    subprocess.run(["cp", BOOTIMG, FLOPPY], check=True)
     cfg = ("device=himem.sys /testmem:off\n"
            "device=oakcdrom.sys /D:oemcd001\n"
            "files=40\nbuffers=20\nlastdrive=z\n")
@@ -214,7 +214,6 @@ def qmp(cmd):
 def start(args):
     build_disk()
     build_floppy()
-    disk_only = os.environ.get("WIN9X_DISK_ONLY") == "1"
     for p in (QMP, MON):
         if os.path.exists(p):
             os.unlink(p)

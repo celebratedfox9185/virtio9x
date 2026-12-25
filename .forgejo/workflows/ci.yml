@@ -27,7 +27,10 @@
 #               the test wiring (a name in the suite's default list with no
 #               function behind it fails silently), cppcheck over every C file
 #               in the tree, gcc -fanalyzer over the ones gcc can parse,
-#               shellcheck, python syntax, a secret scan
+#               **ruff** over the Python (the test rigs and the tools, with the
+#               rule set in ruff.toml), shellcheck, python syntax, a secret
+#               scan.  Debian has no ruff package, so the job fetches the
+#               release binary the way it fetches the toolchain.
 #   win9x-build compile-and-check for the 32-bit side: the import library
 #               generator's output is compared against the DDK's own
 #               scsiport.lib where a DDK is present, and the five VxDs that
@@ -130,6 +133,10 @@ jobs:
             ca-certificates curl python3 cppcheck shellcheck git
       - name: checkout
         uses: actions/checkout@v4
+      - name: fetch the python linter
+        # Debian (trixie) has no ruff package; this unpacks the release binary
+        # into ~/tools/ruff/ruff, which is where tools/sast.sh looks for it
+        run: bash tools/ci_deps.sh ruff
       - name: static checks
         run: bash tools/sast.sh
 

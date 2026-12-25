@@ -31,7 +31,6 @@ so the result is readable without a display.
 import argparse
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import time

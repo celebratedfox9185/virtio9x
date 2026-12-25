@@ -346,10 +346,10 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
     hp_bus = None
     if (args.machine.startswith("q35")
             and any([args.hotplug_blk, args.hotplug_scsi, args.hotplug_net])):
-        cmd += ["-device", "pcie-root-port,id=hp_disk,bus=pcie.0,"
-                        "chassis=1,slot=1"]
-        cmd += ["-device", "pcie-root-port,id=hp_net,bus=pcie.0,"
-                        "chassis=1,slot=2"]
+        cmd += ["-device", ("pcie-root-port,id=hp_disk,bus=pcie.0,"
+                             "chassis=1,slot=1")]
+        cmd += ["-device", ("pcie-root-port,id=hp_net,bus=pcie.0,"
+                             "chassis=1,slot=2")]
         hp_bus = "hp_disk"
     args.hp_bus = hp_bus
     args.hp_net_bus = "hp_net" if hp_bus else None
@@ -414,8 +414,8 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             cmd += ["-device", "virtio-scsi-pci,id=scsi4k0"]
             cmd += ["-drive", f"id=sd4k,file={img},format=raw,if=none"]
             cmd += ["-device",
-                    "scsi-hd,drive=sd4k,bus=scsi4k0.0,channel=0,scsi-id=0,"
-                    "lun=0,logical_block_size=4096,physical_block_size=4096"]
+                    ("scsi-hd,drive=sd4k,bus=scsi4k0.0,channel=0,scsi-id=0,"
+                     "lun=0,logical_block_size=4096,physical_block_size=4096")]
         elif name == "rng":
             cmd += ["-device", "virtio-rng-pci"]
         elif name == "serial":
@@ -785,7 +785,6 @@ def hotplugged(what, reply):
 
 def capture_screen(sockpath, out):
     """Ask QEMU for a screen dump through QMP (headless debugging aid)."""
-    import json
     import socket as _s
 
     s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
@@ -958,15 +957,15 @@ def main():
             hotplugged("virtio-scsi", out)
             time.sleep(0.3)
             if args.hotplug_scsi == "cd":
-                dev = '"driver":"scsi-cd","drive":"hpscsi","bus":"hps.0",' \
-                      '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd"'
+                dev = ('"driver":"scsi-cd","drive":"hpscsi","bus":"hps.0",'
+                       '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd"')
             elif args.hotplug_scsi == "4k":
                 dev = ('"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0",'
                        '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd",'
                        '"logical_block_size":4096,"physical_block_size":4096')
             else:
-                dev = '"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0",' \
-                      '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd"'
+                dev = ('"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0",'
+                       '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd"')
             qmp_cmd(args.qmp or "/tmp/qmp.sock",
                     '{"execute":"device_add","arguments":{%s}}' % dev)
             print(f"[harness] hotplugged virtio-scsi + {args.hotplug_scsi} "

@@ -54,8 +54,10 @@ import os
 import struct
 import sys
 
+# vxdpatch lives beside this file, so the path is set before the import;
+# ruff's E402 does not fire on an import that follows a sys.path change.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from vxdpatch import VxD                                  # noqa: E402
+from vxdpatch import VxD
 
 # The object flag combinations that occur in the in-box 98 VxDs, plus
 # 0x2063 - the preload form of the in-box "shared data" 0x2023, which is the

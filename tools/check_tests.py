@@ -81,8 +81,9 @@ def main():
 
     # an expect with no pattern, or with an empty one, cannot fail
     for i, line in enumerate(suite.split("\n"), 1):
-        if re.match(r"\s*expect\s+\S+\s*$", line) or 'expect ' in line and \
-                re.search(r'expect\s+\S+\s+"\s*"', line):
+        if (re.match(r"\s*expect\s+\S+\s*$", line)
+                or ('expect ' in line
+                    and re.search(r'expect\s+\S+\s+"\s*"', line))):
             problems.append("run_all.sh:%d: this expect has no usable pattern"
                             % i)
 

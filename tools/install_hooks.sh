@@ -4,9 +4,10 @@
 # Git does not version hooks, so a fresh clone has none and the checks this
 # tree cares about only run when someone remembers.  The hook installed here is
 # the *fast* subset - tools/sast.sh --quick: the project's own pitfall rules,
-# the documentation check, the image check and the test wiring.  That is a
-# couple of seconds, which is the only reason a pre-commit hook is worth
-# having; anything slower belongs in `make check` and in CI.
+# the python linter (ruff, when it is installed), the documentation check, the
+# image check and the test wiring.  That is a couple of seconds, which is the
+# only reason a pre-commit hook is worth having; anything slower belongs in
+# `make check` and in CI.
 #
 #   tools/install_hooks.sh              # install (or replace) the hook
 #   tools/install_hooks.sh --uninstall  # take it out again

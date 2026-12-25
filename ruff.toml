@@ -1,0 +1,69 @@
+# ruff.toml - the Python linter for the test rigs and the tools.
+#
+# The C code has cppcheck and `gcc -fanalyzer` (tools/sast.sh sections 4 and
+# 5); the shell has shellcheck; python3 had only `py_compile`, which reads a
+# file but never questions it.  That is the wrong way round: the longest file
+# in this tree is a Python test rig (tests/win9x_deploy.py, the driver deploy),
+# and a bug in a rig does not fail a build - it fails *quietly*, by reporting
+# that a driver did not come up when the truth is that the rig never started
+# the machine.  ruff is the linter that reads that Python.
+#
+# The rule set is chosen for **bugs, not style**.  Every family below is one
+# that has found a real defect somewhere, or is a class of defect this tree is
+# prone to (a name that is never defined, a value that is computed and thrown
+# away, an f-string with the wrong braces, a string concatenation where a
+# missing comma was intended).  Rules that only argue about how code *looks*
+# are deliberately off, and each one that is off is listed with the reason -
+# a linter people turn off is worth nothing, so a false positive costs more
+# here than a missed style nit.
+
+target-version = "py39"
+line-length = 100
+
+# Only the Python that is this project's.  build/ holds generated objects and
+# the 700 MB test image, and a DDK an unpacked copy is pointed at is not ours.
+extend-exclude = [
+    "build",
+    ".git",
+    ".forgejo",
+    "images",
+]
+
+[lint]
+select = [
+    "F",         # pyflakes: undefined names, unused imports/variables, f-strings
+    "E4",        # pycodestyle: import placement (a real shadowing source)
+    "E7",        # pycodestyle: statements (E711/E712/E713/E714/E721/E722...)
+    "E9",        # pycodestyle: syntax errors (a file that cannot be parsed)
+    "B",         # flake8-bugbear: the "this is almost certainly a bug" set
+    "C4",        # flake8-comprehensions: wrong comprehension, not slow-looking
+    "PIE",       # flake8-pie: misc likely mistakes
+    "ISC",       # flake8-implicit-str-concat: a missing comma looks like this
+    "RUF",       # ruff's own: precedence, dead noqa, string/format issues
+    "PGH",       # pygrep-hooks: a blanket `# noqa`, a bad `type: ignore`
+]
+
+ignore = [
+    # A struct is read by unpacking it into every field, named, and only the
+    # interesting ones are used.  The names *are* the documentation of the
+    # record; requiring `_` for the rest would hide the layout.
+    "RUF059",
+    # `for i, name in enumerate(...)` with `i` unused reads as "this loop is
+    # over a sequence"; renaming it to `_` is a style call, not a bug.
+    "B007",
+    # `dict(...)`/`list(...)` over a literal is a preference; the two are the
+    # same object and neither is a defect.
+    "C408",
+    # `u32 = lambda o: ...` inside a dumper: a `def` is not more correct.
+    "E731",
+    # `l`/`I`/`O` as a loop index in a hex dumper - the ambiguity rule matters
+    # in code where `l` and `1` sit next to each other in *math*; here it is
+    # an index into a table that is read beside its length.
+    "E741",
+    # `s.startswith("a") or s.startswith("b")` is the same thing as the tuple
+    # form and, when the prefixes are built, the clearer of the two.
+    "PIE810",
+    # `set(x for x in y)` vs a set comprehension: identical, and the generator
+    # form sometimes reads better in a one-liner.
+    "C401",
+]

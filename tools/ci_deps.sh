@@ -6,6 +6,8 @@
 # private assets:
 #
 #   tools/ci_deps.sh          # fetch everything
+#   tools/ci_deps.sh ruff     # only the python linter (the sast job needs
+#                             # nothing else)
 #   tools/ci_deps.sh check    # only report what is missing
 set -u
 
@@ -13,6 +15,10 @@ TOOLS=${TOOLS:-$HOME/tools}
 DL=${DL:-$HOME/dl}
 OW_VER=${OW_VER:-Last-CI-build}
 FREEDOS_URL=${FREEDOS_URL:-https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/distributions/1.3/official/FD13-FloppyEdition.zip}
+# ruff is one static binary, published per release; the tarball unpacks to a
+# single top-level directory named after the target triple
+RUFF_TRIPLE=${RUFF_TRIPLE:-x86_64-unknown-linux-musl}
+RUFF_URL=${RUFF_URL:-https://github.com/astral-sh/ruff/releases/latest/download/ruff-$RUFF_TRIPLE.tar.gz}
 
 missing() {
     local m=""
@@ -22,6 +28,7 @@ missing() {
     command -v python3 > /dev/null || m="$m python3"
     { command -v mcopy > /dev/null || [ -x "$TOOLS/sysroot/usr/bin/mcopy" ]; } || m="$m mtools"
     [ -f "$DL/fd/144m/x86BOOT.img" ] || m="$m freedos"
+    { command -v ruff > /dev/null || [ -x "$TOOLS/ruff/ruff" ]; } || m="$m ruff"
     echo "$m"
 }
 
@@ -57,6 +64,29 @@ else
     echo "  freedos: present"
 fi
 
+# --- ruff, the python linter: one static binary, no package needed --------
+# Debian (trixie) has no ruff package, so it is fetched from the release the
+# same way the toolchain is, into $TOOLS/ruff/ruff - which is exactly where
+# tools/sast.sh looks for it after `command -v ruff`.
+fetch_ruff() {
+    if command -v ruff > /dev/null || [ -x "$TOOLS/ruff/ruff" ]; then
+        echo "  ruff: present ($(command -v ruff || echo "$TOOLS/ruff/ruff"))"
+        return 0
+    fi
+    echo "  fetching ruff ($RUFF_TRIPLE)"
+    mkdir -p "$TOOLS/ruff" "$DL"
+    curl -sSL -o "$DL/ruff.tar.gz" "$RUFF_URL"
+    tar -xzf "$DL/ruff.tar.gz" -C "$TOOLS/ruff" --strip-components=1
+    "$TOOLS/ruff/ruff" --version
+}
+
+# `tools/ci_deps.sh ruff` is the sast job: it wants the linter and nothing else
+if [ "${1:-}" = "ruff" ]; then
+    fetch_ruff
+    echo "=== ci deps (ruff) done ==="
+    exit 0
+fi
+
 # --- mtools, without root: unpack the .deb into a sysroot --------------
 if ! command -v mcopy > /dev/null && [ ! -x "$TOOLS/sysroot/usr/bin/mcopy" ]; then
     echo "  fetching mtools (dpkg-deb -x into $TOOLS/sysroot)"
@@ -70,6 +100,9 @@ else
     echo "  mtools: present"
 fi
 
+# --- the python linter (also fetched on its own by the sast job) ----------
+fetch_ruff
+
 echo "  missing now:$(missing)"
 echo "=== ci deps done ==="
 
@@ -77,3 +110,4 @@ echo "=== ci deps done ==="
 echo "  hint: export PATH=$TOOLS/ow/binl:\$PATH INCLUDE=$TOOLS/ow/h"
 echo "        export FD_BOOT=$DL/fd/144m/x86BOOT.img"
 echo "        export MTOOLS_DIR=$TOOLS/sysroot/usr/bin"
+echo "        export PATH=$TOOLS/ruff:\$PATH   # the python linter (tools/sast.sh)"

@@ -2,8 +2,14 @@
 # sast.sh - static checks: generic analysers plus the project's own checks.
 #
 #   tools/sast.sh          # everything that is installed
-#   tools/sast.sh --quick  # only the cheap ones (python syntax, the pitfall
-#                          # rules, the docs, the images, the test wiring)
+#   tools/sast.sh --quick  # only the cheap ones (python syntax + the ruff
+#                          # lint, the pitfall rules, the docs, the images,
+#                          # the test wiring)
+#
+# Two languages have a real linter here and each has its section below: the C
+# code (cppcheck, gcc -fanalyzer) and the Python (ruff, configured by
+# ruff.toml).  The shell scripts have shellcheck.  A tool that is not
+# installed is skipped with a note, never silently.
 #
 # Tools that are not installed are skipped with a note, so this runs on a bare
 # box as well as in CI.  The three checks that need nothing but python3 -
@@ -61,6 +67,44 @@ if python3 tools/check_tests.py > /tmp/tests.txt 2>&1; then
 else
     cat /tmp/tests.txt
     failed "test wiring"
+fi
+
+# 2e. python: ruff, over the test rigs and the tools.  The rule set lives in
+#     ruff.toml (next to the reason for each family and each rule that is off),
+#     and it is the *bug* families - an undefined name, a value computed and
+#     thrown away, an f-string with the wrong braces, a closure over a loop
+#     variable, a missing comma that looks like concatenation.  The rigs are
+#     the longest files in the tree and python3 had no linter at all before
+#     this, only py_compile above.  The binary may be on PATH or in the place
+#     tools/ci_deps.sh puts it, since Debian has no ruff package.
+RUFF=""
+if command -v ruff > /dev/null; then
+    RUFF=ruff
+elif [ -x "$HOME/tools/ruff/ruff" ]; then
+    RUFF="$HOME/tools/ruff/ruff"
+fi
+if [ -n "$RUFF" ]; then
+    if "$RUFF" check --output-format concise > /tmp/ruff.txt 2>&1; then
+        note "ruff" "ok ($("$RUFF" --version 2> /dev/null | awk '{print $2}'))"
+    else
+        cat /tmp/ruff.txt
+        failed "ruff"
+    fi
+else
+    note "ruff" "not installed (skipped - tools/ci_deps.sh ruff)"
+fi
+
+# 2f. and the linter is itself checked.  A linter that runs over nothing
+#     passes, which is the one way a gate turns into a decoration - so ruff is
+#     run over four short files that carry exactly the bugs the rule set exists
+#     to catch (an undefined name, a closure over a loop variable, an unused
+#     import, and one clean file that must stay clean).  It skips itself when
+#     ruff is not installed, like everything else here.
+if python3 tools/check_linters.py > /tmp/linters.txt 2>&1; then
+    note "linter self-test" "$(tail -1 /tmp/linters.txt)"
+else
+    cat /tmp/linters.txt
+    failed "linter self-test"
 fi
 
 if [ "$quick" = 1 ]; then

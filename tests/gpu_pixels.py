@@ -155,7 +155,7 @@ def main():
 
     try:
         w, h, pixels = image_read(png)
-    except Exception as e:                                    # noqa: BLE001
+    except Exception as e:   # a dump we cannot read is a failed test, not a crash
         print("gpu_pixels: %s: %s" % (png, e))
         return 1
 

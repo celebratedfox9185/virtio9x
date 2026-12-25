@@ -277,8 +277,8 @@ class VxD(object):
                            (dd["rsv3"], "Rsv3")))))
         for what, val in (("SDK version", dd["sdk"] == 0x40A),
                           ("DDB size 0x50", dd["size"] == DDB_END),
-                          ("'Prev' initialiser (0x50726576, what the loader "
-                           "checks)", dd["prev"] == DDB_PREV),
+                          (("'Prev' initialiser (0x50726576, what the "
+                            "loader checks)"), dd["prev"] == DDB_PREV),
                           ("win version 0x40A",
                            self.header_fields()["win_version"] == 0x40A)):
             if not val:

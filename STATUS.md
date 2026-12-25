@@ -8,6 +8,67 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 7): the Python gets a linter, and the linter earns its place
+
+Round 6 gave the C side a gate (cppcheck, `gcc -fanalyzer`, the project's own
+pitfall rules).  The Python had none: `tools/sast.sh` ran `py_compile`, which
+reads a file and never questions it - and the Python is where the *rigs* live,
+the longest files in the tree (`tests/win9x_deploy.py` is the driver deploy,
+`tests/dos_harness.py` the DOS machine).  A bug in a rig does not fail a build;
+it fails quietly, by reporting that a driver did not come up when the truth is
+that the rig never started the machine.  This round adds **ruff** for that
+half of the tree and proves it is looking at something.
+
+### What was added
+
+| Piece | Where | What it does |
+|---|---|---|
+| `ruff.toml` | tree root | the rule set, chosen for *bugs* and not style: pyflakes (F), bugbear (B), the real pycodestyle error groups (E4/E7/E9), comprehensions (C4), implicit string concatenation (ISC), ruff's own (RUF), pygrep-hooks (PGH).  Every rule that is switched off is switched off with the reason next to it |
+| `tools/check_linters.py` | `tools/` | the self-test: four short files - an undefined name, a closure over a loop variable, an unused import, and one clean file - and it fails unless ruff reports the three and only the three.  "A linter that runs on nothing passes" is the one way a gate becomes a decoration, and this is the answer to it |
+| section 2e/2f of `tools/sast.sh` | `tools/` | runs both, before the quick exit, so the pre-commit hook (`tools/install_hooks.sh`) runs them too |
+| `tools/ci_deps.sh ruff` | `tools/` | fetches the ruff release binary (Debian has no package for it) into `~/tools/ruff/ruff`, which is where `sast.sh` looks after `command -v ruff`; the CI `sast` job calls exactly this |
+| `.forgejo/workflows/ci.yml` | `.forgejo/` | the `sast` job fetches ruff and then runs the same `tools/sast.sh`, so the local lint and the CI gate are one script |
+
+### What the linter found on the way (all fixed)
+
+* **A dead environment variable that looked live.**  `tests/win9x_install.py`
+  read `WIN9X_DISK_ONLY` into a local and never used it - an env var that an
+  operator could set, believing it did something, with no effect and no
+  warning (F841).  Removed; `--resume` is the switch that actually boots the
+  installed disk.
+* **Two closures that would read the wrong image.**  `tools/dumple.py` built
+  its two header readers with `u32 = lambda o: ... d ...` *inside* the
+  per-file loop, closing over the loop's `d` (B023).  It is correct today only
+  because they are called immediately; the fix binds the image (`d=d`) so the
+  next reader of that file cannot get it wrong.
+* **Five header fields read and thrown away** in the same file (F841) - the LE
+  module version, the ESP, the entry table, the non-resident size.  Kept (they
+  document the layout) and marked `_`-prefixed, which is ruff's own signal for
+  "read for the offset, not for the value".
+* **A dead suppression.**  `tools/vxdpost.py` carried `# noqa: E402` on an
+  import ruff does not flag (an import after a `sys.path` change); the same in
+  `tests/gpu_pixels.py` (`BLE001`).  Both were dead comments that would have
+  hidden a real one next to them (RUF100).
+* **Four places where a string spanning two lines read as concatenation**
+  (`tests/dos_harness.py`, `tools/vxdpatch.py`) - the exact shape a *missing
+  comma* has (ISC004/ISC002).  Parenthesised.
+* Smaller: an unused `import json` and `import socket` (F401), an unclear
+  `and`/`or` precedence in `tools/check_tests.py` (RUF021), a local assigned
+  and never used in `tools/dumppe.py` (F841).
+
+None of these was on a driver's hot path - that is the point.  The C gate of
+round 6 exists because a driver bug costs a boot; this one exists because a
+*rig* bug costs a green result that means nothing, and those are the ones that
+survive.
+
+### The release bundles
+
+The four download archives (`tools/make_release.sh`: a `tar.zst` and a `zip`
+per guest, with `MANIFEST.txt` and the documentation inside each) were rebuilt
+for this commit, both sides: the DOS drivers and tools from `tools/build_dos.sh
+all`, the five VxDs and the three miniports (the two SCSIPORT ones need the
+closed 98 DDK, which this machine has) from `tools/build_win9x.sh all`.
+
 ## 2026-12-25 (round 6): the SCSI layer above virtio-scsi, and the linter that would have caught a bug
 
 Round 5 named the three things missing above `VSCSI.SYS`: **no ASPI** (no

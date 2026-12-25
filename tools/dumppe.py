@@ -18,7 +18,6 @@ def parse(d):
         raise SystemExit("not a PE image")
     mach, nsec, ts, psym, nsym, soh, chars = struct.unpack('<HHIIIHH', d[e+4:e+24])
     o = e + 24
-    nopt = None
     imgbase = struct.unpack('<I', d[o+28:o+32])[0]
     entry = struct.unpack('<I', d[o+16:o+20])[0]
     subsys = struct.unpack('<H', d[o+68:o+70])[0]

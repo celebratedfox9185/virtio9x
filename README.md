@@ -154,9 +154,12 @@ note, and is the page to read before a test run.
 `dos-tests` (build + `tests/run_all.sh`, **on a `pc`/`q35` matrix** — the
 machine type is `MACHINE=` to the suite, so the chipset the pack exists for is
 a test and not a claim — with the COM1 logs and screenshots attached),
-`sast` (the project's own pitfall linter, cppcheck, shellcheck, a secret scan,
-and `tools/check_docs.py`, which fails when a document names a file the tree
-does not have), `win9x-build` (the 9x build and image check — it links
+`sast` (the project's own pitfall linter, **ruff** over the Python with its
+rule set in `ruff.toml` - the test rigs are the longest files in the tree, and
+`tools/check_linters.py` proves the linter is looking at something - cppcheck,
+`gcc -fanalyzer`, shellcheck, a secret scan, and `tools/check_docs.py`, which
+fails when a document names a file the tree does not have), `win9x-build` (the
+9x build and image check — it links
 against `tests/win9x_scsiport_stubs.asm` because public CI cannot have the
 closed DDK, and still fails if the miniport is linked in the wrong format or
 its entry point loses its name) and `release`, which packs the **download

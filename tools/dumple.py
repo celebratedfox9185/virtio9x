@@ -85,16 +85,26 @@ def main():
                   % (path, d[:2].hex()))
             rc = 1
             continue
-        u32 = lambda o: struct.unpack("<I", d[o:o + 4])[0]
-        u16 = lambda o: struct.unpack("<H", d[o:o + 2])[0]
-        level, cpu, ostype, ver = u32(0x04), u16(0x08), u16(0x0A), u32(0x0C)
+        # `d=d` binds the current image: a plain closure over the loop's `d`
+        # would read the *next* image if one of these were ever called late
+        # (ruff B023), and the two readers are used a dozen times below.
+        def u32(o, d=d):
+            return struct.unpack("<I", d[o:o + 4])[0]
+
+        def u16(o, d=d):
+            return struct.unpack("<H", d[o:o + 2])[0]
+
+        # The whole header is read, named by its offset; the fields this tool
+        # does not print are prefixed so the layout still reads off the page.
+        level, cpu, ostype, _ver = u32(0x04), u16(0x08), u16(0x0A), u32(0x0C)
         flags, npages = u32(0x10), u32(0x14)
-        eip_obj, eip, esp_obj, esp = u32(0x18), u32(0x1C), u32(0x20), u32(0x24)
+        eip_obj, eip, _esp_obj, _esp = (u32(0x18), u32(0x1C),
+                                        u32(0x20), u32(0x24))
         pagesize = u32(0x28)
         objtab, nobj = u32(0x40), u32(0x44)
-        resname, entry = u32(0x58), u32(0x5C)
+        resname, _entry = u32(0x58), u32(0x5C)
         impmodtab, nimpmod = u32(0x70), u32(0x74)
-        nonres, nonressz = u32(0x7C), u32(0x80)
+        nonres, _nonressz = u32(0x7C), u32(0x80)
         print("== %s (%d bytes)" % (path, len(d)))
         print("   module level %#x  cpu %#x  os %d  flags %#x  pages %d x %d"
               % (level, cpu, ostype, flags, npages, pagesize))
