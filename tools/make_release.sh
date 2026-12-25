@@ -262,6 +262,12 @@ make_archive() {
     local name="virtio9x-$side-$ver"
     local d="$STAGE/$name"
 
+    # per side: these two accumulate in copy_one() and a manifest that listed
+    # the *other* guest's files (or its "not in this archive" notes) would be
+    # worse than no manifest at all
+    copied=""
+    missing=""
+
     rm -rf "$STAGE"
     mkdir -p "$d"
 
