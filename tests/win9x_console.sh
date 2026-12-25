@@ -97,7 +97,7 @@ tr -d '\r' < "$BUILD/win9x-serial.log" | grep -a "VSCON9X" | head -12
 # a socket chardev only has a reader once this side connects, so the greeting
 # can be gone before there is anyone to receive it.  The round trip below is
 # the real check of both directions.
-> "$BUILD/vcon-greet.log"
+: > "$BUILD/vcon-greet.log"
 if [ -S "$SOCK" ]; then
     python3 "$ROOT/tests/vcon_peer.py" --sock "$SOCK" --greet 8 \
         --greet-text "driver ready" > "$BUILD/vcon-greet.log" 2>&1 || true

@@ -647,7 +647,7 @@ static u8 lfn_checksum(const char *alias)
 static void short_entry(u8 *e, u16 idx, u16 start, u32 size)
 {
     u16 date, time;
-    u16 i, k;
+    u16 i;
 
     zero_bytes(e, 32);
     /* the alias is "BASE.EXT" as one string; split it at the dot ... */
@@ -655,8 +655,6 @@ static void short_entry(u8 *e, u16 idx, u16 start, u32 size)
         char base[9], ext[4];
         u16 nb = 0, ne = 0;
         const char *p = ents[idx].alias;
-
-        (void)k;
 
         while (*p && *p != '.' && nb < 8)
             base[nb++] = *p++;

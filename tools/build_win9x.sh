@@ -98,6 +98,8 @@ build_scsi() {
     $CC $CFLAGS -fo="$BUILD/w9x-virtio32.obj" "$ROOT/win9x/common/virtio32.c"
     echo "  CC   win9x/scsi/vscsi9x.c"
     $CC $CFLAGS -I"$DDKINC" -fo="$BUILD/w9x-vscsi9x.obj" "$ROOT/win9x/scsi/vscsi9x.c"
+    echo "  CC   win9x/common/srb32.c  (the runs of an SRB's data buffer)"
+    $CC $CFLAGS -I"$DDKINC" -fo="$BUILD/w9x-srb32.obj" "$ROOT/win9x/common/srb32.c"
     cat > "$BUILD/vscsi9x.lnk" <<EOF
 format windows nt
 name $BUILD/vscsi9x.mpd
@@ -105,6 +107,7 @@ option map=$BUILD/vscsi9x.map, nodefaultlibs, start=_DriverEntry, offset=0x10000
 export DriverEntry=_DriverEntry
 runtime native=4.0
 file $BUILD/w9x-vscsi9x.obj
+file $BUILD/w9x-srb32.obj
 file $BUILD/w9x-virtio32.obj
 file $BUILD/w9x-io32.obj
 library $DDKLIB/scsiport.lib
@@ -127,6 +130,8 @@ build_blk() {
     $CC $CFLAGS -fo="$BUILD/w9x-virtio32b.obj" "$ROOT/win9x/common/virtio32.c"
     echo "  CC   win9x/blk/vblk9x.c"
     $CC $CFLAGS -I"$DDKINC" -fo="$BUILD/w9x-vblk9x.obj" "$ROOT/win9x/blk/vblk9x.c"
+    echo "  CC   win9x/common/srb32.c  (the runs of an SRB's data buffer)"
+    $CC $CFLAGS -I"$DDKINC" -fo="$BUILD/w9x-srb32.obj" "$ROOT/win9x/common/srb32.c"
     cat > "$BUILD/vblk9x.lnk" <<EOF
 format windows nt
 name $BUILD/vblk9x.mpd
@@ -134,6 +139,7 @@ option map=$BUILD/vblk9x.map, nodefaultlibs, start=_DriverEntry, offset=0x10000
 export DriverEntry=_DriverEntry
 runtime native=4.0
 file $BUILD/w9x-vblk9x.obj
+file $BUILD/w9x-srb32.obj
 file $BUILD/w9x-virtio32b.obj
 file $BUILD/w9x-io32.obj
 library $DDKLIB/scsiport.lib

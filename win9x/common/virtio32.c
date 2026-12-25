@@ -761,7 +761,7 @@ static int post_chain(vdev32_t *v, vq32_t *q, u16 head, vbuf32_t *bufs,
     u32 desc = LIN(q->base);
     u32 avail = LIN(q->base) + q->avail_off;
 
-    if (n < 1 || n > 8)
+    if (n < 1 || n > V32_MAX_CHAIN)
         return -1;
     for (i = 0; i < (u16)n; i++) {
         u16 idx = (u16)((head + i) & (q->num - 1));
@@ -878,14 +878,28 @@ int v32_blk_attach(vdev32_t *v)
     return 0;
 }
 
+/* One virtio-blk request: the 16 byte header (device-readable), the data (out
+ * for a write, in for a read) and the one byte status - which has to be the
+ * *last* device-writable byte, because that is where QEMU takes it from.
+ *
+ * The data part is a list of physically contiguous runs rather than one
+ * buffer, because the buffer a 9x port driver hands over is not promised to be
+ * contiguous: ScsiPortGetPhysicalAddress() reports how far the run it just
+ * translated reaches, and win9x/common/srb32.c walks a buffer run by run.  The
+ * device takes the whole list as one chain, so no copy is involved. */
 static int blk_do(vdev32_t *v, u8 type, u32 sec_lo, u32 sec_hi,
-                  u32 buf_phys, u32 len)
+                  const vbuf32_t *data, int ndata)
 {
-    vbuf32_t bufs[3];
+    vbuf32_t bufs[V32_MAX_CHAIN];
     u8 *req = (u8 *)v9x_mem + 32;       /* staging inside the handed block */
     u32 req_phys = v9x_mem_phys + 32;
     u8 *st = (u8 *)v9x_mem + 24;
     u32 st_phys = v9x_mem_phys + 24;
+    int nb = 0;
+    int i;
+
+    if (ndata < 0 || ndata > V32_MAX_CHAIN - 2)
+        return -1;
 
     *(u32 *)(req + 0) = type;
     *(u32 *)(req + 4) = 0;
@@ -893,25 +907,28 @@ static int blk_do(vdev32_t *v, u8 type, u32 sec_lo, u32 sec_hi,
     *(u32 *)(req + 12) = sec_hi;
     *st = 0xEE;
 
-    bufs[0].addr = req_phys;
-    bufs[0].len = 16;
-    bufs[0].writable = 0;
-    bufs[1].addr = buf_phys;
-    bufs[1].len = len;
-    bufs[1].writable = (type == VBLK_T_IN);
-    bufs[2].addr = st_phys;
-    bufs[2].len = 1;
-    bufs[2].writable = 1;
-    if (len == 0) {
-        /* flush: header + status only */
-        bufs[1] = bufs[2];
-        return v32_submit(v, &v->q[0], bufs, 2, 0) || *st ? -1 : 0;
+    bufs[nb].addr = req_phys;
+    bufs[nb].len = 16;
+    bufs[nb].writable = 0;
+    nb++;
+    for (i = 0; i < ndata; i++) {
+        bufs[nb] = data[i];
+        bufs[nb].writable = (u16)(type == VBLK_T_IN);
+        nb++;
     }
-    if (v32_submit(v, &v->q[0], bufs, 3, 0))
+    bufs[nb].addr = st_phys;
+    bufs[nb].len = 1;
+    bufs[nb].writable = 1;
+    nb++;
+
+    if (v32_submit(v, &v->q[0], bufs, nb, 0))
         return -1;
     return *st ? -1 : 0;
 }
 
+/* A transfer whose data is one physically contiguous buffer, cut into 64 KB
+ * requests: a chunk boundary is a whole number of sectors, so the sector
+ * arithmetic stays exact.  A flush is a request with no data at all. */
 int v32_blk_rw(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,
                u32 buf_phys, u32 len)
 {
@@ -919,18 +936,44 @@ int v32_blk_rw(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,
 
     while (done < len) {
         u32 n = len - done;
+        vbuf32_t b;
 
         if (n > 65536UL)
             n = 65536UL;
         n &= ~511UL;
         if (!n)
             n = len - done;
+        b.addr = buf_phys + done;
+        b.len = n;
+        b.writable = 0;                 /* blk_do sets the direction */
         if (blk_do(v, (u8)(write ? VBLK_T_OUT : VBLK_T_IN),
-                   sec_lo + done / 512, sec_hi, buf_phys + done, n))
+                   sec_lo + done / 512, sec_hi, &b, 1))
             return -1;
         done += n;
     }
     return 0;
+}
+
+/* The same request, for a caller that had to walk the buffer itself (it is the
+ * only side that holds the SRB's *virtual* address): `data` is the run list
+ * for one chunk of the transfer and has to add up to `len`.  Splitting the
+ * transfer is the caller's business, because only it can ask the port driver
+ * for the next run - and a chunk boundary is sector aligned, a run boundary is
+ * not. */
+int v32_blk_rw_sg(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,
+                  const vbuf32_t *data, int ndata, u32 len)
+{
+    u32 sum = 0;
+    int i;
+
+    if (!data || ndata < 1 || ndata > V32_MAX_CHAIN - 2 || !len || len > 65536UL)
+        return -1;
+    for (i = 0; i < ndata; i++)
+        sum += data[i].len;
+    if (sum != len)
+        return -1;                      /* the runs have to cover all of it */
+    return blk_do(v, (u8)(write ? VBLK_T_OUT : VBLK_T_IN), sec_lo, sec_hi,
+                  data, ndata);
 }
 
 int v32_blk_flush(vdev32_t *v)
@@ -977,10 +1020,24 @@ int v32_scsi_attach(vdev32_t *v)
     return 0;
 }
 
-int v32_scsi_cmd(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
-                 u32 data_phys, u32 datalen, int dir, scsi_res32_t *res)
+/* One virtio-scsi request.  The chain order is the one spec 5.6.6.1 lays down
+ * and the one QEMU's legacy path (no ANY_LAYOUT) reads back:
+ *
+ *      request (out), data-out (out), response (in), data-in (in)
+ *
+ * so the response is the *first* device-writable buffer of a read.  Queueing
+ * the data-in before it makes the device write the response into the data
+ * buffer and the payload into the response area - which is exactly what
+ * dos/common/vscsi.c warns about, and what tools/check_pitfalls.py's rule 2
+ * checks on the DOS side.  This twin had the data first for a read until
+ * 2026-12-25: nothing had ever run it (the miniport does not load on this 98
+ * install yet, docs/win9x-plan.md), so the two files were read against each
+ * other instead.  The rule now covers both. */
+int v32_scsi_cmd_sg(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
+                    const vbuf32_t *data, int ndata, int dir,
+                    scsi_res32_t *res)
 {
-    vbuf32_t bufs[3];
+    vbuf32_t bufs[V32_MAX_CHAIN];
     u32 req_phys = v9x_mem_phys + 128;  /* request staging */
     u32 resp_phys = v9x_mem_phys + 256; /* response staging */
     u8 *req = (u8 *)v9x_mem + 128;
@@ -988,6 +1045,14 @@ int v32_scsi_cmd(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
     u32 tag = (u32)ticks32();                   /* any unique value will do */
     u16 i;
     int nb = 0;
+    int d;
+
+    if (ndata < 0 || ndata > V32_MAX_CHAIN - 2)
+        return -1;
+    if (ndata && dir == SCSI32_NONE)
+        return -1;
+    if (!ndata)
+        data = 0;
 
     memset32(req, 0, 51);
     req[0] = 1;                         /* SAM-5 single level LUN */
@@ -1004,13 +1069,21 @@ int v32_scsi_cmd(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
     resp[11] = 0xFF;
 
     bufs[nb].addr = req_phys;  bufs[nb].len = 51;    bufs[nb].writable = 0; nb++;
-    if (datalen && dir != SCSI32_NONE) {
-        bufs[nb].addr = data_phys;
-        bufs[nb].len = datalen;
-        bufs[nb].writable = (dir == SCSI32_IN);
-        nb++;
+    if (dir == SCSI32_OUT) {                    /* data-out, before the response */
+        for (d = 0; d < ndata; d++) {
+            bufs[nb] = data[d];
+            bufs[nb].writable = 0;
+            nb++;
+        }
     }
     bufs[nb].addr = resp_phys; bufs[nb].len = 12 + VSCSI_SENSE_LEN; bufs[nb].writable = 1; nb++;
+    if (dir == SCSI32_IN) {                     /* data-in, after it */
+        for (d = 0; d < ndata; d++) {
+            bufs[nb] = data[d];
+            bufs[nb].writable = 1;
+            nb++;
+        }
+    }
 
     if (v32_submit(v, &v->q[0], bufs, nb, 0))
         return -1;
@@ -1027,4 +1100,20 @@ int v32_scsi_cmd(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
             return -1;
     }
     return 0;
+}
+
+/* The one-buffer form of the above, for a caller whose data really is one
+ * contiguous run (or which has none at all: a TEST UNIT READY, a START STOP
+ * UNIT).  Everything else goes through v32_scsi_cmd_sg(). */
+int v32_scsi_cmd(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
+                 u32 data_phys, u32 datalen, int dir, scsi_res32_t *res)
+{
+    vbuf32_t b;
+
+    if (!datalen || dir == SCSI32_NONE)
+        return v32_scsi_cmd_sg(v, target, lun, cdb, cdblen, 0, 0, dir, res);
+    b.addr = data_phys;
+    b.len = datalen;
+    b.writable = (u16)(dir == SCSI32_IN);
+    return v32_scsi_cmd_sg(v, target, lun, cdb, cdblen, &b, 1, dir, res);
 }

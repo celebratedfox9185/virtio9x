@@ -27,6 +27,19 @@ global _ScsiPortGetUncachedExtension@12
 global _ScsiPortGetPhysicalAddress@16
 global _ScsiPortNotification
 
+; void v9x_log(const char *)
+;
+; Not a ScsiPort service: the COM1 logger every driver in the tree defines for
+; itself (win9x/scsi/vscsi9x.c, .../blk/vblk9x.c, ...).  The 32-bit core
+; (win9x/common/virtio32.c) calls it, and this link has no driver source of its
+; own - so without this stub the no-DDK link fails with "_v9x_log@4 is an
+; undefined reference" and the whole CI job goes red for a reason that has
+; nothing to do with what it is checking.  A stub that writes nothing is the
+; right answer here: nothing is ever run.
+global _v9x_log@4
+_v9x_log@4:
+        ret     4
+
 ; ULONG ScsiPortInitialize(PVOID, PVOID, PHW_INITIALIZATION_DATA, PVOID)
 _ScsiPortInitialize@16:
         mov     eax, 0xC0000001          ; SP_RETURN_NOT_FOUND

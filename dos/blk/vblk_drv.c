@@ -59,6 +59,13 @@ extern void __cdecl i13_stub(void);
 
 u16 my_ds;
 
+/* forward declarations: without one, a 16-bit compiler assumes a function that
+ * returns int and takes whatever it is given, which is how a u8 argument turns
+ * into a silently different call (W131 is the only sign it gets) */
+static void bios_probe(void);
+static void i13_claim_drive(u8 diskidx, const u8 *boot);
+static void i13_install(void);
+
 #define BPB_AT          0x0B    /* where a boot sector keeps its BPB */
 #define MAX_DISKS       8
 #define MAX_VOLUMES     8
@@ -88,8 +95,11 @@ static vol_t  vols[MAX_VOLUMES];
 static u16 n_vols;
 static dosptr  bpb_list[MAX_VOLUMES];
 static u8      secbuf[SECTOR];
-static u8      i13_claim_reset;     /* debug: answer INT 13h AH=0 ourselves */
-static u8      i13_force;           /* debug: hook INT 13h even with no disks */
+/* (two debug knobs used to sit here - "answer INT 13h AH=0 ourselves" and
+ * "hook INT 13h even with no disks" - and nothing had read them for a long
+ * time; the compiler's "defined but not referenced" warning was the only sign.
+ * This image is at 99.9% of the 64K DOS segment, so dead bytes are not free:
+ * they were removed when the block-size check below needed the room.) */
 
 /* Which BIOS drive number serves which of our disks.
  *
@@ -118,7 +128,6 @@ static u8  bios_ndrives;
 static u8  i13_extra;               /* disks with no BIOS equivalent */
 static u8  i13_drive_disk[16];      /* drive 0x80+n -> disk index, 0xFF none */
 
-static u16 i13_seg, i13_off;
 static u8      readbuf[SECTOR];     /* sector scratch for the disk scan */
 static u8      bootbuf[SECTOR];
 static u8      ebrbuf[SECTOR];
@@ -627,6 +636,23 @@ static void drv_init(rmaddr h)
                     continue;
                 if (scsi_read_capacity(v, target, 0, &last, &blklen) || !last)
                     continue;
+                /* The device's own logical block length is part of the
+                 * answer, and this driver is a 512 byte sector block device
+                 * from top to bottom: DOS's block device interface and the
+                 * INT 13h hook both count 512 byte sectors, and the BPB it
+                 * hands out says so.  A device with another block length - a
+                 * CD-ROM's 2048, a 4Kn disk's 4096 - therefore cannot be
+                 * presented correctly: a READ(10) of n blocks returns
+                 * n*blklen bytes into a buffer this side sized for n*512, so
+                 * every sector would be a fraction of the one asked for.
+                 * Refuse it and say why, rather than expose a drive whose
+                 * contents are silently wrong. */
+                if (blklen != SECTOR) {
+                    dbg_puts(V9X_TAG "scsi ");
+                    dbg_dec(target);
+                    dbg_puts(":0: not 512 byte blocks\n");
+                    continue;
+                }
                 d = &disks[n_disks];
                 zero_bytes(d, (u16)sizeof(disk_t));
                 d->used = 1;

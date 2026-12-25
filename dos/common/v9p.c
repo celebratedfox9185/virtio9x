@@ -250,12 +250,33 @@ int __cdecl v9p_init(vdev_t *v)
 
     /* virtio_9p_config: u16 tag_len, then the tag (a selection of what the
      * host was given as mount_tag).  The device-specific configuration block
-     * is the same either way; only the way in differs. */
+     * is the same either way; only the way in differs.
+     *
+     * The two reads are separate statements on purpose.  This used to be one
+     * assignment whose right-hand side started with `#ifdef WITH_MODERN` and
+     * ended with `#endif`, and in the *legacy* build the 16-bit compiler
+     * (OpenWatcom 2.0, -os) dropped the store into `len` altogether: it kept
+     * the two io_inb() calls for their side effects and then compared the
+     * *uninitialised* local against 38 (W302 "expression is only useful for
+     * its side effects" was the only sign - the disassembly of v9p_init is
+     * what showed the missing `mov word ptr -2[bp],ax`).  A garbage length
+     * then wrote `p9_mount[len] = 0` past the end of a 40 byte buffer, i.e.
+     * anywhere in the driver's data segment.  Same code, in statements the
+     * compiler cannot take apart. */
+    {
+        u16 lo, hi;
+
 #ifdef WITH_MODERN
-    len = p9_modern ? vdev1_cfg_read16(v, 0) :
+        if (p9_modern) {
+            len = vdev1_cfg_read16(v, 0);
+        } else
 #endif
-        (u16)(io_inb((u16)(v->iobase + VQ_CONFIG + 0)) |
-              (io_inb((u16)(v->iobase + VQ_CONFIG + 1)) << 8));
+        {
+            lo = io_inb((u16)(v->iobase + VQ_CONFIG + 0));
+            hi = io_inb((u16)(v->iobase + VQ_CONFIG + 1));
+            len = (u16)(lo | ((u16)hi << 8));
+        }
+    }
     if (len > 38)
         len = 38;
     for (i = 0; i < len; i++)
@@ -330,7 +351,12 @@ int __cdecl v9p_attach(u32 fid, const char *aname)
     dbg_puts(V9P_NAME "Rattach qid type ");
     dbg_hex8(repbuf[7]);
     dbg_puts(" path ");
-    dbg_hex32(get32(repbuf[7 + 5]));
+    /* get32() takes a *pointer*: `repbuf[12]` (the value) was passed here
+     * until 2026-12-25, which dereferenced DS:0x00..0xFF - the compiler's
+     * "Parameter 1: Type mismatch" was the only sign, and the number printed
+     * was nonsense.  The qid's path is 8 bytes at offset 7+5; this shows the
+     * low half of it. */
+    dbg_hex32(get32(repbuf + 7 + 5));
     dbg_nl();
     return 0;
 }

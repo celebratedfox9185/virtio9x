@@ -46,7 +46,6 @@ if [ "${1:-}" != "--no-build" ]; then
         step "build the $vxd VxD"
         bash "$ROOT/tools/build_win9x.sh" "$vxd" > "$BUILD/$vxd.build.log" 2>&1 || {
             rc=1; tail -5 "$BUILD/$vxd.build.log"; continue; }
-        out=$(python3 "$ROOT/tools/dumple.py" "$BUILD/"*."vxd" 2>/dev/null | head -40)
         case "$vxd" in
         serial) f="$BUILD/vscon9x.vxd";;
         input)  f="$BUILD/vinput9x.vxd";;
@@ -117,6 +116,7 @@ option nodefaultlibs, start=_DriverEntry, offset=0x10000
 export DriverEntry=_DriverEntry
 runtime native=4.0
 file $BUILD/w9x-vscsi9x.obj
+file $BUILD/w9x-srb32.obj
 file $BUILD/w9x-virtio32.obj
 file $BUILD/w9x-io32.obj
 library $BUILD/scsiport-regen.lib

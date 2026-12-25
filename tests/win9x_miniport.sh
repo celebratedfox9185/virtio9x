@@ -85,7 +85,7 @@ echo "--- boot 2: IOS should load the port driver now"
 $DEPLOY --start --extra "$DEV" > /dev/null || exit 1
 
 ok=0
-for i in $(seq 1 $((WAIT_DRIVER / 5))); do
+for _ in $(seq 1 $((WAIT_DRIVER / 5))); do
     sleep 5
     if grep -aq "miniport for Windows 9x" "$BUILD/win9x-serial.log" 2>/dev/null; then
         ok=1

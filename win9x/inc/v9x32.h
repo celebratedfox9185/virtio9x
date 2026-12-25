@@ -254,9 +254,22 @@ u32  v32_lin(u32 phys);
  * allocated and before the first command. */
 int  v32_phys_claim(u32 lin, u32 bytes, u32 *phys);
 
+/* The most descriptors one chain may use.
+ *
+ * Three buffers are what a request normally needs (header/request, data,
+ * status/response), but a *storage* request's data part is one descriptor per
+ * physically contiguous run of the buffer the port driver handed over - and
+ * an SRB's buffer is not promised to be contiguous.  win9x/common/srb32.c
+ * walks a buffer into at most SRB32_MAX_RUNS runs (34: a 64 KB transfer whose
+ * pages are all separate), and the chain adds the request and the response, so
+ * this has to be above that.  The ring itself has 1024 entries. */
+#define V32_MAX_CHAIN   40
+
 int  v32_blk_attach(vdev32_t *v);
 int  v32_blk_rw(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,
                 u32 buf_phys, u32 len);
+int  v32_blk_rw_sg(vdev32_t *v, int write, u32 sec_lo, u32 sec_hi,
+                   const vbuf32_t *data, int ndata, u32 len);
 int  v32_blk_flush(vdev32_t *v);
 
 int  v32_scsi_attach(vdev32_t *v);
@@ -346,6 +359,11 @@ typedef struct {
 
 int  v32_scsi_cmd(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
                   u32 data_phys, u32 datalen, int dir, scsi_res32_t *res);
+/* ... and the form a miniport uses when the port driver said the buffer is not
+ * one run: `data` is the run list (vbuf32_t, device physical addresses). */
+int  v32_scsi_cmd_sg(vdev32_t *v, u8 target, u16 lun, const u8 *cdb, u8 cdblen,
+                     const vbuf32_t *data, int ndata, int dir,
+                     scsi_res32_t *res);
 #define SCSI32_NONE     0
 #define SCSI32_IN       1
 #define SCSI32_OUT      2

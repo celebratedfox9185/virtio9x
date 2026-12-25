@@ -148,24 +148,39 @@ static u32 read_reg_u32(NDIS_HANDLE cfg, const char *name, u32 deflt)
 /* ------------------------------------------------------------------ *
  * receive: one frame at a time, through the Ethernet filter
  *
- * The frame is first copied into the adapter's own buffer.  That is what makes
- * MiniportTransferData possible: the Dpr indication copies the lookahead into
- * whichever protocols are bound, but a protocol that asked for less lookahead
- * than the frame is long will call TransferData afterwards for the rest, and
- * by then the receive buffer has already gone back on the queue.
+ * The frame is first copied into the adapter's own buffer, and *every* pointer
+ * the indication carries is that copy.  Two reasons, and the second one is the
+ * one that was wrong here until 2026-12-25:
+ *
+ *   * MiniportTransferData: the Dpr indication copies the lookahead into
+ *     whichever protocols are bound, but a protocol that asked for less
+ *     lookahead than the frame is long calls TransferData afterwards for the
+ *     rest, and by then the receive buffer has already gone back on the
+ *     queue;
+ *   * the device's receive buffer itself: poll_receive() releases the slot the
+ *     moment this function returns, which hands the descriptor back to the
+ *     device - so a pointer into it is memory the device is free to overwrite
+ *     (and does, on the next frame of the same poll loop).  The indication was
+ *     passed `frame` rather than the copy it had just made, so the address and
+ *     header pointers the filter and the protocols get pointed at memory that
+ *     belonged to the device again.  Nothing about the copy was used.
  * ------------------------------------------------------------------ */
 static void indicate_frame(VNET9X_ADAPTER *a, u8 *frame, u32 len)
 {
     PVOID filter = NDIS9X_ETH_FILTER(a->handle);
+    PCHAR buf;
 
     if (len > VNET9X_MAX_FRAME)
         len = VNET9X_MAX_FRAME;
     memcpy32(a->cur_frame, frame, len);
     a->cur_len = len;
     a->rx_ok++;
+    buf = (PCHAR)a->cur_frame;
 
-    EthFilterDprIndicateReceive(filter, (NDIS_HANDLE)a, (PCHAR)frame,
-                                frame, VNET9X_HDR_SIZE, frame, len, len);
+    /* Address, HeaderBuffer and LookaheadBuffer are all inside the copy, and
+     * HeaderBufferSize is the 802.3 header the protocols are told about. */
+    EthFilterDprIndicateReceive(filter, (NDIS_HANDLE)a, buf, buf,
+                                VNET9X_HDR_SIZE, buf, len, len);
 }
 
 static void Vnet9xTick(PVOID sys1, PVOID context, PVOID sys2, PVOID sys3);
@@ -270,6 +285,25 @@ static NDIS_STATUS send_one(VNET9X_ADAPTER *a, PNDIS_PACKET packet)
     return NDIS_STATUS_SUCCESS;
 }
 
+/* The single-packet send.
+ *
+ * The polled design is why this returns a *final* status and does not call
+ * NdisMSendComplete: on 9x, MiniportSend returning something other than
+ * NDIS_STATUS_PENDING means the packet is already done, and the protocol is
+ * the one that runs its own completion - which is exactly what Microsoft's own
+ * NDIS 3.1+ protocol sample does, and it is in this DDK:
+ *
+ *     NdisSend( &Status, Open->AdapterHandle, pPacket );
+ *     if ( Status != NDIS_STATUS_PENDING )
+ *         //  The send didn't pend so call the completion handler now
+ *         PacketSendComplete( Open, pPacket, Status );
+ *     -- SRC/NET/NDIS3/PACKET/VXD/WRITE.C (the 98 DDK's NET_DDK.CAB)
+ *
+ * so a NdisMSendComplete *here* would complete the same packet twice.  It is
+ * the packet-array path below that has to complete every packet itself: a
+ * SendPackets handler returns no status at all.  (This was reviewed rather
+ * than assumed on 2026-12-25; the receive side of this file had a real bug of
+ * its own, see indicate_frame().) */
 static NDIS_STATUS Vnet9xSend(NDIS_HANDLE context, PNDIS_PACKET packet,
                               UINT flags)
 {
@@ -278,8 +312,6 @@ static NDIS_STATUS Vnet9xSend(NDIS_HANDLE context, PNDIS_PACKET packet,
     (VOID)flags;
     if (!a->up)
         return NDIS_STATUS_FAILURE;
-    /* returning the status of a completed send is the whole point of the
-     * polled design: no interrupt, no deferred completion */
     return send_one(a, packet);
 }
 

@@ -159,7 +159,6 @@ int main(void)
         int n = vnet_rx_poll(v);
 
         if (n > 0) {
-            u16 i;
             copy_bytes(rxcache, rxframe, (u16)(n > FRAME_MAX ? FRAME_MAX : n));
             dbg_puts("net: received ");
             dbg_dec(n);
@@ -184,9 +183,9 @@ int main(void)
                     break;
                 }
             }
-            /* keep listening: post another buffer */
-            for (i = 0; i < 0; i++)
-                ;
+            /* keep listening: post another buffer (an empty loop used to sit
+             * here - `for (i = 0; i < 0; i++);` - which is what the
+             * compiler's "comparison result always 0" was about) */
             if (vnet_rx_post(v, rxb))
                 break;
         }

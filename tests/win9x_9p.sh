@@ -59,10 +59,12 @@ if pgrep -f 'qemu-system-i38[6]' > /dev/null; then
 fi
 
 stop_guest() {
-    local pid attempt n
+    local pid n
     pid=$(cat "$BUILD/win9x.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 0
-    for attempt in 1 2 3; do
+    # three tries at the guest's own shutdown, then a hard kill below: the loop
+    # counter is deliberately unnamed (`_`) - nothing in the body uses it
+    for _ in 1 2 3; do
         $DEPLOY --keys esc --keys esc --keys ctrl+esc --keys u --keys ret \
             --keys ret > /dev/null
         n=0

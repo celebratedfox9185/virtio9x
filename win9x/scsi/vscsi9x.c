@@ -30,6 +30,7 @@
 #include <srb.h>
 
 #include "v9x32.h"
+#include "srb32.h"
 
 #define VSCSI9X_MAX_TARGETS     8
 #define VSCSI9X_MEM_SIZE        (64 * 1024)
@@ -41,6 +42,14 @@ typedef struct _VSCSI9X_DEVICE_EXTENSION {
     u32         mem_phys;
     u8          *sense;                 /* per-request sense copy */
     u32         irq;
+    /* The runs one request's data buffer is made of (srb32.c).  It lives in
+     * the extension rather than on the stack: HwStartIo runs on the port
+     * driver's stack, which is small, and this is 408 bytes of it.  A polled
+     * miniport has one request in flight, so one list is enough. */
+    vbuf32_t    sg[SRB32_MAX_RUNS];
+    u32         split;                  /* requests whose buffer was not one
+                                         * run - logged, so a run on a real
+                                         * machine says whether this happens */
 } VSCSI9X_DEVICE_EXTENSION, *PVSCSI9X_DEVICE_EXTENSION;
 
 /* ------------------------------------------------------------------ */
@@ -129,26 +138,30 @@ Vscsi9xFindAdapter(
         return SP_RETURN_ERROR;
     }
     ext->mem = (u8 *)mem;
+    /* The physical address of the extension, with the whole block checked to be
+     * one run: the page alignment below shifts *inside* it, which is only
+     * correct if it is contiguous for its whole size (srb32.c). */
     {
-        ULONG phys = 0;
-        ULONG len = 0;
+        u32 phys = 0;
 
-        phys = ScsiPortGetPhysicalAddress(DeviceExtension, NULL, mem, &len).LowPart;
-        if (!phys || (phys & 0xFFF)) {
-            /* the ring region has to be page aligned: if the extension is not,
-             * shift to the next page inside it */
+        if (srb32_uncached_phys(DeviceExtension, mem, VSCSI9X_MEM_SIZE,
+                                &phys)) {
+            v9x_log("VSCSI9X: the uncached extension is not one run\r\n");
+            return SP_RETURN_ERROR;
+        }
+        if (phys & 0xFFF) {
+            /* the ring region has to be page aligned: shift to the next page
+             * inside the extension */
             u32 aligned = ((u32)mem + 0xFFF) & ~0xFFFUL;
 
             if (aligned + 4096 > (u32)mem + VSCSI9X_MEM_SIZE) {
                 v9x_log("VSCSI9X: extension not page aligned\r\n");
                 return SP_RETURN_ERROR;
             }
-            /* phys address of the aligned offset (same offset, since the
-             * extension is contiguous) */
-            ext->mem_phys = (u32)(phys + (aligned - (u32)mem));
+            ext->mem_phys = phys + (aligned - (u32)mem);
             ext->mem = (u8 *)aligned;
         } else {
-            ext->mem_phys = (u32)phys;
+            ext->mem_phys = phys;
         }
     }
     if (ext->mem_phys & 0xFFF) {
@@ -188,15 +201,42 @@ Vscsi9xInitialize(IN PVOID DeviceExtension)
     return TRUE;
 }
 
+/* The CDB-based fallback for a request that carries neither
+ * SRB_FLAGS_DATA_IN nor _OUT (see Vscsi9xStartIo): the commands that bring
+ * data *in*.  It is not the primary source - the SRB's flags are - so it only
+ * has to cover what a 9x storage stack actually sends. */
+static int cdb_reads(u8 op)
+{
+    switch (op) {
+    case 0x03:                          /* REQUEST SENSE */
+    case 0x08:                          /* READ(6) */
+    case 0x12:                          /* INQUIRY */
+    case 0x1A:                          /* MODE SENSE(6) */
+    case 0x1C:                          /* RECEIVE DIAGNOSTIC RESULTS */
+    case 0x23:                          /* READ FORMAT CAPACITIES */
+    case 0x25:                          /* READ CAPACITY(10) */
+    case 0x28:                          /* READ(10) */
+    case 0x3C:                          /* READ BUFFER */
+    case 0x4D:                          /* LOG SENSE */
+    case 0x5A:                          /* MODE SENSE(10) */
+    case 0x88:                          /* READ(16) */
+    case 0x9E:                          /* SERVICE ACTION IN(16) */
+    case 0xA0:                          /* REPORT LUNS */
+    case 0xA8:                          /* READ(12) */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static BOOLEAN
 Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
 {
     PVSCSI9X_DEVICE_EXTENSION ext = (PVSCSI9X_DEVICE_EXTENSION)DeviceExtension;
     vdev32_t *v = &ext->dev;
     scsi_res32_t res;
-    u32 data_phys = 0;
-    u32 datalen = 0;
     int dir = SCSI32_NONE;
+    int nsg = 0;
     u8 target, cmd;
 
     Srb->SrbStatus = SRB_STATUS_PENDING;
@@ -219,26 +259,45 @@ Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     cmd = Srb->Cdb[0];
 
     if (Srb->DataTransferLength && Srb->DataBuffer) {
-        ULONG len = 0;
-        ULONG p = ScsiPortGetPhysicalAddress(DeviceExtension, Srb,
-                                            Srb->DataBuffer, &len).LowPart;
+        srb32_walk_t w;
 
-        data_phys = (u32)p;
-        datalen = Srb->DataTransferLength;
-        /* the direction comes from the CDB: reads bring data in */
-        switch (cmd) {
-        case 0x08: case 0x28: case 0x12: case 0x25: case 0x37: case 0xA8:
+        /* The direction: SCSIPORT already put it on the SRB (SRB_FLAGS_DATA_IN
+         * / _OUT), which is where a miniport is supposed to read it - a list
+         * of "CDBs that read" here would be a list to get wrong (READ(16),
+         * MODE SENSE, LOG SENSE, REPORT LUNS ... are all reads).  The CDB is
+         * only the fallback for a request that carries neither flag. */
+        if (Srb->SrbFlags & SRB_FLAGS_DATA_IN)
             dir = SCSI32_IN;
-            break;
-        default:
+        else if (Srb->SrbFlags & SRB_FLAGS_DATA_OUT)
             dir = SCSI32_OUT;
-            break;
+        else
+            dir = cdb_reads(cmd) ? SCSI32_IN : SCSI32_OUT;
+
+        /* One physical address is not the whole transfer: the port driver's
+         * Length says how far that run reaches, and this buffer is not
+         * promised to be contiguous for DataTransferLength (srb32.c).  So the
+         * device is given every run, as one chain. */
+        if (srb32_runs(DeviceExtension, Srb, Srb->DataBuffer,
+                       Srb->DataTransferLength, ext->sg, &w) || w.truncated) {
+            v9x_log(w.truncated ? "VSCSI9X: too many runs in one SRB\r\n"
+                                : "VSCSI9X: SRB buffer not mappable\r\n");
+            Srb->SrbStatus = SRB_STATUS_ERROR;
+            ScsiPortNotification(RequestComplete, DeviceExtension, Srb);
+            ScsiPortNotification(NextRequest, DeviceExtension);
+            return TRUE;
         }
+        if (w.runs > 1) {
+            if (!ext->split)
+                v9x_log("VSCSI9X: the SRB buffer is not one run, using a "
+                        "scatter list\r\n");
+            ext->split++;
+        }
+        nsg = w.runs;
     }
 
     memset32(&res, 0, sizeof(res));
-    if (v32_scsi_cmd(v, target, 0, (const u8 *)Srb->Cdb, Srb->CdbLength,
-                     data_phys, datalen, dir, &res)) {
+    if (v32_scsi_cmd_sg(v, target, 0, (const u8 *)Srb->Cdb, Srb->CdbLength,
+                        nsg ? ext->sg : 0, nsg, dir, &res)) {
         Srb->SrbStatus = SRB_STATUS_ERROR;
         if (res.sense_len && Srb->SenseInfoBuffer) {
             u32 n = res.sense_len;

@@ -29,10 +29,17 @@
 #include <srb.h>
 
 #include "v9x32.h"
+#include "srb32.h"
 
 #define VBLK9X_MEM_SIZE         (64 * 1024)
 #define VBLK9X_MAX_TARGETS      1
 #define VBLK9X_SECTOR           512UL
+
+/* One request's data buffer is cut into this much: the DOS twin does the same,
+ * and a 64 KB boundary is a whole number of sectors, so the sector arithmetic
+ * of a split transfer stays exact (a *run* boundary is not, which is why the
+ * run list goes into one chain instead). */
+#define VBLK9X_CHUNK            65536UL
 
 typedef struct _VBLK9X_DEVICE_EXTENSION {
     vdev32_t    dev;                    /* the virtio-blk function we drive */
@@ -44,6 +51,10 @@ typedef struct _VBLK9X_DEVICE_EXTENSION {
     u8          sense[VSCSI_SENSE_LEN];
     u8          sense_len;
     u32         irq;
+    /* the runs one chunk's buffer is made of (srb32.c), in the extension
+     * rather than on HwStartIo's small stack */
+    vbuf32_t    sg[SRB32_MAX_RUNS];
+    u32         split;                  /* chunks whose buffer was not one run */
 } VBLK9X_DEVICE_EXTENSION, *PVBLK9X_DEVICE_EXTENSION;
 
 /* ------------------------------------------------------------------ */
@@ -196,8 +207,7 @@ static void do_rw(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, int write)
     PVBLK9X_DEVICE_EXTENSION ext = (PVBLK9X_DEVICE_EXTENSION)DeviceExtension;
     vdev32_t *v = &ext->dev;
     u32 lba, count;
-    u32 phys = 0;
-    ULONG len = 0;
+    u32 done = 0, left;
 
     if (Srb->Cdb[0] == 0x08 || Srb->Cdb[0] == 0x0A) {       /* READ/WRITE(6) */
         lba = ((u32)(Srb->Cdb[1] & 0x1F) << 16) | ((u32)Srb->Cdb[2] << 8) |
@@ -219,17 +229,49 @@ static void do_rw(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, int write)
         fail(DeviceExtension, Srb, 0x05, 0x20);
         return;
     }
-    phys = (u32)ScsiPortGetPhysicalAddress(DeviceExtension, Srb,
-                                           Srb->DataBuffer, &len).LowPart;
-    if (!phys) {
-        fail(DeviceExtension, Srb, 0x03, 0x02);             /* medium error */
+    /* The CDB says how many sectors the request is for; the SRB says how much
+     * room the caller's buffer has.  A CDB asking for more than the buffer can
+     * hold is not something to guess about (and the device would write past
+     * the end of it), so it is refused here. */
+    if (Srb->DataTransferLength < count * VBLK9X_SECTOR) {
+        fail(DeviceExtension, Srb, 0x05, 0x24);             /* invalid field */
         return;
     }
-    if (v32_blk_rw(v, write, lba, 0, phys, count * VBLK9X_SECTOR)) {
-        ext->sense_len = 0;
-        Srb->ScsiStatus = 0x02;
-        complete(DeviceExtension, Srb, SRB_STATUS_ERROR);
-        return;
+
+    /* One physical address is not the whole transfer: the port driver's Length
+     * says how far the run it just translated reaches, and the SRB's buffer is
+     * not promised to be contiguous for the whole request (srb32.c).  So each
+     * 64 KB chunk is walked run by run and the device gets every run as one
+     * chain - no bounce buffer, no copy. */
+    done = 0;
+    left = count * VBLK9X_SECTOR;
+    while (done < left) {
+        u32 chunk = left - done;
+        srb32_walk_t w;
+
+        if (chunk > VBLK9X_CHUNK)
+            chunk = VBLK9X_CHUNK;
+        if (srb32_runs(DeviceExtension, Srb, (u8 *)Srb->DataBuffer + done,
+                       chunk, ext->sg, &w) || w.truncated) {
+            v9x_log(w.truncated ? "VBLK9X: too many runs in one SRB\r\n"
+                                : "VBLK9X: SRB buffer not mappable\r\n");
+            fail(DeviceExtension, Srb, 0x03, 0x02);         /* medium error */
+            return;
+        }
+        if (w.runs > 1) {
+            if (!ext->split)
+                v9x_log("VBLK9X: the SRB buffer is not one run, using a "
+                        "scatter list\r\n");
+            ext->split++;
+        }
+        if (v32_blk_rw_sg(v, write, lba + done / VBLK9X_SECTOR, 0, ext->sg,
+                          w.runs, w.bytes)) {
+            ext->sense_len = 0;
+            Srb->ScsiStatus = 0x02;
+            complete(DeviceExtension, Srb, SRB_STATUS_ERROR);
+            return;
+        }
+        done += chunk;
     }
     Srb->DataTransferLength = count * VBLK9X_SECTOR;
     complete(DeviceExtension, Srb, SRB_STATUS_SUCCESS);
@@ -341,22 +383,27 @@ Vblk9xFindAdapter(
         return SP_RETURN_ERROR;
     }
     ext->mem = (u8 *)mem;
+    /* the physical address of the extension, with the whole block checked to be
+     * one run (the page alignment below shifts inside it - srb32.c) */
     {
-        ULONG phys = 0;
-        ULONG len = 0;
+        u32 phys = 0;
 
-        phys = ScsiPortGetPhysicalAddress(DeviceExtension, NULL, mem, &len).LowPart;
-        if (!phys || (phys & 0xFFF)) {
+        if (srb32_uncached_phys(DeviceExtension, mem, VBLK9X_MEM_SIZE,
+                                &phys)) {
+            v9x_log("VBLK9X: the uncached extension is not one run\r\n");
+            return SP_RETURN_ERROR;
+        }
+        if (phys & 0xFFF) {
             u32 aligned = ((u32)mem + 0xFFF) & ~0xFFFUL;
 
             if (aligned + 4096 > (u32)mem + VBLK9X_MEM_SIZE) {
                 v9x_log("VBLK9X: extension not page aligned\r\n");
                 return SP_RETURN_ERROR;
             }
-            ext->mem_phys = (u32)(phys + (aligned - (u32)mem));
+            ext->mem_phys = phys + (aligned - (u32)mem);
             ext->mem = (u8 *)aligned;
         } else {
-            ext->mem_phys = (u32)phys;
+            ext->mem_phys = phys;
         }
     }
     if (ext->mem_phys & 0xFFF) {

@@ -87,6 +87,76 @@ if src:
         problems.append("SCSI-CHAIN-ORDER: dos/common/vscsi.c: the response "
                         "buffer must be queued before the data-in buffer")
 
+# --- rule 2b: ... and so must the 32-bit twin ---------------------------
+# The rule above only looked at the DOS file, and the 32-bit one had the
+# data-in *before* the response until 2026-12-25: nothing had ever run it (the
+# miniport does not load on this 98 install yet), so the two files were read
+# against each other instead.  Same order, checked the same way.
+rel = "win9x/common/virtio32.c"
+src32 = "\n".join(read(rel))
+if src32:
+    i_req = src32.find("bufs[nb].addr = req_phys;")
+    i_out = src32.find("if (dir == SCSI32_OUT)")
+    i_resp = src32.find("bufs[nb].addr = resp_phys;")
+    i_in = src32.find("if (dir == SCSI32_IN)")
+    if not (0 <= i_req < i_out < i_resp < i_in):
+        problems.append("SCSI-CHAIN-ORDER: %s: the chain must be request, "
+                        "data-out, response, data-in (the response is the "
+                        "first device-writable buffer)" % rel)
+
+# --- rule 2c: the port driver's Length is part of the answer -------------
+# ScsiPortGetPhysicalAddress() translates one address and reports how far that
+# run reaches through its OUT Length; an SRB's buffer is not promised to be
+# contiguous for the whole transfer.  The walk that respects that lives in one
+# place (win9x/common/srb32.c) so that a new caller cannot quietly take just
+# the address again.
+for rel in files("win9x"):
+    if rel == "win9x/common/srb32.c" or not rel.endswith(".c"):
+        continue
+    for i, line in enumerate(read(rel), 1):
+        # a comment that *names* the call is not a call (the drivers explain
+        # why they do not use it directly)
+        if line.lstrip().startswith(("*", "/*", "//")):
+            continue
+        if re.search(r"ScsiPortGetPhysicalAddress\s*\(", line):
+            fail("SRB-RUN-LENGTH", rel, i,
+                 "call srb32_runs()/srb32_uncached_phys() instead: the Length "
+                 "is part of the answer, and a buffer is not one run")
+
+# --- rule 2d: no preprocessor directive inside an expression -------------
+# dos/common/v9p.c used to read `len =` / `#ifdef WITH_MODERN` / `#endif` /
+# `(u16)(io_inb(...) | ...)` in one assignment, and the 16-bit compiler (-
+# OpenWatcom 2.0, -os) dropped the store into `len` in the legacy build: the
+# two io_inb() calls stayed (for their side effects, which is what W302 said)
+# and the *uninitialised* local was then used as a length - `p9_mount[len] = 0`
+# wrote wherever that happened to point in the driver's data segment.  The
+# warning was the only sign; the missing store showed up in wdis.  An operator
+# at the end of a line is where a directive must not appear.
+OP_TAIL = re.compile(r"[=?:,|&+*/<>-]\s*$")
+
+
+def without_comment(line):
+    """The code part of a line: a trailing /* ... */ comment is not an
+    operator (and `continue; /* ... */` ends with one)."""
+    return re.sub(r"/\*.*?\*/", "", line).rstrip()
+
+
+for rel in files("dos") + files("win9x"):
+    if not rel.endswith((".c", ".h")):
+        continue
+    lines = read(rel)
+    for i, line in enumerate(lines):
+        if not re.match(r"\s*#\s*(if|ifdef|ifndef|else|elif|endif)\b", line):
+            continue
+        j = i - 1
+        while j >= 0 and (not lines[j].strip() or
+                          lines[j].lstrip().startswith(("/*", "*", "//"))):
+            j -= 1
+        if j >= 0 and OP_TAIL.search(without_comment(lines[j])):
+            fail("CPP-IN-EXPRESSION", rel, i + 1,
+                 "a directive between an operator and its operand: the "
+                 "compiler may drop the expression (see v9p.c, 2026-12-25)")
+
 # --- rule 3: no hard-coded driver log tags -------------------------------
 for rel in files("dos"):
     for i, line in enumerate(read(rel), 1):
