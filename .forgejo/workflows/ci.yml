@@ -9,9 +9,16 @@
 #               the events coming from the host over QMP; the two gpu tests
 #               take a screendump and compare it with the colour bars the guest
 #               says it drew, which needs no display and no extra package -
-#               tests/gpu_pixels.py reads the PPM a screendump is by itself)
-#   sast        static analysis: project pitfall rules, cppcheck, shellcheck,
-#               python syntax, secret scan
+#               tests/gpu_pixels.py reads the PPM a screendump is by itself).
+#               The whole suite runs on a **pc/q35 matrix**: the chipset this
+#               pack exists for (q35 has no IDE, no ISA DMA, no PIIX4) is a
+#               test and not a claim.  On q35 the hot-plugged disks and the NIC
+#               go through a pcie-root-port that exists before the firmware
+#               runs (tests/dos_harness.py), because `device_add` onto `pcie.0`
+#               is refused and used to fail as "the driver found no device".
+#   sast        static analysis: project pitfall rules, the documentation check
+#               (a page that names a file the tree does not have, or a page no
+#               page links to), cppcheck, shellcheck, python syntax, secret scan
 #   win9x-build compile-and-check for the 32-bit side: the import library
 #               generator's output is compared against the DDK's own
 #               scsiport.lib where a DDK is present, and the five VxDs that
@@ -21,17 +28,15 @@
 #
 # The DOS tests need no hardware and no display: FreeDOS boots from a
 # generated floppy, results come back on COM1 and are checked with grep.  A
-# full run is a couple of minutes on plain TCG.
+# full run is a couple of minutes per machine type on plain TCG.
 #
 # The 9x *runtime* tests (tests/win9x_*.sh) are not in this file, and that is
 # deliberate: each of them boots the installed Windows 98 SE machine twice,
 # which needs the 700 MB image (git-lfs) and several minutes per boot under
-# TCG.  They run on the machine that has the image - `tests/win9x_gpu.sh` and
-# `tests/win9x_9p.sh` are the two display-and-host-directory ones - and what
-# they check is what the 9x drivers really did, through COM1 and a QMP
-# screendump (tests/gpu_pixels.py decides the latter, with no display and no
-# extra package).  CI's job for that side is the build and the DDB check
-# above, plus tools/check_pitfalls.py's rules about the file shape 9x loads.
+# TCG.  They have their own workflow, `win9x-rig.yml`, which is dispatch-only
+# and runs on a self-hosted runner that already has the image (this machine).
+# CI's job for that side here is the build and the DDB check above, plus
+# tools/check_pitfalls.py's rules about the file shape 9x loads.
 
 name: ci
 
@@ -45,6 +50,11 @@ jobs:
     runs-on: docker
     container:
       image: debian:trixie-slim
+    strategy:
+      # a q35 failure must not hide the pc result: both are evidence
+      fail-fast: false
+      matrix:
+        machine: [pc, q35]
     steps:
       - name: install prerequisites
         run: |
@@ -60,17 +70,18 @@ jobs:
           echo "$HOME/tools/ow/binl" >> "$GITHUB_PATH"
       - name: build
         run: bash tools/build_dos.sh all
-      - name: run the DOS test suite
+      - name: run the DOS test suite (${{ matrix.machine }})
         env:
           FD_BOOT: /root/dl/fd/144m/x86BOOT.img
           MTOOLS_DIR: /root/tools/sysroot/usr/bin
           TIMEOUT: "180"
+          MACHINE: ${{ matrix.machine }}
         run: bash tests/run_all.sh
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dos-test-logs
+          name: dos-test-logs-${{ matrix.machine }}
           path: |
             build/ci-*.log
             build/ci-*.out

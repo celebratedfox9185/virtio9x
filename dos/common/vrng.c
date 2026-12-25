@@ -22,6 +22,8 @@ int rng_attach(vdev_t *v)
 int rng_read(vdev_t *v, rmaddr buf, u32 len)
 {
     vbuf_t bufs[1];
+    u16 seg = buf.seg;
+    u16 off = buf.off;
     u32 done = 0;
 
     while (done < len) {
@@ -30,18 +32,32 @@ int rng_read(vdev_t *v, rmaddr buf, u32 len)
 
         if (n > RNG_CHUNK)
             n = RNG_CHUNK;
-        chunk = xfer_chunk(buf.seg, (u16)(buf.off + done), n);
+        /* xfer_room, not xfer_chunk: an entropy request is a byte count, not
+         * sectors.  xfer_chunk rounds down to 512, which turns the pool's 32
+         * bytes into 32 one-byte requests. */
+        chunk = xfer_room(seg, off, n);
         if (!chunk) {
-            /* the tail of the buffer is not in one piece (or is above 1M):
-             * get it in pieces of one byte's worth of address room */
+            /* the piece is above 1M (a bounce case for this driver: the pool
+             * is ours) - hand the device one byte at a time and let the
+             * caller's boundary stop it */
             chunk = 1;
         }
-        bufs[0].addr = phys_of(buf.seg, (u16)(buf.off + done));
+        bufs[0].addr = phys_of(seg, off);
         bufs[0].len = chunk;
         bufs[0].writable = 1;
         if (vq_submit(v, &v->q[0], bufs, 1, 0))
             return -1;
         done += chunk;
+        /* A 64K segment wrap is not a feature of the *segment*, it is where
+         * the next physical byte lives: `seg:0xFFFB` is followed by
+         * `(seg + 0x1000):0x0000`, not by `seg:0`.  A caller's buffer may sit
+         * across that line (a static array whose link put it there), so the
+         * segment has to move with the offset - addressing the same segment
+         * with a wrapped offset hands the device a completely different
+         * place, and the bytes arrive nowhere. */
+        off = (u16)(off + chunk);
+        if (off < (u16)chunk)
+            seg = (u16)(seg + 0x1000);
     }
     return 0;
 }

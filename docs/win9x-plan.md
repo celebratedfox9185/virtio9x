@@ -1,5 +1,17 @@
 # Windows 9x: where the drivers stand, and what the next step is
 
+> **Read this first (added 2026-12-25).**  This page is the 9x side's working
+> log: it was written round by round, and several of its "next steps" are now
+> done - the VxD loader (2026-12-23, `DDB_Prev`), the NDIS miniport load
+> (2026-12-23), the storage node's class name, and `vrng9x.vxd`'s silent
+> control procedure.  The *interfaces* it documents (what a 9x storage driver
+> is, the INF values, the registry vocabulary, `MatchingDeviceId`, why a virtio
+> disk must not be attached at boot) are the load-bearing part and are still
+> accurate.  For the current state per driver read `README.md`'s table and
+> `STATUS.md`; for what is left on 9x it is one thing, not five: **the machine
+> enumerates no PCI function**, so nothing binds (`docs/dos-9p.md` §8 and
+> `docs/ROADMAP.md` tier 0 have the routes).
+
 ## What builds today
 
 * `win9x/common/virtio32.c` - the 32-bit (flat, ring-0) virtio core: PCI
@@ -327,7 +339,15 @@ was a leftover, and reading it as evidence produced a wrong conclusion once
 on` sets the switch, and both VxD tests use it, so the next boot writes a log
 that can be trusted - the first thing to grep after any "my VxD does nothing".
 
-## virtio-net on 9x: the boot that failed (2026-12-23)
+## virtio-net on 9x: the boot that failed (2026-12-23) - **resolved the same evening**
+
+The failure below was a hand-written `Enum` entry that made the Net class
+loader start the driver from a node the machine's own enumerator had not
+produced; with the registry values the driver needs and a boot-log run it was
+bisected, and `tests/win9x_net.sh` now PASSes (the driver prints its
+`DriverEntry`, `NdisMRegisterMiniport -> 00000000` and its banner -
+`docs/net-9x.md` has the log).  The section is kept because the bisection order
+in it is the procedure to use when the *next* registry experiment goes wrong.
 
 The first full run of `tests/win9x_net.sh` ended in a **failure with a clear
 shape**, and it is worth writing down because it is the state to continue from:

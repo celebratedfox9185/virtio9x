@@ -41,6 +41,7 @@ export DDKROOT=$HOME/ddk/win98ddk          # only for the 9x drivers
 tools/build_dos.sh all            # or: probe | tools | drv | i13test | vgpu
 tests/run_all.sh                  # everything: a FreeDOS boot per test
 tests/run_all.sh probe scsi gpu   # a subset
+MACHINE=q35 tests/run_all.sh      # the same suite on the modern chipset
 ```
 
 * `tools/build_dos.sh` emits the drivers (`build/{vblk,vscsi,vrng,vnet,vserial}.sys`),
@@ -68,7 +69,15 @@ tests/run_all.sh probe scsi gpu   # a subset
   SeaBIOS's queue.  The firmware never sees the hot-plugged disk.
 * `tests/mon.py` is a one-shot QEMU monitor command (registers, disassembly)
   for when a guest hangs.
-* Environment overrides: `FD_BOOT`, `MTOOLS_DIR`, `TIMEOUT`, `QEMU`.
+* Environment overrides: `FD_BOOT`, `MTOOLS_DIR`, `TIMEOUT`, `QEMU`,
+  `MACHINE` (the QEMU machine type, `pc` by default; the harness's own flag
+  is `--machine`).  CI runs the whole suite on both `pc` and `q35`.
+* On q35 a hot-plugged disk or NIC needs a `pcie-root-port` that exists
+  *before* the firmware runs, because `device_add` onto `pcie.0` is refused
+  with `Bus 'pcie.0' does not support hotplugging`.  `tests/dos_harness.py`
+  adds two of them when the machine is q35, and checks every `device_add`
+  reply - a hotplug that did not happen now says `HOTPLUG FAILED` instead of
+  "hotplugged", which is how a q35 run used to look like a driver bug.
 
 ## 3. Windows 9x side (32-bit)
 

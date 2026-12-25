@@ -1,9 +1,11 @@
 # virtio9x roadmap - where the pack is, and what is worth building next
 
-Status date: 2026-12-22.  This is the planning document for the driver pack:
-what exists, what the constraints are, and in which order the remaining virtio
-devices are worth doing for **DOS** (FreeDOS / MS-DOS, 16-bit real mode) and
-**Windows 95/98/Me** (32-bit VxD / `.MPD`).
+Status date: 2026-12-25 (previous revision 2026-12-22; the deltas since then are
+marked *new* / *done* below, so the reasoning of the older revision stays
+readable).  This is the planning document for the driver pack: what exists,
+what the constraints are, and in which order the remaining virtio devices are
+worth doing for **DOS** (FreeDOS / MS-DOS, 16-bit real mode) and **Windows
+95/98/Me** (32-bit VxD / `.MPD`).
 
 Per-driver status in one page: `README.md`.  How to build, boot and debug
 everything (tools, media, the installed 98 SE image, the QMP tricks, the traps):
@@ -16,13 +18,17 @@ everything (tools, media, the installed 98 SE image, the QMP tricks, the traps):
 
 | Piece | DOS | Windows 9x |
 |---|---|---|
-| virtio transport (legacy 0.9.5 PCI, split virtqueue) | **done**, verified | 32-bit twin compiles (`win9x/common/virtio32.c`) |
-| virtio-blk | **done** (`VBLK.SYS`, DOS drive letter, partitions, BPB) | miniport model chosen, not linked yet |
-| virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | `vscsi9x.c` **links** into `vscsi9x.mpd` (a PE, as a 9x storage driver is - see `win9x-plan.md`); install on the VM not confirmed yet |
-| virtio-rng | **done** (`VRNG.SYS`, `VRNG$` character device) | `vrng9x.vxd` needs no imports - buildable today |
-| virtio-net | **done** (`VNET.SYS`, Crynwr packet driver, ARP round trip verified) | `vnet9x.sys`, an **NDIS 4.0 miniport** - builds with no DDK (generated import library), INF and headless deploy rig done; whether 9x's NDIS loads it is the open question (`tests/win9x_net.sh`) |
-| tools | VPROBE, VDIR, VMAP, VNETINFO, SEROUT, I13TST | - |
-| test rigs | headless QEMU + FreeDOS floppy builder, 86Box as conformance target | Win98 SE unattended install in QEMU, headless driver install rig (`tests/win9x_deploy.py`) |
+| virtio transport | **done**, verified: legacy 0.9.5 PCI (`dos/common/vq.c`) *and* virtio 1.0 (`dos/common/virtio1.c`) with the unreal-mode window above 1 MB (`dos/common/flat16.asm`) | **done**, verified on the machine: the same two transports in `win9x/common/virtio32.c` (capability walk, MMIO, VERSION_1/FEATURES_OK, per-queue addresses), MMIO mapped with `_MapPhysToLinear` |
+| virtio-blk | **done** (`VBLK.SYS`: drive letter, MBR + extended partitions, BPB; INT 13h hook opt-in) | **builds** — `vblk9x.mpd` links as a SCSIPORT miniport that translates CDBs; not loaded, because the *whole* IOS path is blocked (next row) |
+| virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | **builds, installed, not loaded** — the .MPD and its `.INF` are in place and the registry node survives a boot; IOS never calls the entry point, and the reason is now known: this 98 SE install **enumerates no PCI function at all** (`STATUS.md`, `docs/win9x-plan.md`) |
+| virtio-rng | **done** (`VRNG.SYS`, `VRNG$` character device) | **builds** — `vrng9x.vxd`, no imports (VMM services only); the loader question that blocked every VxD was answered 2026-12-23 (`DDB_Prev`), so it is expected to run, but it has not been re-run since |
+| virtio-net | **done** (`VNET.SYS`, Crynwr packet driver on INT 60h, ARP round trip verified) | **loads on the machine** — `vnet9x.sys`, an NDIS 4.0 miniport (PE32, generated import library); `tests/win9x_net.sh` PASSes at the `DriverEntry`/`NdisMRegisterMiniport` line.  Adapter bring-up (PCI function, MAC, poll timer) and any packet traffic are the next observation |
+| virtio-serial / console | **one direction** — `VIRTCON.SYS` comes up, both queues, and its write reaches the host (`--serial-file` receives `VIRTCON: driver ready`); host -> guest and the boot's trip to AUTOEXEC are still open | **builds** — `vscon9x.vxd` (greeting + PING/PONG from a VMM time-out); not re-run since the loader was fixed |
+| virtio-input | **done** — `VMOUSE.EXE` (resident INT 33h driver) + `VINPUT.EXE`, over the 1.0 transport; `input`, `mouse` and `flat` all in the suite | **runs, events still missing** — `vinput9x.vxd` brings the modern transport up and reaches `result ok=1`, and the 2026-12-25 re-run shows the `_PageAllocate` bug is gone; **but the driver's `SYS_DEVICE_INIT` runs twice** (two arenas in one boot), which is the new lead for "no events arrived" (*new*) |
+| virtio-gpu | **done for 2D** — `VGPU.EXE`, a VBE provider on INT 10h, banked window + shadow, checked from both sides (`gpu`, `gpu_sync`) | **device half runs on the machine** — `VGPU9X.VXD` puts eight colour bars on scanout 0 and `tests/win9x_gpu.sh vga` compares the host's screendump with the guest's claims (*new*).  What is left is the DIB-engine DDI, i.e. turning it into a desktop |
+| virtio-9p + FAT synthesis | **done (read-only)** — the host directory is a DOS drive letter (`V9PFAT.SYS`) | **the same three files recompiled** — `V9P9X.VXD` mounts the share and reads the synthesised volume back on 98 (*new*); what is missing is 9x's storage stack binding it to a letter, i.e. the same IOS/Enum wall as the miniports |
+| tools | VPROBE, VDIR, VMAP, RNGTEST, VNETTEST, PKTTEST, SEROUT, I13TST, I13READ, V9PTEST, VFATTEST, VINPUT, MOUSTEST, FLATEST, E820TEST, VGPUTEST | (none of its own: the 9x tests read COM1 and a screendump) |
+| test rigs | headless QEMU + FreeDOS floppy builder, 16 tests in `tests/run_all.sh`, **now also on `-M q35` via `MACHINE=`** (*new*), 86Box as a conformance target | Win98 SE unattended install (kept as an lfs image), headless deploy rig (`tests/win9x_deploy.py`), and the six 9x driver tests (`tests/win9x_*.sh`) behind `tests/win9x_run.sh` |
 
 Two findings shape everything below:
 
@@ -72,22 +78,30 @@ Legend: **S** = days, **M** = one to two weeks, **L** = a month,
 
 ### Tier 0 - finish what is open (do this first)
 
+The 2026-12-22 tier 0 is **empty**: `VRNG.SYS`, the INT 13h hook, the 9x
+`vscsi9x.mpd` *link* and `vblk9x.mpd` are all done, and the VxD loader question
+that shadowed all of them was answered on 2026-12-23 (`DDB_Prev`, see
+`docs/win9x-vxd-load.md`).  What is left at this priority is not a driver at
+all, but two things in the layer *under* the 9x drivers plus two loose ends the
+last round exposed:
+
 | Item | Why | Effort |
 |---|---|---|
-| ~~`VRNG.SYS` (DOS character device `VRNG$` + `RNGTEST`)~~ **done** | the last of the three devices the pack promised; read through DOS in the suite (`RNGRESULT ok=1`) | - |
-| 9x `vscsi9x.mpd` install + first I/O (**the link is done** - it is a PE, `format windows nt`) | unlocks **all** of 9x storage, and with it CD-ROM (`CDTSD`), 32-bit disk access and real-mode-free operation | M -> S |
-| 9x `vblk9x.mpd` (virtio-blk translated to SCSI CDBs, the way RDC's IDENT does ATA) | so `-device virtio-blk` also works on 9x, not only virtio-scsi | M (mostly reuse) |
-| `vrng9x.vxd` | needs no imports; also the template for every later 9x VxD | S |
-| INT 13h hook fix (`/I13`) | makes FDISK/SYS/boot-sector tools work against our disks from real mode | M |
+| **make 98 enumerate its PCI bus** (`HKLM\Enum` on this install has no PCI branch at all) | it blocks *four* things at once: the storage miniports, the 9x drive letter for 9P, the net adapter's bring-up, and any `DevLoader=*IOS`/`*ndis` binding.  Routes, cheapest first: install once through the INF + Add New Hardware and diff the hive; find why this install's enumerator is idle (the BIOS interface is there: INT 1A/B101 answers AL=1, `EDX="PCI "`, v2.10); or bind through a root-enumerated node instead of a PCI one | M |
+| **9x virtio-input: the events** | the device is up (`ok=1`) and the events still do not arrive.  **New lead (2026-12-25)**: `SYS_DEVICE_INIT` runs *twice* in one boot with two different arenas, so the first instance's posted buffer is not the one the device is talking to - the deploy registers the VxD both in `Services\VxD` and in `[386Enh]`.  One boot with only one of the two registrations decides it | S |
+| **DOS virtio-console: the receive direction** | tx is proven (the host's `--serial-file` receives the driver's greeting), rx and the boot's trip to AUTOEXEC are not.  `tests/run_all.sh serial` runs the unfinished test; it is deliberately out of the default list | S-M |
+| **the 9x GPU re-present from the VMM time-out** | it starts failing after the first present (`control queue failed (2)` on `SET_SCANOUT`) while the picture stays up.  The test rides on the first present; the real driver will present from `EndAccess`, so this has to be steady before the DDI sits on it (`docs/virtio-gpu.md` §5.4) | S |
+| **re-run the three 9x VxDs the loader bug hid** (`vrng9x.vxd`, `vscon9x.vxd`, and `vinput9x.vxd`'s event path) | the loader was fixed on 2026-12-23 and the GPU/9P VxDs have run since; the other three have not been re-run, so their rows still say "builds" | S each |
+| **virtio-rng's intermittent failure on DOS** | it is the pack's only *verified* driver that is not reliable: about one boot in three returns a short read (`RNGDATA` 5 or 11 bytes, `RNGRESULT ok=0`) or never completes.  It is also now the suite's only flaky test, so it will be visible on every CI run (see `STATUS.md` round 3 for the two bugs already fixed on the way and the DEBUG run that separates the remaining two causes) | S |
 
 ### Tier 1 - highest value per effort
 
 | Device | What it buys | DOS | 9x | Notes |
 |---|---|---|---|---|
-| **virtio-net** (finish 9x) | networking on 9x with no emulated NIC | done | **M** | NDIS 4 miniport (`.VXD`); the DDK's `ndis.h` + `SRC_NET` samples are unpacked.  DOS side is done and is also the natural base for a TCP/IP stack test. |
-| **virtio-serial / virtio-console** | a host↔guest pipe with no network at all: logs, `cat > /dev/vport0p0` file drop, a second console | **S** | **S-M** | One or two queues, port list in config space.  On DOS a character device (`VIRTCON$`, read/write) plus a `VCOPY`-style tool; on 9x a VxD exposing the same INT 2Fh API and, later, a COM port via `COMM_DRV`. |
-| **virtio-input** | a working, *absolute* mouse (and keyboard) instead of PS/2 | **S-M** | **M** | DOS: an `INT 33h` mouse driver fed from the event queue - genuinely nicer than `CUTE Mouse` on a tablet device.  9x: a VxD mouse driver; the alternative is to keep PS/2 for 9x and only fix DOS. |
-| **virtio-gpu, 2D** | real high resolutions and a linear framebuffer on QEMU | **done** | **L** | Done on DOS 2026-12-25: `VGPU.EXE`, a VESA/VBE provider on INT 10h over a banked window and a shadow above 1 MB, checked from both sides (`tests/run_all.sh gpu` and `gpu_sync` compare the host's screenshot with the bars the guest says it drew).  Measured, and it changed what this row used to say: `RESOURCE_BLOB` is **not offered** on either machine this pack has been tested on (QEMU wants `udmabuf` or `rutabaga`), so the *transfer* path is the one that works and the one written - the blob commands are in the core and unused (`docs/virtio-gpu.md` §1, §4).  On 9x it is a DIB-engine display driver (VBEMP is the reference), designed in `docs/virtio-gpu.md` §5 and still L. |
+| **virtio-net** (finish 9x) | networking on 9x with no emulated NIC | **done** | **S** | the NDIS 4.0 miniport loads; what is left is the adapter bring-up after registration (the PCI function, the MAC from the config window, the poll timer) and a ping.  Everything needed is already in `win9x/net/vnet9x.c` and `docs/net-9x.md`; the machine has a full network stack installed |
+| **virtio-serial / virtio-console** | a host↔guest pipe with no network at all: logs, `cat > /dev/vport0p0` file drop, a second console | **S** (only rx left) | **S** (re-run) | One or two queues, port list in config space.  On DOS a character device (`VIRTCON$`, read/write) plus a `VCOPY`-style tool; on 9x a VxD exposing the same INT 2Fh API and, later, a COM port via `COMM_DRV`. |
+| **virtio-input** | a working, *absolute* mouse (and keyboard) instead of PS/2 | **done** | **S-M** | DOS: done and verified (INT 33h driver, `mouse`/`input`/`flat` in the suite).  9x: the event queue is the last mile, then feeding 9x's own pointer (a VxD mouse driver, or `VMOUSE`'s 9x twin) |
+| **virtio-gpu, 2D** | real high resolutions and a linear framebuffer on QEMU | **done** | **M-L** (device half done) | Done on DOS 2026-12-25: `VGPU.EXE`, a VESA/VBE provider on INT 10h over a banked window and a shadow above 1 MB, checked from both sides (`tests/run_all.sh gpu` and `gpu_sync` compare the host's screenshot with the bars the guest says it drew).  Measured, and it changed what this row used to say: `RESOURCE_BLOB` is **not offered** on either machine this pack has been tested on (QEMU wants `udmabuf` or `rutabaga`), so the *transfer* path is the one that works and the one written - the blob commands are in the core and unused (`docs/virtio-gpu.md` §1, §4).  On 9x the *device* half now runs on the machine (`VGPU9X.VXD`, `tests/win9x_gpu.sh vga`), so what is left is the DIB-engine DDI over the command layer that already works (VBEMP is the reference; `docs/virtio-gpu.md` §5.5). |
 
 ### Tier 2 - the "host folder as a drive" family
 
@@ -173,25 +187,40 @@ So "q35 support" concretely means:
 
 ## 4. Sequence
 
+Every phase below that is marked **done** is done for *DOS* and verified in
+the suite; the 9x half of a phase is only done when a `tests/win9x_*.sh` run
+says so.
+
 | Phase | Content | Acceptance |
 |---|---|---|
-| 1 | `VRNG.SYS`, `vrng9x.vxd`, finish the 9x miniport link, `vblk9x.mpd` | DOS: `RNG.COM` returns entropy; 9x: virtio-scsi + virtio-blk disks visible in Device Manager, `fdisk`/`format`/`scandisk` pass |
-| 2 | virtio-net on 9x (NDIS), INT 13h hook | 9x pings the gateway; DOS `FDISK` sees a virtio disk from real mode |
-| 3 | virtio-serial (both), virtio-input for DOS | `COPY CON > VIRTCON$` shows up on the host; mouse works in a DOS game |
+| 1 | `VRNG.SYS`, `vrng9x.vxd`, finish the 9x miniport link, `vblk9x.mpd` | DOS: **done** (`RNGRESULT ok=1`); the 9x half builds and installs but nothing is bound, because the machine enumerates no PCI function - so the acceptance is *still the PCI/Enum work in tier 0*, not more driver code |
+| 2 | virtio-net on 9x (NDIS), INT 13h hook | DOS INT 13h hook: **done** (`tests/run_all.sh i13` reads a sector from a hot-plugged disk).  9x: the miniport loads; *pings the gateway* is the remaining acceptance |
+| 3 | virtio-serial (both), virtio-input for DOS | **done** except the console's receive direction: `COPY CON > VIRTCON$` shows up on the host (verified with `--serial-file`), the mouse works in a DOS program (`mouse` test).  The 9x console VxD is built and not re-run |
 | 4 | ~~virtio-gpu 2D for DOS (VBE)~~ **done 2026-12-25**, q35 test matrix | 1024x768x32 in DOS on QEMU - mode `0x142` is published and `tests/run_all.sh gpu` sets a mode and checks the host's pixels; the q35 matrix is still open |
-| 5 | 9P + FAT32 synthesis, read-only | host directory appears as drive `D:` in DOS and 9x, long names included |
-| 6 | same, read-write with `.metadata` | file copy both ways, `scandisk` clean after a remount |
-| 7 | virtio-gpu 2D for 9x (DIB engine - designed, `docs/virtio-gpu.md` §5), virtio-snd for DOS | 9x desktop at 1024x768; SB-compatible sound in a DOS game |
-| R | 3D research: virgl on DOS (Glide subset), Mesa-ICD feasibility for 9x | prototype or a written "no" with evidence |
+| 5 | 9P + FAT16 synthesis, read-only | **done for DOS** (`V9PFAT.SYS`, the share is `C:` with DOS's own `DIR`) and the volume is verified on 98 too (`V9P9X.VXD`); *appears as a drive in 9x* still needs the same PCI/Enum work, or a root-enumerated node, or an IFS driver (`docs/dos-9p.md` §8) |
+| 6 | same, read-write with `.metadata` | file copy both ways, `scandisk` clean after a remount - **not started** (the synthesis is read-only and says so) |
+| 7 | virtio-gpu 2D for 9x (DIB engine - the device half is done, `docs/virtio-gpu.md` §5.5), virtio-snd for DOS | 9x desktop at 1024x768; SB-compatible sound in a DOS game |
+| R | 3D research: virgl on DOS (Glide subset), Mesa-ICD feasibility for 9x | prototype or a written "no" with evidence.  The one measurement to make first is a `virtio-gpu-gl` device in the rig (`--role gpu=gl`) on a host with a render node - this host has none (`egl: no drm render node available`, `capsets=0`) |
 
 ## 5. Infrastructure to build along the way
 
+* ~~**q35 / PCIe test matrix**~~ **started 2026-12-25**: `tests/run_all.sh`
+  takes `MACHINE=q35` and CI runs the DOS suite on both machine types.  This is
+  the evidence the whole q35 section above needs, and it is one environment
+  variable rather than a new rig.
 * **86Box conformance runs** for every driver (the virtio device family there
   is ours, so it stays a second implementation to test against - see
-  `docs/86box-virtio-bugs.md`).
+  `docs/86box-virtio-bugs.md`).  Nothing in the tree runs 86Box yet, and the
+  one open device bug there (legacy PCI IDs) is worth a run of `VPROBE` against
+  it.
 * **MS-DOS 6.22** in the matrix (the media is downloaded): our DOS drivers
   claim 3.x-7.x support; FreeDOS is the only OS actually booted so far.
 * **Win95 OSR2** and **Win ME** installs (Win ME needs a working product key;
   the archive.org ISO's advertised key is rejected by its own setup).
-* A **9x driver install rig**: drop the `.MPD`/`.INF` into the image, reboot
-  headless, read the result over COM1 - the same trick the DOS rig uses.
+* **A 9x runtime CI job** on a runner that has the machine image: the six
+  `tests/win9x_*.sh` tests are excluded from public CI only because each of
+  them boots the 700 MB lfs image twice under TCG.  `.forgejo/workflows/win9x-rig.yml`
+  is that job, dispatch-only, waiting for a runner with the image.
+* A **`-M q35` 9x machine**: the 98 machine boots `-M pc`; the same drivers on
+  q35 would test the claim the pack exists for (no IDE, no ISA DMA, PIRQ
+  routing unprogrammed) on the guest that has the least margin.

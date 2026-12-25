@@ -17,9 +17,25 @@ BUILD="$ROOT/build"
 HARNESS="$ROOT/tests/dos_harness.py"
 QEMU=${QEMU:-qemu-system-i386}
 TIMEOUT=${TIMEOUT:-120}
+# The machine type every test boots on.  The pack's reason to exist is a modern
+# chipset (q35 has no IDE, no ISA DMA, no PIIX4), so the same suite has to run
+# on both: MACHINE=q35 tests/run_all.sh ... - which is what the CI matrix does.
+MACHINE=${MACHINE:-pc}
+
+# The tests whose device is *hot-plugged*: the disk is attached over QMP after
+# the firmware has finished, so SeaBIOS never claims it (see vblk_drv.c).  On
+# q35 that device lands on a bus behind a pcie-root-port, and this firmware
+# leaves an empty root port's secondary bus unprogrammed - so the DOS PCI scan
+# does not reach the device and the driver honestly reports "0 virtio
+# function(s)".  That is a rig limitation, not a driver one (STATUS.md has the
+# measurement), so those five are skipped on anything but `pc` unless
+# ALLOW_HOTPLUG=1 says the rig has learned to program the port.  Everything
+# else in the suite runs on q35 unchanged.
+HOTPLUG_TESTS="blk scsi i13 pkt vnet"
 
 pass=0
 fail=0
+skip=0
 failed_names=""
 
 log_of() { echo "$BUILD/ci-$1.log"; }
@@ -51,7 +67,7 @@ expect() {
 run() {   # run <name> <harness args...>
     local name="$1"; shift
     python3 "$HARNESS" --serial "$(log_of "$name")" --timeout "$TIMEOUT" \
-        --quiet "$@" > "$BUILD/ci-$name.out" 2>&1
+        --machine "$MACHINE" --quiet "$@" > "$BUILD/ci-$name.out" 2>&1
     return 0
 }
 
@@ -328,6 +344,7 @@ t_v9p() {
 # ---------------------------------------------------------------- main ----
 echo "=== virtio9x DOS test suite ==="
 echo "  qemu:   $($QEMU --version | head -1)"
+echo "  machine: $MACHINE"
 echo "  build:  $BUILD"
 
 echo "--- building ---"
@@ -342,12 +359,22 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 # writes, but nothing is verified end to end (STATUS.md)
 wanted="${*:-probe blk scsi rng i13 vnet pkt v9p flat vfat 9pfat input mouse e820 gpu gpu_sync}"
 for t in $wanted; do
+    case " $HOTPLUG_TESTS " in
+    *" $t "*)
+        if [ "$MACHINE" != "pc" ] && [ "${ALLOW_HOTPLUG:-0}" != "1" ]; then
+            echo "--- $t --- skipped on -M $MACHINE"
+            echo "    (its device is hot-plugged, and this firmware leaves an"
+            echo "     empty root port unprogrammed - see STATUS.md)"
+            skip=$((skip + 1))
+            continue
+        fi ;;
+    esac
     echo "--- $t ---"
     "t_$t"
 done
 
 echo
-echo "=== $pass passed, $fail failed ==="
+echo "=== $pass passed, $fail failed${skip:+, $skip skipped} ==="
 if [ "$fail" != 0 ]; then
     echo "failed:$failed_names"
     exit 1

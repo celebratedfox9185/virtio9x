@@ -220,6 +220,33 @@ u32 xfer_chunk(u16 seg, u16 off, u32 want)
     return want & ~511UL;
 }
 
+/* The same limits as xfer_chunk, without the rounding to whole 512-byte
+ * sectors - for a device whose request is a *byte stream* rather than a disk.
+ *
+ * This distinction is not cosmetic: virtio-rng's natural request is 32 bytes,
+ * xfer_chunk rounds that down to 0, and rng_read() then falls back to one byte
+ * per request - 32 device round trips for one read of the entropy pool.  That
+ * is where "a read of 32 bytes returned 5" came from (each byte is its own
+ * submission, so one request timing out truncates the read), and the test for
+ * it was flaky until this existed: `RNGDATA FA8E62871A` / `read 5 of 32`.
+ * Sector-aligned callers (vblk, vscsi) keep using xfer_chunk.
+ * Returns 0 when the buffer cannot be described at all (above 1M). */
+u32 xfer_room(u16 seg, u16 off, u32 want)
+{
+    u32 room = 0x10000UL - off;
+    u32 phys = phys_of(seg, off);
+
+    if (phys >= 0x100000UL)
+        return 0;
+    if (room > 0x100000UL - phys)
+        room = 0x100000UL - phys;
+    if (want > room)
+        want = room;
+    if (want > XFER_CHUNK_MAX)
+        want = XFER_CHUNK_MAX;
+    return want;
+}
+
 void rmcpy(rmaddr dst, rmaddr src, u32 len)
 {
     while (len) {

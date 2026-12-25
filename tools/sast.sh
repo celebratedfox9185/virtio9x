@@ -32,6 +32,15 @@ if command -v python3 > /dev/null; then
     fi
 fi
 
+# 2b. the documents still name files that exist, and every page is linked
+if python3 tools/check_docs.py --strict > /tmp/docs.txt 2>&1; then
+    note "docs check" "ok"
+else
+    cat /tmp/docs.txt
+    note "docs check" "FAILED (see above)"
+    rc=1
+fi
+
 # 3. shell scripts
 if command -v shellcheck > /dev/null; then
     if shellcheck -S warning tools/*.sh tests/*.sh 2>&1 | grep -q .; then

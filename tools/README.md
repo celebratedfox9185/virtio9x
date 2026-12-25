@@ -30,7 +30,8 @@ miniports and the VxDs).
 | Tool | What it does |
 |---|---|
 | `check_pitfalls.py` | the linter of this project's own rules - every rule came out of a real bug (an image that is not in lfs, a DOS driver over 64K, a decorated entry point, ...) |
-| `sast.sh` | the SAST pass CI runs: the pitfall linter, cppcheck, shellcheck, a secret scan |
+| `check_docs.py` | the documents name files constantly (`dos/common/vfat.c`, `docs/dos-9p.md` §8), so a page can describe a tree that no longer exists: this checks that every `docs/`/`dos/`/`win9x/`/`tests/`/`tools/` path a page names is there, and that no page in `docs/` has fallen out of the README's Docs table.  `--strict` makes it a gate |
+| `sast.sh` | the SAST pass CI runs: the pitfall linter, the documentation check, cppcheck, shellcheck, a secret scan |
 | `ci_deps.sh` | fetches the toolchain and the test media into `~/tools` and `~/dl` (no root: it unpacks Debian packages with `dpkg-deb -x`) |
 | `build_dos.sh`, `build_win9x.sh` | the two builds |
 

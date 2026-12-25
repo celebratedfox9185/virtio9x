@@ -200,6 +200,21 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
         if os.path.exists(args.qmp or "/tmp/qmp.sock"):
             os.unlink(args.qmp or "/tmp/qmp.sock")
         cmd += ["-qmp", "unix:" + (args.qmp or "/tmp/qmp.sock") + ",server,nowait"]
+    # On q35 there is no `pci.0` to hot-plug into: `device_add` onto `pcie.0`
+    # is refused ("Bus 'pcie.0' does not support hotplugging"), so every
+    # hot-plugged device needs a root port - which has to exist *before* the
+    # firmware runs, because firmware is what gives a bridge its bus numbers.
+    # One port for the disks, one for the network card.
+    hp_bus = None
+    if (args.machine.startswith("q35")
+            and any([args.hotplug_blk, args.hotplug_scsi, args.hotplug_net])):
+        cmd += ["-device", "pcie-root-port,id=hp_disk,bus=pcie.0,"
+                        "chassis=1,slot=1"]
+        cmd += ["-device", "pcie-root-port,id=hp_net,bus=pcie.0,"
+                        "chassis=1,slot=2"]
+        hp_bus = "hp_disk"
+    args.hp_bus = hp_bus
+    args.hp_net_bus = "hp_net" if hp_bus else None
     if args.hotplug_blk:
         # the disk is attached after the firmware has finished enumerating
         # PCI, so the BIOS never sees it (see the note in vblk_drv.c)
@@ -557,6 +572,12 @@ def monitor_cmd(sockpath, command):
 
 
 def qmp_cmd(sockpath, command):
+    """One QMP command; returns the reply line, error or not.
+
+    QMP answers a *rejected* command with `{"error": ...}` and does not raise,
+    so every caller has to look at what came back - the hotplug callers do it
+    in hotplugged() below.
+    """
     import socket as _s
 
     s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
@@ -570,6 +591,24 @@ def qmp_cmd(sockpath, command):
     r = f.readline()
     s.close()
     return r
+
+
+def hotplugged(what, reply):
+    """Say whether a `device_add` really added anything.
+
+    This is not pedantry: on q35 `device_add` onto `pcie.0` is refused with
+    `Bus 'pcie.0' does not support hotplugging`, QMP returned that as an error
+    object, and the harness printed "hotplugged virtio-blk" anyway - so the
+    guest's "0 virtio function(s)" looked like a driver bug while the disk had
+    never been attached.  A hotplug that did not happen is a *rig* failure and
+    the log has to say so in those words.
+    """
+    text = reply.decode(errors="replace") if isinstance(reply, bytes) else str(reply)
+    if '"error"' in text:
+        print("[harness] HOTPLUG FAILED for %s: %s" % (what, text.strip()))
+        return False
+    print("[harness] hotplugged %s" % what)
+    return True
 
 
 def capture_screen(sockpath, out):
@@ -659,6 +698,10 @@ def main():
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
     args.extra = [x for e in args.extra for x in e.split()]
+    # set by qemu_cmd(): the bus a hot-plugged device goes on (q35 needs a root
+    # port, and one that existed before the firmware ran)
+    args.hp_bus = None
+    args.hp_net_bus = None
 
     files = []
     for spec in args.file:
@@ -721,16 +764,19 @@ def main():
     if args.hotplug_net:
         time.sleep(args.hotplug_delay)
         try:
-            qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"virtio-net-pci","netdev":"n0","id":"hn0"}}')
-            print(f"[harness] hotplugged virtio-net after {args.hotplug_delay}s")
+            out = qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"virtio-net-pci","netdev":"n0","id":"hn0","bus":"%s"}}'
+                    % (args.hp_net_bus or "pci.0"))
+            hotplugged("virtio-net", out)
         except Exception as e:
             print("[harness] net hotplug failed:", e)
     if args.hotplug_scsi:
         time.sleep(args.hotplug_delay)
         try:
-            qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"virtio-scsi-pci","id":"hps"}}')
+            out = qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"virtio-scsi-pci","id":"hps","bus":"%s"}}'
+                    % (args.hp_bus or "pci.0"))
+            hotplugged("virtio-scsi", out)
             time.sleep(0.3)
             qmp_cmd(args.qmp or "/tmp/qmp.sock",
                     '{"execute":"device_add","arguments":{"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0","channel":0,"scsi-id":0,"lun":0,"id":"hpsd"}}')
@@ -740,9 +786,10 @@ def main():
     if args.hotplug_blk:
         time.sleep(args.hotplug_delay)
         try:
-            qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"virtio-blk-pci","drive":"hp0","id":"hp0"}}')
-            print(f"[harness] hotplugged virtio-blk after {args.hotplug_delay}s")
+            out = qmp_cmd(args.qmp or "/tmp/qmp.sock",
+                    '{"execute":"device_add","arguments":{"driver":"virtio-blk-pci","drive":"hp0","id":"hp0","bus":"%s"}}'
+                    % (args.hp_bus or "pci.0"))
+            hotplugged("virtio-blk", out)
         except Exception as e:
             print("[harness] hotplug failed:", e)
 

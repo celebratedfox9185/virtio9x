@@ -1,0 +1,143 @@
+# .forgejo/workflows/win9x-rig.yml
+#
+# The Windows 9x *runtime* tests - one at a time, on a machine that has the
+# installed 98 SE image.
+#
+# Why this is not part of ci.yml: every test here boots the installed Windows
+# 98 SE machine twice (once to import the registry key, once to load the
+# driver), and that machine is a 700 MB raw disk the repository keeps as a
+# git-lfs file (`images/win98se-base.img.xz`).  A public CI container cannot
+# have it - the clone would be three quarters of a gigabyte and each boot is
+# minutes under TCG - so the build-and-shape check stays in `ci.yml` and the
+# *behaviour* check lives here, on a runner that already holds the image.
+#
+# It is dispatch-only on purpose: these tests take the machine image for
+# themselves (there is one, and QEMU takes a write lock on it), so two of them
+# must never start together - `concurrency` below is the lock, and
+# `tests/win9x_run.sh` is the wrapper that clears a leftover VM.
+#
+# Runner requirements (labels `self-hosted` and `win9x`):
+#
+#   qemu-system-i386 (QEMU 8 or newer), python3, mtools, xorriso, 7z, git-lfs
+#   ~/tools/ow            OpenWatcom v2 (tools/ci_deps.sh makes it)
+#     -M pc, TCG is enough; no display and no KVM are needed
+#   ~/ddk/win98ddk        the closed 98 DDK, for the two miniports (optional:
+#                         without it the storage tests only build against the
+#                         CI stubs, and those two inputs are skipped)
+#   ~/dl/win98se.iso      the 98 SE ISO, only for `--restore-base` of a new
+#                         image from scratch - not needed once the lfs image
+#                         is checked out
+#
+# What a run proves is what `STATUS.md` means by "verified on the machine":
+# the driver's own lines on COM1, plus - for the display - the host's
+# screendump compared with the colour bars the guest says it drew
+# (tests/gpu_pixels.py, the same checker the DOS test uses).
+
+name: win9x-rig
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "which 9x test to run"
+        type: choice
+        default: gpu
+        options:
+          - gpu
+          - 9p
+          - input
+          - console
+          - net
+          - miniport
+      arg:
+        description: "the test's own argument (gpu: vga|pci|gl-vga|gl-pci, 9p: 1|modern, input: mouse|tablet|keyboard)"
+        type: string
+        default: ""
+
+concurrency:
+  # one 9x machine, and QEMU write-locks the image: never two of these at once
+  group: win9x-rig
+  cancel-in-progress: false
+
+jobs:
+  runtime:
+    runs-on: [self-hosted, win9x]
+    timeout-minutes: 60
+    env:
+      WATCOM: $HOME/tools/ow
+      FD_BOOT: $HOME/dl/fd/144m/x86BOOT.img
+      MTOOLS_DIR: $HOME/tools/sysroot/usr/bin
+      DDKROOT: $HOME/ddk/win98ddk
+    steps:
+      - name: checkout (with the 98 SE image from lfs)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: the machine image has to be there
+        run: |
+          ls -la images/win98se-base.img.xz
+          head -c 40 images/win98se-base.img.xz | grep -q "git-lfs" && {
+            echo "! the image is still an lfs pointer - checkout with lfs: true"; exit 1; }
+          qemu-system-i386 --version | head -1
+          (mtools --version || true) | head -1
+          ls "$WATCOM/binl/wcc386" "$WATCOM/binl/wlink"
+
+      - name: no leftover VM
+        run: |
+          # a hard-killed 98 leaves QEMU holding the write lock on the image, and
+          # the deploy tool then reports a start that never happened
+          pgrep -af 'qemu-system-i38[6]' || true
+          rm -f build/win9x.pid
+
+      - name: build what the test needs
+        run: |
+          case "${{ inputs.test }}" in
+            gpu)      target=gpu ;;
+            9p)       target=9p ;;
+            input)    target=input ;;
+            console)  target=serial ;;
+            net)      target=net ;;
+            miniport) target=scsi ;;
+          esac
+          bash tools/build_win9x.sh "$target"
+          ls -la build/*.vxd build/*.mpd build/*.sys 2>/dev/null || true
+
+      - name: run the test
+        run: |
+          set +e
+          case "${{ inputs.test }}" in
+            gpu)      tests/win9x_run.sh gpu "${ARG:-vga}" ;;
+            9p)       tests/win9x_run.sh 9p  "${ARG:-1}" ;;
+            input)    bash tests/win9x_input.sh   "${ARG:-mouse}" ;;
+            console)  bash tests/win9x_console.sh ;;
+            net)      bash tests/win9x_net.sh ;;
+            miniport) bash tests/win9x_miniport.sh ;;
+            *) echo "unknown test: ${{ inputs.test }}"; exit 2 ;;
+          esac
+          rc=$?
+          echo "test exit code: $rc"
+          exit $rc
+        env:
+          ARG: ${{ inputs.arg }}
+
+      - name: what the guest said
+        if: always()
+        run: |
+          for f in build/win9x-serial.log build/9p9x-*.log build/vcon-*.log; do
+            [ -f "$f" ] || continue
+            echo "=== $f"
+            tr -d '\r' < "$f" | tail -60
+          done
+
+      - name: upload the logs and the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win9x-${{ inputs.test }}
+          path: |
+            build/win9x-serial.log
+            build/9p9x-*.log
+            build/vcon-*.log
+            build/*.png
+          if-no-files-found: ignore

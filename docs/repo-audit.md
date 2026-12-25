@@ -1,8 +1,62 @@
-# Repo audit - 2026-12-23
+# Repo audit - 2026-12-23, re-run 2026-12-25
 
 A pass over `~/win98/virtio9x` to answer "is what is in here what it says it
 is?", before adding to it.  Everything below was checked on the machine, with
-the command that checks it.
+the command that checks it.  The 2026-12-25 pass is at the top; the original
+2026-12-23 pass is kept below it unchanged, because the way things broke the
+first time is part of the record.
+
+## 2026-12-25: the tree as it stands
+
+| Check | Result |
+|---|---|
+| `git log --oneline \| wc -l` | **70 commits**, `2456445 docs: the two 9x results, and the one thing in the gpu run that is still open` at the top |
+| `git status` | clean; **in sync with `upstream/master`** (`git fetch` then `git status -sb` - no ahead/behind) |
+| `git remote -v` | `upstream the private upstream repository` |
+| commit identity | `Celebratedfox9185 <celebratedfox9185@users.noreply.github.com>` on the last commit, and no per-command override anywhere in the scripts |
+| `python3 tools/check_pitfalls.py` | `0 error(s), 0 warning(s)` |
+| `bash tools/build_dos.sh all` | VBLK `64471` (1065 headroom), VSCSI `64317` (1219), VRNG `52247` (13289), VSERIAL `53851` (11685) - every image under the 64K DOS ceiling, and VBLK/VSCSI are as tight as they have ever been |
+| `tests/run_all.sh` | **18 passed, 0 failed** (16 tests, two of which add the host-screenshot check) on `-M pc`, 2026-12-25 01:52 |
+| `MACHINE=q35 tests/run_all.sh` | the same suite on **q35** - the machine type the pack exists for (`STATUS.md` has the run) |
+| `tests/win9x_check.sh` | `win9x_check: ok` - `vscsi9x.mpd` and `vblk9x.mpd` link against the real 98 DDK, the five DDK-free VxDs build with their DDB checked, and the generated import library still reproduces `scsiport.lib`'s imports |
+| `tests/win9x_input.sh mouse` | **PARTIAL** - the VxD brings the modern transport up (`result ok=1`) and no events arrive; *and* `SYS_DEVICE_INIT` runs twice in one boot (new, see `STATUS.md`) |
+| `tests/win9x_console.sh` | see `STATUS.md` for the last run; the loader is no longer the question for any VxD |
+| `python3 tools/check_docs.py` | every `doc/`, `dos/`, `win9x/`, `tests/`, `tools/` path named in the markdown exists, and every page in `docs/` is linked from the README's Docs table (the checker is new in this pass) |
+
+What that means in one paragraph: the DOS half of the pack is finished and
+tested on two chipsets; the 9x half has a working VxD foundation, three devices
+that run on the machine (display, host directory, input bring-up) and one that
+loads (net); and **every remaining 9x blocker is in Windows' own device layer**
+- a 98 SE install that enumerates no PCI function, and a driver that is being
+initialised twice - rather than in the virtio code, which is now the same code
+on both guests in four places (`v9p/vfs/vfat`, `vgpu_wire.h`, the transport,
+the logger).
+
+### Things this pass fixed or found in the tree itself
+
+* **`tests/run_all.sh` had no way to run on q35** - the harness has had
+  `--machine` all along, the suite never passed it.  It does now (`MACHINE=`),
+  which is what turns "the q35 story" in `docs/ROADMAP.md` from prose into a
+  test.
+* **`tools/check_docs.py`** (new): the docs name files constantly, so a
+  missing one is a broken claim; it also reports a page in `docs/` that the
+  README does not link, which is how a page stops being read.
+* **`docs/ROADMAP.md` was a revision behind** (status date 2026-12-22, tier 0
+  still listing the INT 13h hook and the rng driver as open, the 9x rows still
+  saying "not linked yet").  Rewritten against the tree, with the old reasoning
+  kept where it still explains *why*.
+* **`docs/win9x-vxd-load.md` and `docs/win9x-plan.md` kept a stale "the loader
+  still refuses every file" paragraph** under their resolved/explanatory
+  sections.  Both now say what the measurement actually established.
+* **`STATUS.md`'s own "Not done yet" list** (in the 9x section) still listed
+  `vblk9x.mpd`, `vrng9x.vxd` and the NDIS miniport as unwritten, two rounds
+  after all three were built.
+* eight stray `*.err` files sit in the repository root (`v9p.err`, `vq.err`,
+  `vdir.err`, ...): Watcom warning logs from manual compiles during debugging.
+  They are gitignored (`*.err`), so they never reach a commit, but they are not
+  where a build puts anything - `tools/build_dos.sh` writes no `.err` at all -
+  and a reader may take them for build output.  Safe to delete; not deleted
+  here because they are evidence of the last manual build.
 
 ## Git and the remote
 

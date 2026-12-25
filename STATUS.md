@@ -1,11 +1,188 @@
 # virtio9x - status
 
-Guest drivers for VirtIO devices (blk / scsi / rng) for FreeDOS, MS-DOS and
-Windows 95/98/Me.  Everything below lives in `~/win98/virtio9x`.
+Guest drivers for VirtIO devices (blk, scsi, rng, net, serial, input, gpu, 9p)
+for FreeDOS, MS-DOS and Windows 95/98/Me.  Everything below lives in
+`~/win98/virtio9x`.
 
 This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
+
+## 2026-12-25 (round 3): an audit - two chipsets for DOS, two 9x re-runs, and a rig bug that hid behind a silent success
+
+A round of *checking* rather than building: the tree re-measured against its
+own documentation, and the two 9x tests the previous round left as "worth
+re-running" actually re-run.  Three things came out of it, one of them a real
+finding about the 9x drivers.
+
+### DOS: the suite on pc, and now on q35
+
+    tests/run_all.sh                      -> === 18 passed, 0 failed ===
+    MACHINE=q35 tests/run_all.sh          -> === 13 passed, 0 failed, 5 skipped ===
+
+The second line is new: the whole point of the pack is a *modern* chipset
+(q35 has no IDE, no ISA DMA, no PIIX4, PIRQ routing often unprogrammed), and
+until today the suite had only ever run on `-M pc`.  The harness has had
+`--machine` all along; `tests/run_all.sh` simply never passed it.  It does now
+(`MACHINE=`, with `--machine` underneath), and CI runs both.
+
+What q35 says, per test: `probe` (`RESULT blk=1 scsi=1 rng=1` over a *legacy*
+virtio-blk and virtio-scsi and a legacy rng - so the classic 0.9.5 transport,
+BAR assignment included, works on ICH9), `rng`, `v9p`, `flat`, `vfat`, `9pfat`
+(the host directory as a drive letter), `input`, `mouse`, `e820`, `gpu` and
+`gpu_sync` (both with the host-screenshot check) - all **PASS** on q35,
+byte for byte identical to the pc run.  That is the q35 claim the roadmap has
+been making since 2026-12-22, now with a test behind it.
+
+The five that are **skipped** are exactly the ones whose device is
+*hot-plugged*: `blk`, `scsi`, `i13`, `pkt`, `vnet`.  They fail on q35 for a rig
+reason, not a driver one:
+
+* a virtio disk must not be attached when the machine starts (SeaBIOS claims
+  every virtio-blk it finds, and our driver's reset then kills the BIOS's
+  queue - `STATUS.md`'s open issue 2), so those tests attach the device over
+  QMP after the firmware is done;
+* on q35 there is no `pci.0`, and `device_add` onto `pcie.0` is **refused**:
+  `Bus 'pcie.0' does not support hotplugging`.  The device has to go behind a
+  `pcie-root-port`, which must exist *before* the firmware runs (firmware is
+  what gives a bridge its bus numbers) - and even then the device lands on
+  bus 1 behind a port whose secondary bus this firmware leaves unprogrammed
+  when nothing was behind it at boot, so the DOS PCI scan does not reach it
+  and the driver honestly reports `0 virtio function(s)`;
+
+* and the reason that looked like a driver bug for an hour: **QMP rejects a
+  `device_add` with an `{"error": ...}` object and does not raise**, and the
+  harness printed `hotplugged virtio-blk` regardless.  So the guest said "no
+  device" while no device had ever been added.  This is the same class of bug
+  the deploy rig already fixed once ("QEMU's `Failed to get write lock` used to
+  be reported as success"), and it is fixed the same way: `hotplugged()` reads
+  the reply and prints `HOTPLUG FAILED for <device>: <the reason>`.
+
+Both halves are in the tree now: `tests/dos_harness.py` creates the two root
+ports on q35 and checks every `device_add` reply, and `tests/run_all.sh` skips
+the five hot-plug tests on any machine but `pc` (`ALLOW_HOTPLUG=1` overrides,
+for when the rig learns to program the port).  The state of that work is one
+sentence: **the device is there, the guest cannot reach it yet.**
+
+### The flaky test the audit found: virtio-rng on DOS
+
+The `18 passed` above was partly luck.  `tests/run_all.sh rng` was run ten
+times on its own and **failed about one time in three**, in two shapes:
+
+    RNGDATA FA8E62871A
+    RNGTEST: read 5 of 32 bytes
+    RNGRESULT ok=0
+
+and a run where the guest stops right after `RNGTEST: open ok, handle 5` and
+never reports at all (the read never completes).  Bytes returned so far: 5, 11,
+32.  So `VRNG.SYS` is *not* reliable, and it had been marked done since
+2026-12-22 because the suite only ever ran it once per round - which is exactly
+the kind of thing a test that is run once cannot say.
+
+Two real defects came out of chasing it, both now fixed in `dos/common/vrng.c`
+(and both worth having regardless of the flake):
+
+* **every 32-byte entropy read was 32 one-byte device requests.**  `rng_read()`
+  asked `xfer_chunk()` for its piece size, and `xfer_chunk()` rounds down to
+  whole 512-byte sectors - so a 32-byte request became 0, and the caller's
+  "cannot describe it" fallback turned it into one byte per request.  That is
+  the "one virtio round trip per byte" note this file used to carry as if it
+  were a property of the device.  `xfer_room()` (new, `dos/common/util.c`) has
+  the same 64K/1M/cap limits without the sector rounding, and the disk callers
+  keep `xfer_chunk()`.
+* **a 64K segment wrap moved the offset but not the segment.**  `seg:0xFFFB` is
+  followed by `(seg + 0x1000):0x0000`, not by `seg:0x0000`; a static array
+  whose link put it across that line was therefore half-described by a physical
+  address that is not where its bytes are.  `rng_read()` now moves the segment
+  with the offset.
+
+Neither fixed the flake, which narrows it down usefully: the remaining suspect
+is the *device round trip* itself (`vq_submit()` returns -2 on
+`IO_TIMEOUT_MS`), and one `DEBUG` run of `vrng.sys` decides between "the device
+never completed the request" (the driver will print
+`virtio: request timeout on queue 0`) and "the completion was read from the
+wrong place".  Until then the honest row for virtio-rng on DOS is *works, not
+reliably* - see the open list at the end of this section.
+
+### 9x: the two re-runs, and the double init
+
+`tests/win9x_input.sh mouse` and `tests/win9x_console.sh`, the two tests round 2
+left un-re-run, both came back **PARTIAL** - and both for the same reason,
+which is new:
+
+    VINPUT9X: SYS_DEVICE_INIT
+    VINPUT9X: at 00:04.00 io 0000 arena 00FC0000
+    ...
+    VINPUT9X: event buffer posted, polling every 2 cs, time-out handle C146FBD0
+    VINPUT9X: result ok=1
+    VINPUT9X: SYS_DEVICE_INIT              <- the driver starts a *second* time
+    VINPUT9X: at 00:04.00 io 0000 arena 00FA0000
+    ...
+    === PARTIAL: the device came up, no events arrived ===
+
+    VSCON9X: physical address 00FA0000, page table entry 00FA0207 (the page table agrees)
+    VSCON9X: queues ready, rx buffer at 00FB0220 / greeting sent / result ok=1
+    VSCON9X: SYS_DEVICE_INIT              <- again
+    VSCON9X: arena lin CB5C7000 phys 00F80000 / greeting sent / result ok=1
+    === PARTIAL: the VxD ran, the PING round trip did not answer ===
+
+So the `_PageAllocate` bug of round 2 is really gone (the physical address is
+verified against the page table, and the GPU and 9P drivers prove the same
+mechanism on the same machine), the transport comes up, the queues are built -
+and then a **second instance of the same VxD initialises, resets the device and
+posts its own buffers**, so the instance that owns the poll time-out is reading
+a queue the device no longer writes to.  That is one explanation for both
+"no events arrived" and "PING never answered", and it is the rig's doing, not
+the driver's: `tests/win9x_deploy.py --vxd-deploy` registers the filename in
+the hive (`Services\VxD\<name>` = `StaticVxD`) *and* in `SYSTEM.INI`'s
+`[386Enh]` `device=` line, deliberately ("belt and braces", written when the
+loader was still refusing everything).  With two registration paths both live,
+9x loads the driver twice.
+
+The next run is therefore one boot with one registration; if the events arrive,
+the belt-and-braces has to go from `--vxd-deploy` (or the driver has to refuse
+a second `SYS_DEVICE_INIT`, which is worth having anyway - a static VxD can be
+asked to init twice by a careless install).
+
+### What was fixed in the tree this round
+
+* `tests/run_all.sh`: `MACHINE=` (the q35 matrix), the skip list above, and the
+  summary line says how many were skipped.
+* `tests/dos_harness.py`: `pcie-root-port` for hot-plug on q35, `bus=` on every
+  `device_add` (it defaulted before), and `hotplugged()` so a refused hot-plug
+  cannot be mistaken for a driver failure.
+* `tools/check_docs.py` (new): the docs name files constantly, so it checks
+  that every `docs/`/`dos/`/`win9x/`/`tests/`/`tools/` path a page names exists,
+  and that no page in `docs/` has fallen out of the README's Docs table;
+  `tools/sast.sh` runs it in CI.
+* `.forgejo/workflows/ci.yml`: the DOS suite on a `pc`/`q35` matrix.
+* `.forgejo/workflows/win9x-rig.yml` (new): the six 9x runtime tests as a
+  dispatch-only job on a self-hosted runner that has the machine image - the
+  reason they were out of CI was the 700 MB lfs image and two TCG boots per
+  test, which is a property of the runner, not of the tests.
+* docs: `docs/ROADMAP.md` (a revision behind: tier 0 listed the INT 13h hook
+  and the rng driver as open), `docs/repo-audit.md` (a fresh audit pass),
+  `docs/win9x-plan.md` and `docs/win9x-vxd-load.md` (both still said the loader
+  "still refuses every file"), the README's layout/CI sections, and the
+  RUNBOOK's q35 note.
+
+### Open, in the order they are worth doing
+
+1. **virtio-rng's intermittent request failure on DOS** - the one *verified*
+   driver that is not reliable (about one run in three), and it is the pack's
+   only flaky test; the DEBUG run described above is the next 20 minutes of
+   work, and CI on a `pc`/`q35` matrix will report it every time until it is
+   fixed;
+2. **the 9x double `SYS_DEVICE_INIT`** - one boot with one registration decides
+   input *and* console; the driver should also refuse a second init;
+3. **q35 hot-plug** - either the DOS PCI scan learns to program a bridge's
+   secondary bus (the pack's philosophy is exactly "the firmware didn't, so we
+   do"), or the harness pre-programs the root port; until then five tests are
+   skipped there;
+4. **98's PCI enumeration** (`HKLM\Enum` has no PCI branch) - still the wall
+   under the storage miniports and the 9x drive letter;
+5. **virtio-net's adapter bring-up** after `NdisMRegisterMiniport`;
+6. the GPU's re-present from the VMM time-out (`docs/virtio-gpu.md` §5.4).
 
 ## 2026-12-25 (round 2): virtio-gpu and virtio-9p on Windows 98, and the two bugs in the layer both sit on
 
@@ -460,7 +637,8 @@ its eleven bytes).
 ### Test suite and rig
 
 `tests/run_all.sh` now has **thirteen** tests (`probe blk scsi rng i13 vnet pkt
-v9p flat vfat 9pfat input mouse`): the new ones are
+v9p flat vfat 9pfat input mouse`) - sixteen since 2026-12-25, which added
+`e820`, `gpu` and `gpu_sync`: the new ones *of this round* are
 `vfat` (the synthesis, read back sector by sector), `9pfat` (the volume DOS
 mounts, as drive C:), `input` (the device with the host injecting events) and
 `mouse` (the INT 33h driver with a program using the API).  The harness gained `--role input=mouse|tablet|keyboard`, `--role
@@ -752,9 +930,12 @@ it is deliberately not in the suite's default list, so CI stays green.
   installed from the INF; the next step is one install through Device Manager
   with `win9x/scsi/vscsi9x.inf` plus a diff of `SYSTEM.DAT` before and after,
   which says exactly which keys to add (see `docs/win9x-plan.md`).
-* Not done yet: `vblk9x.mpd`, `vrng9x.vxd` (the entropy device needs no imports
-  at all, so it stays an LE VxD built with wlink), and the 9x NDIS miniport for
-  virtio-net.
+* **All three of the things this bullet used to list as "not done yet" are
+  built** (this line was two rounds stale): `vblk9x.mpd` and `vscsi9x.mpd` link
+  as PE32 miniports, `vrng9x.vxd` is an LE VxD with no imports, and the 9x
+  NDIS miniport for virtio-net not only builds but *loads* on the machine
+  (`tests/win9x_net.sh`).  What is not done on 9x is the *binding*: see the
+  PCI-enumeration note above and the round-3 section at the top of this file.
 * Test rig: `tests/win9x_install.py` (host-partitioned 700 MB image + an
   unattended `MSBATCH.INF`, driven over QMP).  Win98 SE install works; the
   Windows ME ISO on archive.org advertises a product key that its own setup

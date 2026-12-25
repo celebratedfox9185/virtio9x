@@ -287,8 +287,11 @@ virtio code, no globals, 4.6 KB - and after `vxdpost --fix` its LE has the same
 shape as an in-box file (two objects, `0x2045`/`0x2063`, SDK 0x040A, DDB in
 object 2).  It is rejected with the same message.
 
-So the subject is **wlink's VxD output as such**, not this pack's drivers, and
-the next steps are in that order:
+So the subject *looked like* **wlink's VxD output as such**, not this pack's
+drivers (it was not: the byte the loader reads is in the DDB, which is what a
+DDB written by a different tool would have got right by accident - the
+elimination list below is what narrowed it to a field, so it is kept), and the
+next steps were, in that order:
 
 1. **Find the predicate.**  The message lives in `VMM32.VXD` at file offset
    0xDD58; VMM32 is a 9x bundle rather than a plain LE, so the next move is to
@@ -306,9 +309,13 @@ the next steps are in that order:
    not in this tree because they are not redistributable, but the DDK is on the
    machine that built the test image).
 
-Until one of those lands, `build/*.vxd` are "MS-shaped but unproven": the shape
-checks pass, the loader still refuses them, and no result in `STATUS.md` should
-claim a 9x VxD has run.
+Until one of those landed, `build/*.vxd` were "MS-shaped but unproven".  **That
+is history now**: the predicate was the `DDB_Prev` value (see "The answer"
+above), `tools/vxdpost.py` writes it, `build/minivxd2.vxd` loads, and three of
+this pack's VxDs have since run on the machine - `vinput9x` (bring-up),
+`vgpu9x` (colour bars on scanout 0) and `v9p9x` (the host directory).  Nothing
+in this section should be read as the current state of the tree; the *load
+question* is answered, and what is left for each driver is in `STATUS.md`.
 
 ## Rigs and tools that came out of this round
 
