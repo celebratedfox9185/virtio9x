@@ -1,0 +1,97 @@
+; OEMSETUP.INF - the virtio storage miniports as a 9x *setup* driver disk.
+;
+; Windows 98 wants a protected-mode driver for the controller its system disk
+; hangs off before it finishes installing.  If it has none it keeps that disk in
+; MS-DOS compatibility mode (INT 13h - which is how SeaBIOS booted the disk in
+; the first place) and the first PnP pass has a controller that nothing can
+; claim, which is where an install onto a virtio-scsi or virtio-blk disk comes
+; apart (STATUS.md, round 8b).
+;
+; Why this file exists next to VSCSI9X.INF and VBLK9X.INF: 98's *setup* looks
+; for exactly one name on a driver disk - OEMSETUP.INF - and reads that.  The
+; per-driver INFs are the Windows side (Add New Hardware, Device Manager, the
+; "select the driver from a list" path once 98 is up).  Both routes write the
+; same two registry values, so a device installed either way ends up identical:
+;
+;     DevLoader  = *IOS           the node is driven by IOS
+;     PortDriver = VSCSI9X.MPD    ... and this is the file IOS loads for it
+;
+; The shape is the one Microsoft shipped on the 98 SE CD: compaq/oemsetup.inf is
+; a setup-time SCSI disk, and advansys/asc3550.inf, qlogic/ql400/qlogic.inf and
+; tekram/trm390.inf are the Device Manager form of the same thing.  Two details
+; in it are 9x-specific and both are easy to get wrong:
+;
+;   * Class=SCSIAdapter.  That is the class key 9x has - the DDK's own
+;     REGSTR_KEY_SCSI_CLASS (INC_WIN98_REGSTR.H) - and it is what every storage
+;     INF on the 98 SE CD declares.  "SCSI" is the NT name; an INF offering it
+;     installs into a class nothing reads, or nothing resolves.
+;
+;   * signature="$Windows 95$", not "$CHICAGO$".  That is the form 9x's setup
+;     reads off a driver disk; the per-driver INFs keep $CHICAGO$.
+;
+; Both hardware ids below are the *legacy* (transitional) virtio functions.
+; 1af4:1048 and 1af4:1042 are modern-only: their BARs carry capability
+; structures instead of the 0.9.5 register window these drivers drive, so they
+; are deliberately not claimed.  QEMU presents the transitional functions when
+; the device is not forced modern-only (`disable-legacy=off`).
+
+[Version]
+Signature="$Windows 95$"
+Class=SCSIAdapter
+Provider=%Virtio9x%
+
+[Manufacturer]
+%Virtio9x%=Virtio9x.Devices
+
+[Virtio9x.Devices]
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00081AF4
+%VSCSI.Desc%=VSCSI9X.Install, PCI\VEN_1AF4&DEV_1004&SUBSYS_00000000
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_00021AF4
+%VBLK.Desc%=VBLK9X.Install, PCI\VEN_1AF4&DEV_1001&SUBSYS_10021AF4
+
+[VSCSI9X.Install]
+CopyFiles=VSCSI9X.Files
+AddReg=IOS.Reg, VSCSI9X.Reg
+
+[VBLK9X.Install]
+CopyFiles=VBLK9X.Files
+AddReg=IOS.Reg, VBLK9X.Reg
+
+; the two values IOS reads: who loads the node, and what it loads
+[IOS.Reg]
+HKR,,DevLoader,,*IOS
+HKR,,DontLoadIfConflict,,"Y"
+
+[VSCSI9X.Reg]
+HKR,,PortDriver,,VSCSI9X.MPD
+HKR,,DriverDesc,,"virtio-scsi miniport (virtio9x)"
+HKR,,Mfg,,"virtio9x"
+
+[VBLK9X.Reg]
+HKR,,PortDriver,,VBLK9X.MPD
+HKR,,DriverDesc,,"virtio-blk miniport (virtio9x)"
+HKR,,Mfg,,"virtio9x"
+
+[VSCSI9X.Files]
+VSCSI9X.MPD
+
+[VBLK9X.Files]
+VBLK9X.MPD
+
+[DestinationDirs]
+DefaultDestDir = 12                     ; the IOS drivers directory (IOSUBSYS)
+
+[SourceDisksNames]
+1 = %DiskName%,,
+
+[SourceDisksFiles]
+VSCSI9X.MPD = 1
+VBLK9X.MPD = 1
+
+[Strings]
+Virtio9x = "virtio9x"
+DiskName = "virtio9x driver disk"
+VSCSI.Desc = "virtio-scsi controller (virtio9x)"
+VBLK.Desc = "virtio-blk controller (virtio9x)"

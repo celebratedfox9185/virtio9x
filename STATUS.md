@@ -67,16 +67,41 @@ Proxmox machine **the system disk is on the virtio-scsi controller**, which
 SeaBIOS reads for setup and 98 can never enumerate - the state this pack exists
 to remove.
 
+### The setup disk - the install route that was missing
+
+`win9x/oemsetup/oemsetup.inf` is new, and it reaches the user as
+`OEMSETUP.INF` on the floppy and the CD (and in the archives): that is the one
+name 98's *setup* reads off a driver disk, and so the only way to give setup a
+driver for the controller it is installing onto.  The shape is Compaq's
+setup-time SCSI disk on the 98 SE CD (`drivers/storage/compaq/oemsetup.inf`),
+with the difference that matters: a setup disk's `[Version]` says
+`Signature="$Windows 95$"`, where the INFs meant for Add New Hardware and
+Device Manager say `$CHICAGO$`.  Both forms write the same two values
+(`DevLoader,,*IOS` and `PortDriver,,<file>.MPD`), so a device installed either
+way ends up identical.
+
+Four checks keep it honest:
+
+* `INF-OEMSETUP-SIG` / `-CLASS` / `-IOS` / `-IDS` in `tools/check_pitfalls.py`:
+  a setup disk is a setup disk, it declares `Class=SCSIAdapter`, it names IOS
+  as the loader, and **its hardware ids have to match `VSCSI9X.INF` and
+  `VBLK9X.INF`** - seen from either side, because drift there means setup
+  offers a driver for a device that is not there;
+* `tools/check_images.py` now reads the *contents* of the media back - a
+  floppy's FAT12 root directory and the cluster chain behind a file, an ISO's
+  root directory and a file's extent, with no mtools and no ISO library - and
+  fails if the 9x media do not carry the install set, or if any storage INF
+  *inside* them does not say `Class=SCSIAdapter`.  It immediately caught the
+  release built an hour earlier missing `OEMSETUP.INF`, which is the point.
+
 ### Next
 
-* an `OEMSETUP.INF` driver disk so 98's *setup* can be given the miniport for
-  its boot controller (the model is on the 98 SE CD:
-  `drivers/storage/compaq/oemsetup.inf` - `Signature="$Windows 95$"`,
-  `Class=SCSIAdapter`, `LayoutFile`, `DevLoader,,*IOS`,
-  `PortDriver,,<file>.mpd`, `DestinationDirs=12`);
 * the isolation test on the reporting machine (`qm set 212 --ide0 none`, boot):
   it boots, the media is the trigger; it still dies, the boot-controller state
-  is.
+  is;
+* install 98 onto a virtio-scsi disk *with* this disk to hand, and see what
+  setup does with an `OEMSETUP.INF` it can actually use - the piece of the
+  pack that has never been exercised on a real setup.
 
 ## 2026-12-25 (round 8): the release gets media (a bootable floppy and CD)
 

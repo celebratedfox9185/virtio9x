@@ -28,6 +28,14 @@ the way DOS and the 9x loader do:
     early, the catalog pointer one byte late and the boot image's load block
     four times too far into the disc - so they are checked and not assumed.
 
+  * what is *inside* the media is read back as well: a floppy's FAT12 root
+    directory and the cluster chain behind a file, an ISO's root directory and a
+    file's extent.  An image that boots is not an image that installs - the
+    release that shipped `Class=SCSI` in its storage INFs (STATUS.md round 8b)
+    booted nothing and installed nothing, and looked perfect from outside.  So
+    the 9x media's INFs are read out of them and have to declare the class 9x
+    resolves, and the setup disk has to be a setup disk.
+
 Exit code 1 if any check fails.  Images that are not built are skipped, so this
 runs on a bare checkout.
 
@@ -35,6 +43,7 @@ runs on a bare checkout.
 """
 import glob
 import os
+import re
 import struct
 import sys
 
@@ -257,6 +266,125 @@ def check_iso(name, path):
                      "block %d" % (name, vol, media, boot_lba))
 
 
+# ------------------------------------------------------------- media contents --
+# A boot check says a media *boots*; it says nothing about what is on it.  The
+# files a user installs from are inside that FAT or that ISO, and the release
+# that shipped an INF with the wrong class (STATUS.md round 8b) looked perfect
+# from the outside.  So this reads the contents the way a consumer does - the
+# FAT12 root directory and the cluster chain behind a file, an ISO's root
+# directory and a file's extent - with no mtools and no ISO library.
+
+REQUIRED = {
+    "dos": ("VBLK.SYS", "VSCSI.SYS", "VRNG.SYS", "VIRTCON.SYS", "VNET.SYS",
+            "V9PFAT.SYS", "MANIFEST.TXT"),
+    "win9x": ("OEMSETUP.INF", "VSCSI9X.INF", "VBLK9X.INF", "VNET9X.INF",
+              "VSCSI9X.MPD", "VBLK9X.MPD", "VNET9X.SYS", "VGPU9X.VXD",
+              "VINPUT9X.VXD", "VSCON9X.VXD", "V9P9X.VXD", "VRNG9X.VXD",
+              "MANIFEST.TXT"),
+}
+# the 9x INFs are read *out of the media* and their class is checked there:
+# that is the thing that was wrong in the shipped release
+CLASS_CHECK = ("OEMSETUP.INF", "VSCSI9X.INF", "VBLK9X.INF")
+
+
+def fat12_root(d):
+    """The root directory of a FAT12 volume: 8.3 name -> (cluster, size)."""
+    bps = struct.unpack("<H", d[11:13])[0]
+    reserved = struct.unpack("<H", d[14:16])[0]
+    nfats = d[16]
+    root_entries = struct.unpack("<H", d[17:19])[0]
+    fatsz = struct.unpack("<H", d[22:24])[0]
+    spc = d[13] or 1
+    root_lba = reserved + nfats * fatsz
+    root_secs = (root_entries * 32 + bps - 1) // bps
+    out = {}
+    for i in range(root_entries):
+        e = d[(root_lba + i * 32 // bps) * bps + (i * 32) % bps:]
+        if len(e) < 32 or e[0] == 0:
+            break
+        if e[0] == 0xE5 or e[11] & 0x0F == 0x0F or e[11] & 0x10:
+            continue
+        stem = e[0:8].decode("latin1").rstrip(" ")
+        ext = e[8:11].decode("latin1").rstrip(" ")
+        out[(stem + ("." + ext if ext else "")).upper()] = (
+            struct.unpack("<H", e[26:28])[0], struct.unpack("<I", e[28:32])[0])
+    return out, (reserved, bps, spc, root_lba + root_secs)
+
+
+def fat12_read(d, entry, layout):
+    """A file out of a FAT12 volume, following the cluster chain."""
+    reserved, bps, spc, data_lba = layout
+    cluster, size = entry
+    fat = d[reserved * bps:]
+    out = bytearray()
+    seen = set()
+    while 2 <= cluster < 0xFF8 and cluster not in seen and len(out) < size:
+        seen.add(cluster)
+        start = (data_lba + (cluster - 2) * spc) * bps
+        out += d[start:start + spc * bps]
+        off = cluster * 3 // 2
+        v = fat[off] | (fat[off + 1] << 8)
+        cluster = (v >> 4) if (cluster & 1) else (v & 0x0FFF)
+    return bytes(out[:size])
+
+
+def iso_root(d):
+    """The root directory of an ISO-9660 volume: name -> (extent block, size)."""
+    BLK = 2048
+    rec = d[16 * BLK + 156:16 * BLK + 190]
+    lba = struct.unpack("<I", rec[2:6])[0]
+    size = struct.unpack("<I", rec[10:14])[0]
+    out = {}
+    off = 0
+    while off < size:
+        r = d[lba * BLK + off:lba * BLK + off + 64]
+        if not r or r[0] == 0:               # padding to the next block
+            off = (off // BLK + 1) * BLK
+            continue
+        nl = r[32]
+        nm = r[33:33 + nl].decode("latin1")
+        if nl and nm not in ("\x00", "\x01") and not (r[25] & 0x02):
+            out[nm.split(";")[0].upper()] = (
+                struct.unpack("<I", r[2:6])[0], struct.unpack("<I", r[10:14])[0])
+        off += r[0]
+    return out
+
+
+def check_media_contents(name, path):
+    """What the media actually carry, and - on the 9x side - the class every
+    storage INF inside them declares."""
+    global n_checked
+
+    n_checked += 1
+    side = "win9x" if "win9x" in name else "dos"
+    d = read(path)
+    if name.endswith(".img"):
+        entries, layout = fat12_root(d)
+        # a closure per file: the chain walk needs the volume's layout
+        reader = lambda n: fat12_read(d, entries[n], layout)   # noqa: E731
+    else:
+        BLK = 2048
+        entries = iso_root(d)
+        reader = lambda n: d[entries[n][0] * BLK:][:entries[n][1]]  # noqa: E731
+    missing = [r for r in REQUIRED[side] if r.upper() not in entries]
+    if missing:
+        fail("%s: does not carry %s" % (name, ", ".join(missing)))
+    if side != "win9x":
+        return
+    for f in CLASS_CHECK:
+        if f.upper() not in entries:
+            continue
+        text = reader(f.upper()).decode("latin1")
+        m = re.search(r"(?mi)^\s*Class\s*=\s*(\S+)", text)
+        if not m or m.group(1).strip().lower() != "scsiadapter":
+            fail("%s: the %s inside it says Class=%s"
+                 % (name, f, m.group(1) if m else "?"))
+        if f.upper() == "OEMSETUP.INF" and \
+                not re.search(r'Signature\s*=\s*"\$Windows 95\$"', text, re.I):
+            fail("%s: its OEMSETUP.INF is not a setup disk "
+                 "(no $Windows 95$ signature)" % name)
+
+
 def main():
     verbose = any(a in ("-v", "--verbose") for a in sys.argv[1:])
     if not os.path.isdir(BUILD):
@@ -281,9 +409,15 @@ def main():
     # are read.
     rel = os.path.join(BUILD, "release")
     for path in sorted(glob.glob(os.path.join(rel, "*.img"))):
-        check_floppy(os.path.basename(path), path)
+        n = os.path.basename(path)
+        check_floppy(n, path)
+        if n.startswith("virtio9x-"):
+            check_media_contents(n, path)
     for path in sorted(glob.glob(os.path.join(rel, "*.iso"))):
-        check_iso(os.path.basename(path), path)
+        n = os.path.basename(path)
+        check_iso(n, path)
+        if n.startswith("virtio9x-"):
+            check_media_contents(n, path)
     # build/ also holds images from earlier experiments (the VxD probes of a
     # bring-up session, say); they are checked and their notes are what -v is
     # for.  The errors are always printed.

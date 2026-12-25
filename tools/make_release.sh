@@ -146,6 +146,10 @@ win9x_files() {
     copy_one "$ROOT/win9x/blk/vblk9x.inf"   "$d" VBLK9X.INF   0
     copy_one "$ROOT/win9x/scsi/vscsi9x.inf" "$d" VSCSI9X.INF  0
     copy_one "$ROOT/win9x/net/vnet9x.inf"   "$d" VNET9X.INF   0
+    # the setup-time driver disk: 98's setup reads exactly this name, and it
+    # is the only way in for the controller the machine boots from (see the
+    # head of win9x/oemsetup/oemsetup.inf)
+    copy_one "$ROOT/win9x/oemsetup/oemsetup.inf" "$d" OEMSETUP.INF 0
 }
 
 # The manifest names the time it was built, which would make two builds of one
@@ -270,16 +274,28 @@ instance takes the device away from the first - docs/win9x-vxd-load.md).
     V9P9X.VXD                  virtio-9p: a host directory, read through it
     VRNG9X.VXD                 virtio-rng
 
-The two storage miniports are SCSIPORT drivers (a PE32 image, not a VxD): they
-belong in \WINDOWS\SYSTEM\IOSUBSYS with their .INF installed through the Add
-New Hardware path, or the class node under
+The two storage miniports are SCSIPORT drivers (a PE32 image, not a VxD).
+They belong in \WINDOWS\SYSTEM\IOSUBSYS, and there are two ways in - both write
+the same two values:
 
-    HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Class\SCSI\<n>
-        PortDriver = VSCSI9X.MPD
+  * while 98's setup is running: give it this disk when it asks for a driver for
+    the hard disk controller.  Setup reads OEMSETUP.INF and nothing else:
+
+        OEMSETUP.INF              the setup form of both storage miniports
+
+  * from Windows: Add New Hardware / Device Manager -> Update Driver -> this
+    disk, or the class node by hand:
+
+    HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Class\SCSIAdapter\<n>
+        DevLoader  = "*IOS"
+        PortDriver = "VSCSI9X.MPD"
 
     VSCSI9X.MPD / VSCSI9X.INF  virtio-scsi as a 9x SCSI miniport
     VBLK9X.MPD  / VBLK9X.INF   virtio-blk as a 9x SCSI miniport
     VNET9X.SYS  / VNET9X.INF   virtio-net as an NDIS 4.0 miniport
+
+The class is SCSIAdapter, not SCSI: that is the key 9x resolves (the DDK's
+REGSTR_KEY_SCSI_CLASS) and what every storage INF on the 98 SE CD declares.
 EOF
             ;;
         esac

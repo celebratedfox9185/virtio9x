@@ -172,12 +172,17 @@ bundles** — a `tar.zst` and a `zip` per guest, plus a **floppy image** and an
 **ISO** per guest so the drivers can be installed on a machine that has neither
 tar nor zstd (the DOS floppy and the DOS CD boot), packed by
 `tools/make_release.sh` from the same staged tree, with a `MANIFEST.txt` and the
-documentation inside each — and uploads them; on a tag it attaches them to the
+documentation inside each, and the 9x side carries `OEMSETUP.INF` — the one
+name 98's *setup* reads off a driver disk, so setup can be given a driver for
+the disk it is installing onto — and uploads them; on a tag it attaches them
+to the
 release too (`docs/RUNBOOK.md` §7).
 `tools/check_pitfalls.py` is where every rule that came out of a real bug
 lives, each with the reason it exists; `tools/check_images.py` reads back what
 the build produced (a `.SYS` *is* a device header at offset 0, an image ends
-where its `_resident_end` label says, a `.MPD` is a PE and a `.VXD` is an LE)
+where its `_resident_end` label says, a `.MPD` is a PE and a `.VXD` is an LE,
+and the files *inside* the release media are read back too: the 9x INFs on them
+have to declare the class 9x resolves, or the release installs nothing)
 and `tools/check_tests.py` checks the suite's own wiring (a name in the
 default list with no function behind it fails *silently* - which is what
 `t_v9pfat` did).  `tools/sast.sh` runs all of it plus cppcheck over every C

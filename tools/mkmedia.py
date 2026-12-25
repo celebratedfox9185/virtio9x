@@ -177,6 +177,14 @@ files into the guest - attach the floppy in the VM, or the CD, and copy.
   VSCSI9X.MPD   virtio-scsi as a SCSI miniport      (+ VSCSI9X.INF)
   VBLK9X.MPD    virtio-blk as a SCSI miniport       (+ VBLK9X.INF)
 
+  OEMSETUP.INF   both storage miniports as a *setup* driver disk
+
+To install 98 onto a virtio-scsi or virtio-blk disk, hand this disk to 98's
+setup when it asks for a driver for the hard disk controller - setup reads
+OEMSETUP.INF from it.  From Windows, the same two drivers install through Add
+New Hardware / Device Manager with VSCSI9X.INF and VBLK9X.INF, or by the class
+node under Services\\Class\\SCSIAdapter (see MANIFEST.TXT).
+
 MANIFEST.TXT has the install lines for each, and README.MD has the status of
 every driver.  The VxDs are static drivers: copy them to \\WINDOWS\\SYSTEM and
 name them under

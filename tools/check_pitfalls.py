@@ -372,6 +372,48 @@ for rel in ("win9x/scsi/vscsi9x.inf", "win9x/blk/vblk9x.inf"):
         fail("INF-PORTDRIVER", rel, 0,
              "no `PortDriver,,<file>.MPD` value")
 
+# --- rule 20: the setup disk and the driver INFs agree ------------------
+# OEMSETUP.INF is what 98's *setup* reads off a driver disk (the only name it
+# looks for); VSCSI9X.INF and VBLK9X.INF are what Add New Hardware and Device
+# Manager read once 98 is up.  They describe the same two devices, so if their
+# hardware ids drift apart, setup offers a driver for a device that is not
+# there - and the install that needs it most is the one onto the disk setup
+# itself is booting from.
+def hw_ids(text):
+    return set(re.findall(
+        r"PCI\\VEN_[0-9A-Fa-f]{4}&DEV_[0-9A-Fa-f]{4}(?:&SUBSYS_[0-9A-Fa-f]{8})?",
+        text))
+
+
+oem = "win9x/oemsetup/oemsetup.inf"
+oem_text = "\n".join(read(oem))
+if not re.search(r'Signature\s*=\s*"\$Windows 95\$"', oem_text, re.I):
+    fail("INF-OEMSETUP-SIG", oem, 0,
+         'a setup driver disk says Signature="$Windows 95$"')
+m = re.search(r"(?mi)^\s*Class\s*=\s*(\S+)", oem_text)
+if not m or m.group(1).strip().lower() != "scsiadapter":
+    fail("INF-OEMSETUP-CLASS", oem, 0,
+         "Class=%s - 9x's SCSI class is SCSIAdapter" % (m.group(1) if m else "?"))
+if not re.search(r"DevLoader\s*,\s*,\s*\*IOS", oem_text, re.I):
+    fail("INF-OEMSETUP-IOS", oem, 0, "no `DevLoader,,*IOS` value")
+oem_ids = hw_ids(oem_text)
+if not oem_ids:
+    fail("INF-OEMSETUP-IDS", oem, 0, "no hardware ids in the models section")
+for rel, dev in (("win9x/scsi/vscsi9x.inf", "DEV_1004"),
+                 ("win9x/blk/vblk9x.inf", "DEV_1001")):
+    driver_ids = {i for i in hw_ids("\n".join(read(rel))) if dev in i.upper()}
+    disk_ids = {i for i in oem_ids if dev in i.upper()}
+    missing = driver_ids - disk_ids
+    extra = disk_ids - driver_ids
+    if missing:
+        fail("INF-OEMSETUP-IDS", oem, 0,
+             "%s offers %s and the setup disk does not"
+             % (rel, ", ".join(sorted(missing))))
+    if extra:
+        fail("INF-OEMSETUP-IDS", oem, 0,
+             "the setup disk offers %s, which %s does not"
+             % (", ".join(sorted(extra)), rel))
+
 for w in warnings:
     print("warning: " + w)
 for p in problems:

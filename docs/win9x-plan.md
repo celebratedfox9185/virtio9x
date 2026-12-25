@@ -182,6 +182,34 @@ VM is stopped, a `.REG` with the two values is dropped on the disk, and a
 `.BAT` in the Startup folder runs `REGEDIT /S` at the next boot.  The driver
 logs to COM1, so the result is read without a display.
 
+### The setup-time route: OEMSETUP.INF
+
+Everything above assumes 98 is already installed.  When it is *not* - when the
+machine has to be installed *onto* a virtio-scsi or virtio-blk disk - the same
+miniport has to be offered to 98's **setup**, because 98 wants a protected-mode
+driver for the controller of its own system disk before it is finished.  With
+none it leaves that disk in MS-DOS compatibility mode (INT 13h, which is how
+SeaBIOS booted it) and the first PnP pass has a controller nothing can claim -
+the state the Proxmox report in STATUS.md round 8b died in, with no `Enum\PCI`
+instance in the hive at all.
+
+A 9x setup driver disk is one file, and 98 reads exactly this name off it:
+`OEMSETUP.INF`.  It is `win9x/oemsetup/oemsetup.inf` in the tree and
+`OEMSETUP.INF` on the released floppy and CD (the same tree `tools/mkmedia.py`
+builds them from, so the two cannot drift).  Its shape is Compaq's setup-time
+SCSI disk on the 98 SE CD (`drivers/storage/compaq/oemsetup.inf`) with one
+difference worth knowing: a setup disk's `[Version]` says
+`Signature="$Windows 95$"`, where the per-driver INFs meant for Add New
+Hardware / Device Manager say `$CHICAGO$`.  Both write the same two values, so a
+device installed either way ends up identical:
+
+    DevLoader  = *IOS
+    PortDriver = VSCSI9X.MPD
+
+`tools/check_pitfalls.py` (`INF-OEMSETUP-IDS`) fails the build if the hardware
+ids in `OEMSETUP.INF` drift from the ones in `VSCSI9X.INF`/`VBLK9X.INF`: they
+have to match, or setup offers a driver for a device that is not there.
+
 ## Test rig
 
 `tests/win9x_install.py` builds a 700 MB image, partitions it on the host
