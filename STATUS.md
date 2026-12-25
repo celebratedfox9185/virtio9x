@@ -8,6 +8,158 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 6): the SCSI layer above virtio-scsi, and the linter that would have caught a bug
+
+Round 5 named the three things missing above `VSCSI.SYS`: **no ASPI** (no
+pass-through), **no CD-ROM** (`MSCDEX`, 2048 byte blocks) and **no support for
+a device whose logical block length is not 512** (a CD-ROM's 2048, a 4Kn
+disk's 4096).  This round is those three, plus the tooling they asked for.
+
+### What was built
+
+| Piece | Where | Verified by |
+|---|---|---|
+| `VCDROM.SYS`, a CD-ROM device driver for `MSCDEX.EXE` | `dos/scsi/vcdrom_drv.c`, `dos/scsi/vcdrom_hdr.asm` | `tests/run_all.sh cdrom` |
+| `VASPI.SYS`, an ASPI manager (pass-through) | `dos/scsi/vaspi_drv.c`, `dos/scsi/vaspi_hdr.asm` | `tests/run_all.sh aspi` |
+| 4Kn (4096 byte block) disks in the block driver | `dos/blk/vblk_drv.c` | `tests/run_all.sh disk4k` |
+| `scsi_rw_blocks()` / `scsi_passthru()` - one transfer path in the device's block length, and one pass-through | `dos/common/vscsi.c` | the three tests above |
+| `tools/check_images.py`, `tools/check_tests.py`, three new rules in `tools/check_pitfalls.py`, cppcheck and `gcc -fanalyzer` over the whole tree, `Makefile`, `tools/install_hooks.sh` | `tools/`, `make check` | `tools/sast.sh` (PASS) |
+
+The three drivers are thin because they share the protocol half: only the
+*virtio-scsi* request format, the chain order and the sense/unit-attention
+retry live in `dos/common/vscsi.c`, and every one of the three goes through
+them.  Pass-through in particular is `scsi_passthru()`, which is `scsi_cmd()`:
+there is no second transport to keep in step, which is the whole reason to put
+it there rather than in the ASPI file.
+
+### The bugs found on the way (all three were in the *new* code or its tests)
+
+**1. An assembly file with no `segment` directive dies on the way back.**
+`dos/tools/drvcall.asm` holds the two things a C test program cannot express:
+the far call into a device driver's strategy/interrupt pair with `ES:BX` set,
+and the call into the ASPI entry point.  Both build a return frame with
+`push cs; push .ret; ...; retf`.  Without a segment directive NASM emits the
+file into a segment of its own, the linker places that *elsewhere* in the
+image, and `push cs` then pairs the caller's CS with the helper's offset: the
+callee ran (the driver logged `req cmd 3`, `ioctl in fn 7`), returned, and
+landed in nothing.  The symptom was a test program that printed its banner,
+executed the command and died - and the fix is `segment _TEXT use16
+class=CODE`.  `tools/check_pitfalls.py` rule 17 (ASM-SEGMENT) is that bug,
+written down; it fires on a removed directive (checked by hand).
+
+**2. A test whose name is misspelled fails silently.**
+`tests/run_all.sh: line 362: t_v9pfat: command not found` - the default list
+said `9pfat`, a run typed `v9pfat`, and the suite still reported PASS for
+everything it did run.  `tools/check_tests.py` now checks the wiring: every
+name in the default list has a function, every function is either in the list
+or says why not, no `expect` is empty, every artefact a test loads is built by
+`tools/build_dos.sh` (and a `.SYS` by a function the `all` case really calls -
+that is the VNET.SYS/PKTTEST bug of round 5, which this would have caught),
+and no `tests/e2e_*.txt` is orphaned.
+
+**3. The INT 13h hook and a device the firmware is already driving.**
+The three new tests were first written with the device attached at start-up
+(`--role scsi-cd`, `--role scsi4k`) and *two of them hung before AUTOEXEC*: the
+driver logged its whole scan and then nothing.  The cause is the one
+`dos/blk/vblk_drv.c` has documented since it was written - a driver that
+resets such a device leaves the BIOS's own virtqueue dead, and the next INT
+13h call to that drive spins inside SeaBIOS forever.  The CD-ROM did not hang
+only because SeaBIOS claims no drive for a data CD with no El Torito record.
+The rig now hot-plugs all three (`--hotplug-scsi [hd|cd|4k]`), which is what
+the blk/scsi/i13 tests have always done.
+
+### The measurements, and the design decisions they forced
+
+**FreeDOS cannot mount a FAT volume whose sectors are 4096 bytes - it hangs at
+device init.**  A real 4Kn disk ships exactly that volume (a FAT with 4096 byte
+sectors), so the first version of the 4Kn support exposed it as a 4096 byte
+sector block device and the machine stopped right after the driver's INIT.
+The measurement that settles it is the same volume with a 512 byte BPB: the
+driver refuses it, `no volumes found, driver dropped`, and AUTOEXEC runs.  So
+the design is the other way round - **DOS is given a 512 byte sector view of
+the device** (one cached device block per disk, so eight consecutive sectors
+cost one request; writes are read-modify-write) and a *volume* whose own BPB
+claims larger sectors is refused with a log line:
+
+    volume at lba 0: sectors of 4096 bytes; this DOS mounts only 512 (see STATUS.md): skipped
+
+That is the honest split: the driver can drive a 4Kn device (it reads the
+block the sector lives in), and it will not hand DOS a volume the kernel hangs
+on.  `tests/run_all.sh disk4k` mounts a 4Kn disk whose volume says 512 and
+reads a file off it: `C: cluster 4 bytes/sector 512 total 4081 free 4080
+clusters` and `HELLO4K..TXT 23`.  A driver that assumed 512 byte *device*
+blocks would read sector 0 out of the wrong 512 bytes and DOS would see no BPB
+at all - which is what the refusal path shows when the rig builds the other
+volume.
+
+**How a DOS ASPI client connects (from the specification, not from memory).**
+The manager is a device driver; the client **opens it by name and IOCTL-reads
+(`INT 21h AX=4402h`, CX=4) the four bytes of its entry point**, then calls that
+address with the address of an SRB (Adaptec's documentation, and *The
+Programmer's Guide to SCSI*, listing 7-4 - both were read for this, because
+the alternative is inventing an interface).  The one thing that varies between
+clients is *how* the far pointer arrives: as the two words of a C far call's
+argument, and both orders of those two words occur.  `VASPI.SYS`'s entry point
+checks each candidate against what an SRB has to look like (a command code in
+0..8, a status byte that is one of the ASPI values) and takes the first that
+fits - so `tests/run_all.sh aspi` drives it both ways, and both are in the
+passing line:
+
+    ASPITEST: HA_INQUIRY (stack, segment first) status 01 ha_count=1
+    ASPITEST: HA_INQUIRY (stack, offset first) status 01
+    ASPITEST: manager "virtio9x VASPI" adapter "virtio-scsi     " scsi_id=7
+    ASPITEST: GET_DEV_TYPE 0:0 status 01 type 0
+    ASPITEST: EXEC_SCSI INQUIRY status 01 targstat 00
+    ASPITEST: vendor "QEMU    " product "QEMU HARDDISK   "
+    ASPIRESULT entry=1 inquiry=1 order2=1 adapters=1 devtype=1 exec=1 targettype=0 badha=1
+
+`SC_ABORT_SRB` answers `SS_ABORT_FAIL` and `SC_RESET_DEV` answers `SS_ERR` +
+`HASTAT_PHASE_ERR`, with a log line.  Both are honest: every command here
+completes before the entry point returns (so there is never an SRB to abort),
+and a virtio-scsi device reset is the *control queue's* task management
+function, which this driver does not set up.  A client that gets `SS_COMP` for
+a reset it did not get is worse off than one that is told.
+
+**The CD-ROM driver is checked the way MSCDEX drives one.**  `MSCDEX.EXE` is
+not on a FreeDOS boot floppy and is not redistributable from a Windows 98 ISO,
+so `CDTEST.EXE` (`dos/tools/cdtest.c`) plays its part through exactly the
+interfaces the specification defines - open the device, IOCTL 4402h for the
+header address, then the IOCTL group and READ LONG straight at the driver's
+strategy/interrupt pair - and reads the ISO-9660 Primary Volume Descriptor out
+of the image the rig builds (`tests/dos_harness.py: make_iso()`, no
+genisoimage and no xorriso needed):
+
+    CDTEST: ioctl 7 sector size 2048
+    CDTEST: ioctl 8 volume size 24 sectors of 2048
+    CDTEST: sector 16 type 1 magic CD001
+    CDTEST: volume id "VIRTIO9X-CD" space 24 blocks of 2048
+    CDRESULT found=1 header=1 status=1 secsize=2048 volsize=24 pvd=1 pvdblocks=24 lblk=2048 term=1 mediach=0 match=1
+
+The cross-check that matters is the last field: the driver's volume size (from
+READ CAPACITY) equals the file system's (from the volume descriptor).  A
+driver that answered READ LONG in 512 byte sectors would return the first
+quarter of the descriptor, and "CD001" would not be there.
+
+### What this round did *not* do
+
+* **A disk and a CD-ROM on one controller.**  Both drivers program the request
+  queue of the controller they find, and a device reset - which each does when
+  it brings a device up - invalidates every queue on it, so the rig gives the
+  CD-ROM its own controller.  The fix has a known shape (one driver image with
+  two device headers, which the MSCDEX specification itself describes) and is
+  not written.
+* **The CD's audio and raw (2352 byte) reads** - refused, not implemented.
+* **`SC_RESET_DEV`/`SC_ABORT_SRB`** - refused (above).
+* **9x**: the miniport needed no new pass-through (9x's ASPI is generic over
+  miniports, so the SRB's CDB is already sent verbatim) and no new CD-ROM code
+  (the in-box CDROM class driver binds by INQUIRY) - what it needed was to stop
+  trusting a 512 byte sector count for a device whose blocks are larger, and
+  it now reads the block length from READ CAPACITY once and refuses a request
+  whose CDB would move more than the SRB's buffer holds, rather than letting
+  the device write past it.  The *positive* half - the 512-to-4096 translation
+  through a bounce block, which `dos/blk/vblk_drv.c` now does for DOS - is not
+  written, and the file says so.
+
 ## 2026-12-25 (round 5b): the two deep reviews, and what they found that the first pass missed
 
 The round-5 pass reviewed the tree by hand.  Two read-only adversarial reviews

@@ -25,6 +25,26 @@
  *    and every request is completed before HwStartIo returns.  That also
  *    sidesteps the fact that some machines leave their PCI interrupt router
  *    unprogrammed.
+ *
+ * What this miniport gives 9x, and what it still owes it:
+ *
+ *  - **Pass-through**: the SRB's CDB is sent to the device verbatim, which is
+ *    the whole of it.  9x's ASPI is *generic* (the system's WNASPI32.DLL over
+ *    APIX.VXD), and it sits on the miniports: a scanner, a tape or a CD writer
+ *    reaches the device through this file without a line of ASPI in it.  There
+ *    is no DOS-style manager to write here - only a miniport that loads.
+ *  - **A CD-ROM**: the CDROM class driver (CDVSD) sends INQUIRY itself, sees
+ *    peripheral type 5 and binds, and issues 2048 byte blocks.  Nothing about
+ *    that needs the miniport's help - again, only that it loads.
+ *  - **A device whose logical blocks are not 512** (a CD-ROM's 2048, a 4Kn
+ *    disk's 4096): 9x's storage stack counts in 512 byte sectors, so the CDB
+ *    a 4Kn disk gets asks for the wrong *amount* of data and the device writes
+ *    it past the SRB's buffer.  The block length is read from READ CAPACITY
+ *    here (once, into the SRB's own mapped buffer) and a request whose CDB
+ *    would move more than the buffer holds is refused with a log line.  What
+ *    is missing is the positive half - the 512-to-4096 translation through a
+ *    bounce block, which is what dos/blk/vblk_drv.c does for DOS - and it is
+ *    missing on purpose: MEMORY CORRUPTION IS A WORSE ANSWER THAN AN ERROR.
  */
 #include <miniport.h>
 #include <srb.h>
@@ -50,6 +70,9 @@ typedef struct _VSCSI9X_DEVICE_EXTENSION {
     u32         split;                  /* requests whose buffer was not one
                                          * run - logged, so a run on a real
                                          * machine says whether this happens */
+    u32         blklen;                 /* the device's logical block length,
+                                         * from READ CAPACITY (0 = not asked
+                                         * yet, and 512 until it is) */
 } VSCSI9X_DEVICE_EXTENSION, *PVSCSI9X_DEVICE_EXTENSION;
 
 /* ------------------------------------------------------------------ */
@@ -241,6 +264,68 @@ static int cdb_reads(u8 op)
     }
 }
 
+/* How many logical blocks a data CDB asks for (0 when it is not one of the
+ * forms this miniport sees a 9x storage stack send). */
+static u32 cdb_blocks(const u8 *cdb, u8 len)
+{
+    (VOID)len;
+    switch (cdb[0]) {
+    case 0x08:                          /* READ(6) */
+    case 0x0A:                          /* WRITE(6) */
+        return cdb[4];
+    case 0x28:                          /* READ(10) */
+    case 0x2A:                          /* WRITE(10) */
+        return ((u32)cdb[7] << 8) | cdb[8];
+    case 0xA8:                          /* READ(12) */
+    case 0xAA:                          /* WRITE(12) */
+        return ((u32)cdb[6] << 24) | ((u32)cdb[7] << 16) |
+               ((u32)cdb[8] << 8) | cdb[9];
+    case 0x88:                          /* READ(16) */
+    case 0x8A:                          /* WRITE(16) */
+        return ((u32)cdb[10] << 24) | ((u32)cdb[11] << 16) |
+               ((u32)cdb[12] << 8) | cdb[13];
+    default:
+        return 0;
+    }
+}
+
+/* The device's logical block length, asked once.
+ *
+ * The response goes into the SRB's own buffer (which SCSIPORT has already
+ * mapped, so the bytes are readable through Srb->DataBuffer) - a read buffer,
+ * because the probe overwrites it and a write's contents are the caller's
+ * data.  When the device does not answer, 512 is assumed - which is what the
+ * 9x storage stack assumes anyway, so the behaviour is the same as before this
+ * probe existed. */
+static u32 Vscsi9xBlockLength(PVSCSI9X_DEVICE_EXTENSION ext, PSCSI_REQUEST_BLOCK Srb)
+{
+    srb32_walk_t w;
+    u8 cap[10];
+    u8 *p;
+    u32 phys = 0;
+    scsi_res32_t res;
+
+    if (!(Srb->SrbFlags & SRB_FLAGS_DATA_IN) || Srb->DataTransferLength < 8 ||
+        !Srb->DataBuffer)
+        return 512;
+    if (srb32_runs(ext, Srb, Srb->DataBuffer, 8, ext->sg, &w) ||
+        w.truncated || w.runs < 1)
+        return 512;
+    phys = ext->sg[0].addr;
+    memset32(cap, 0, sizeof(cap));
+    cap[0] = 0x25;                      /* READ CAPACITY(10) */
+    if (v32_scsi_cmd(&ext->dev, (u8)Srb->TargetId, (u16)Srb->Lun, cap, 10,
+                     phys, 8, SCSI32_IN, &res) || res.status)
+        return 512;
+    p = Srb->DataBuffer;
+    {
+        u32 blk = ((u32)p[4] << 24) | ((u32)p[5] << 16) |
+                  ((u32)p[6] << 8) | p[7];
+
+        return blk ? blk : 512;
+    }
+}
+
 static BOOLEAN
 Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
 {
@@ -277,6 +362,30 @@ Vscsi9xStartIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     target = (u8)Srb->TargetId;
     lun = (u16)Srb->Lun;
     cmd = Srb->Cdb[0];
+
+    /* A CD-ROM's blocks are 2048 and a 4Kn disk's are 4096, while 9x counts in
+     * 512 byte sectors: a CDB asking for n blocks would move n*2048 (or
+     * n*4096) bytes into a buffer the stack sized for n*512, i.e. the device
+     * would write several times the buffer.  The length is asked once and the
+     * request is refused if it does not fit - the translation that would make
+     * it *work* is dos/blk/vblk_drv.c's, and doing it here without being able
+     * to run it would be a guess. */
+    if (!ext->blklen)
+        ext->blklen = Vscsi9xBlockLength(ext, Srb);
+    if (ext->blklen > 512 && Srb->DataTransferLength) {
+        u32 blocks = cdb_blocks((const u8 *)Srb->Cdb, Srb->CdbLength);
+        u32 need = (blocks > 0xFFFFFFFFUL / ext->blklen)
+                   ? 0xFFFFFFFFUL : blocks * ext->blklen;
+
+        if (need > Srb->DataTransferLength) {
+            v9x_log("VSCSI9X: refused: "
+                    "the device's blocks are larger than a 512 byte sector\r\n");
+            Srb->SrbStatus = SRB_STATUS_ERROR;
+            ScsiPortNotification(RequestComplete, DeviceExtension, Srb);
+            ScsiPortNotification(NextRequest, DeviceExtension);
+            return TRUE;
+        }
+    }
 
     if (Srb->DataTransferLength && Srb->DataBuffer) {
         srb32_walk_t w;

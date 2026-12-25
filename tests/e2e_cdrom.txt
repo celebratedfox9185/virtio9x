@@ -1,0 +1,5 @@
+@echo off
+SET PATH=A:\;A:\FREEDOS\BIN
+A:\serout.exe E2E-CDROM-START
+A:\cdtest.exe
+A:\serout.exe E2E-DONE

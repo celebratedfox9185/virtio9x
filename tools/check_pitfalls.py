@@ -271,6 +271,58 @@ if "lfs" not in attrs:
                     "git-lfs path (.gitattributes): it is 700 MB of FAT, and "
                     "a raw blob would live in every clone forever")
 
+# --- rule 17: an assembly file has to say which segment it is in ---------
+# An .asm file with no `segment` directive is assembled into a segment of its
+# own, and the linker puts that somewhere else in the image.  Everything then
+# looks fine - the symbol resolves, the call runs - until the callee returns:
+# `push cs; push .ret; ...; retf` (how a C program makes a far call to a driver
+# entry point) pushes the *caller's* CS with an offset that belongs to the
+# helper's segment, so the return lands in nothing.  That is what happened to
+# dos/tools/drvcall.asm: the tools printed one line, the driver executed the
+# command, and the program died on the way back - `class=CODE` in the segment
+# directive is the whole fix.
+for rel in files("dos") + files("win9x"):
+    if not rel.endswith(".asm"):
+        continue
+    text = "\n".join(read(rel))
+    if "global _" not in text:
+        continue
+    if not re.search(r"^\s*(?:segment|section)\s+\w+.*class=", text, re.M):
+        fail("ASM-SEGMENT", rel, 0,
+             "an assembly file that defines symbols needs a `segment ... "
+             "class=CODE` directive: without one the linker places this code "
+             "in a segment of its own, and `push cs` return frames (or near "
+             "calls into it) then mean the wrong thing")
+
+# --- rule 18: a declaration of an asm helper is __cdecl ----------------
+# Every asm helper in this tree is written for __cdecl (arguments on the
+# stack, above the far-call frame).  A C declaration that leaves the
+# convention off is a silently different call: with the 16-bit compiler's
+# default it is a register call, and the helper then reads arguments that
+# were never pushed.
+asm_globals = set()
+for rel in files("dos") + files("win9x"):
+    if not rel.endswith(".asm"):
+        continue
+    for line in read(rel):
+        m = re.match(r"\s*global\s+_([A-Za-z_]\w*)\s*$", line)
+        if m:
+            asm_globals.add(m.group(1))
+if asm_globals:
+    for rel in files("dos") + files("win9x"):
+        if not rel.endswith((".c", ".h")):
+            continue
+        for i, line in enumerate(read(rel), 1):
+            if "extern" not in line or "(" not in line:
+                continue
+            for sym in asm_globals:
+                if re.search(r"\b%s\s*\(" % re.escape(sym), line) and \
+                        "__cdecl" not in line:
+                    fail("ASM-CDECL", rel, i,
+                         "a declaration of the asm helper `%s` without "
+                         "__cdecl: the helper takes its arguments on the "
+                         "stack" % sym)
+
 # --- rule 16: a saved interrupt vector is tail-jumped, never called ------
 # `call far [cs:_up_target]` in dos/net/vnet_hdr.asm is *not* this: that is the
 # packet driver upcalling its client, which by contract ends in a RETF.  What

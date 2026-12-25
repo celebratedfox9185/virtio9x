@@ -37,6 +37,7 @@ Example:
 import argparse
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -185,6 +186,143 @@ def make_disk_image(path, sectors, force=True, copies=(), partitioned=True,
     return path
 
 
+def both32(v):
+    """ISO-9660 stores numbers twice: little endian, then big endian."""
+    return struct.pack("<I", v) + struct.pack(">I", v)
+
+
+def both16(v):
+    return struct.pack("<H", v) + struct.pack(">H", v)
+
+
+def make_iso(path, volume_id="VIRTIO9X-CD", filename="HELLO.TXT",
+             content=b"hello from a virtio-scsi CD-ROM\r\n"):
+    """A small but *real* ISO-9660 image.
+
+    Built here rather than with genisoimage/xorriso because the test must not
+    depend on either being installed, and because what the CD-ROM driver is
+    checked against is a property of the image (the volume descriptor at
+    sector 16, the volume's block count) - so the test owns the image.
+
+        sector 16  primary volume descriptor
+        sector 17  volume descriptor set terminator
+        sector 18  L path table
+        sector 19  M path table
+        sector 20  root directory
+        sector 21  the file's data
+
+    A CD's logical block is 2048 bytes, and the driver reads it in those
+    units; the volume's block count in the PVD is what IOCTL 8 has to agree
+    with, which is how a driver that assumed 512 byte sectors is caught.
+    """
+    import struct
+
+    BLK = 2048
+    total = 24                      # volume space size, in 2048 byte blocks
+    root_lba, pt_lba, file_lba = 20, 18, 21
+
+    def dirent(name, lba, size, flags):
+        e = bytearray(33 + len(name) + (1 if len(name) % 2 == 0 else 0))
+        e[0] = len(e)
+        e[2:10] = both32(lba)
+        e[10:18] = both32(size)
+        e[18:25] = bytes([126, 12, 25, 5, 40, 0, 0])   # 2026-12-25 05:40:00
+        e[25] = flags
+        e[28:32] = both16(1)
+        e[32] = len(name)
+        e[33:33 + len(name)] = name
+        return bytes(e)
+
+    root = dirent(b"\x00", root_lba, BLK, 2) + dirent(b"\x01", root_lba, BLK, 2)
+    root += dirent(filename.encode("ascii") + b";1", file_lba,
+                   len(content), 0)
+    root += b"\x00" * (BLK - len(root))
+
+    pt = bytearray()
+    pt += bytes([1, 0]) + struct.pack("<I", root_lba) + struct.pack("<H", 1)
+    pt += b"\x00\x00"
+    pt_l = bytes(pt)
+    pt_m = bytes([1, 0]) + struct.pack(">I", root_lba) + struct.pack(">H", 1) + b"\x00\x00"
+
+    pvd = bytearray(BLK)
+    pvd[0] = 1
+    pvd[1:6] = b"CD001"
+    pvd[6] = 1
+    pvd[8:40] = b"VIRTIO9X".ljust(32)
+    pvd[40:72] = volume_id.encode("ascii")[:32].ljust(32)
+    pvd[80:88] = both32(total)
+    pvd[120:124] = both16(1)
+    pvd[124:128] = both16(1)
+    pvd[128:132] = both16(BLK)
+    pvd[132:140] = both32(len(pt_l))
+    pvd[140:144] = struct.pack("<I", pt_lba)
+    pvd[148:152] = struct.pack(">I", pt_lba + 1)
+    pvd[156:190] = dirent(b"\x00", root_lba, BLK, 2)
+    pvd[190:318] = volume_id.encode("ascii")[:128].ljust(128)
+    pvd[318:446] = b"virtio9x".ljust(128)
+    pvd[574:702] = b"virtio9x DOS test rig".ljust(128)
+    pvd[813:830] = b"2026122505400000\x00"
+    pvd[830:847] = b"2026122505400000\x00"
+    pvd[863] = 1
+
+    img = bytearray(BLK * total)
+    img[16 * BLK:17 * BLK] = bytearray(pvd)
+    term = bytearray(BLK)
+    term[0] = 0xFF
+    term[1:6] = b"CD001"
+    term[6] = 1
+    img[17 * BLK:18 * BLK] = term
+    img[pt_lba * BLK:pt_lba * BLK + len(pt_l)] = pt_l
+    img[(pt_lba + 1) * BLK:(pt_lba + 1) * BLK + len(pt_m)] = pt_m
+    img[root_lba * BLK:(root_lba + 1) * BLK] = root
+    img[file_lba * BLK:file_lba * BLK + len(content)] = content
+    with open(path, "wb") as f:
+        f.write(bytes(img))
+    return path
+
+
+def make_4k_disk(path, blocks4k, copies=(), sector_size=512):
+    """A disk whose *logical block* is 4096 bytes (a "4Kn" disk).
+
+    The device counts in 4096 byte blocks and DOS counts in 512 byte sectors,
+    so a driver for one has to translate; the volume's own BPB says which unit
+    the *file system* uses.  A real 4Kn disk ships a FAT whose sectors are
+    4096 as well, and that is the volume this rig cannot boot: measured, the
+    FreeDOS kernel hangs at device init on a FAT with 4096 byte sectors (see
+    STATUS.md), so the test's volume says 512 - legal on any block device, and
+    exactly what the driver's block translation is for.  A driver that assumed
+    512-byte *device* blocks would read sector 0 out of the wrong block and
+    hand DOS a boot sector that is not one.  sector_size=4096 builds the other
+    volume, the one the driver refuses with a log line."""
+    if os.path.exists(path):
+        os.unlink(path)
+    with open(path, "wb") as f:
+        f.truncate(blocks4k * 4096)
+    if sector_size == 512:
+        # blocks4k * 8 sectors of 512 bytes is the same 4096 byte blocks
+        mtool("mformat", "-i", path, "-T", str(blocks4k * 8), "::")
+    else:
+        mtool("mformat", "-i", path, "-M", str(sector_size),
+              "-T", str(blocks4k), "::")
+    # the boot code area happens to look like a partition table on some
+    # builds; the block driver decides "volume or table" from it, so keep
+    # only the BPB and the signature (the same sanitising make_disk_image
+    # does for its 512 byte disks)
+    with open(path, "r+b") as f:
+        sec = bytearray(f.read(512))
+        for i in range(3, 0x0B):
+            sec[i] = 0
+        for i in range(0x3E, 0x1BE):
+            sec[i] = 0
+        sec[510] = 0x55
+        sec[511] = 0xAA
+        f.seek(0)
+        f.write(bytes(sec))
+    for host, dosname in copies:
+        mtool("mcopy", "-i", path, "-o", host, "::/" + dosname)
+    return path
+
+
 def qemu_cmd(args, floppy, serial_log, disk_copies=()):
     cmd = [QEMU, "-M", args.machine, "-m", str(args.mem),
            "-cpu", args.cpu,
@@ -224,7 +362,16 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
         cmd += ["-drive", f"id=hp0,file={img},format=raw,if=none"]
     if args.hotplug_net:
         cmd += ["-netdev", "user,id=n0"]
-    if args.hotplug_scsi:
+    if args.hotplug_scsi == "cd":
+        iso = os.path.join(BUILD, "hpcd.iso")
+        make_iso(iso)
+        cmd += ["-drive", f"id=hpscsi,file={iso},format=raw,if=none"]
+    elif args.hotplug_scsi == "4k":
+        img = os.path.join(BUILD, "hp4k.img")
+        blocks = max(2048, int(args.disk_sectors * 512 / 4096))
+        make_4k_disk(img, blocks, copies=disk_copies)
+        cmd += ["-drive", f"id=hpscsi,file={img},format=raw,if=none"]
+    elif args.hotplug_scsi:
         img = os.path.join(BUILD, "hpscsi.img")
         make_disk_image(img, args.disk_sectors, copies=disk_copies,
                         partitioned=not args.superfloppy)
@@ -244,6 +391,31 @@ def qemu_cmd(args, floppy, serial_log, disk_copies=()):
             cmd += ["-drive", f"id=sd0,file={img},format=raw,if=none"]
             cmd += ["-device",
                     "scsi-hd,drive=sd0,bus=scsi0.0,channel=0,scsi-id=0,lun=0"]
+        elif name == "scsi-cd":
+            # a CD-ROM: the same virtio-scsi controller with a *scsi-cd* on it,
+            # which is where 2048 byte logical blocks come from.  The image is
+            # a real ISO-9660 volume built by this rig, so the volume
+            # descriptor the driver reads back is the rig's own answer.
+            iso = path or os.path.join(BUILD, "cd0.iso")
+            if not path or not os.path.exists(iso):
+                make_iso(iso)
+            cmd += ["-device", "virtio-scsi-pci,id=cdscsi"]
+            cmd += ["-drive", f"id=cd0,file={iso},format=raw,if=none"]
+            cmd += ["-device",
+                    "scsi-cd,drive=cd0,bus=cdscsi.0,channel=0,scsi-id=0,lun=0"]
+        elif name == "scsi4k":
+            # a 4Kn disk: logical blocks of 4096.  The volume's BPB says 4096
+            # sectors too, which is what makes it mountable at all; the
+            # driver's job is to notice the device's block length and count
+            # in it instead of assuming 512.
+            img = path or os.path.join(BUILD, "scsi4k.img")
+            blocks = max(2048, int(args.disk_sectors * 512 / 4096))
+            make_4k_disk(img, blocks, copies=disk_copies)
+            cmd += ["-device", "virtio-scsi-pci,id=scsi4k0"]
+            cmd += ["-drive", f"id=sd4k,file={img},format=raw,if=none"]
+            cmd += ["-device",
+                    "scsi-hd,drive=sd4k,bus=scsi4k0.0,channel=0,scsi-id=0,"
+                    "lun=0,logical_block_size=4096,physical_block_size=4096"]
         elif name == "rng":
             cmd += ["-device", "virtio-rng-pci"]
         elif name == "serial":
@@ -669,8 +841,15 @@ def main():
                     help="attach a virtio-blk disk after the firmware has enumerated PCI")
     ap.add_argument("--hotplug-net", action="store_true",
                     help="attach a virtio-net card (slirp) after firmware enumeration")
-    ap.add_argument("--hotplug-scsi", action="store_true",
-                    help="attach a virtio-scsi controller + disk after firmware enumeration")
+    ap.add_argument("--hotplug-scsi", nargs="?", const="hd",
+                    choices=["hd", "cd", "4k"], default=None,
+                    help="attach a virtio-scsi controller + a device after "
+                         "firmware enumeration: hd (default, 512 byte blocks), "
+                         "cd (a CD-ROM, 2048 byte blocks, with a built ISO) or "
+                         "4k (a 4096 byte block disk).  It is hot-plugged so "
+                         "the firmware never claims it: a device the BIOS is "
+                         "driving is one whose virtqueue a driver reset "
+                         "kills, and the next BIOS call to it spins forever")
     ap.add_argument("--hotplug-delay", type=float, default=0.8)
     ap.add_argument("--screendump", default=os.path.join(BUILD, "screen.png"),
                     help="where to write the guest screen at the end")
@@ -778,9 +957,20 @@ def main():
                     % (args.hp_bus or "pci.0"))
             hotplugged("virtio-scsi", out)
             time.sleep(0.3)
+            if args.hotplug_scsi == "cd":
+                dev = '"driver":"scsi-cd","drive":"hpscsi","bus":"hps.0",' \
+                      '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd"'
+            elif args.hotplug_scsi == "4k":
+                dev = ('"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0",'
+                       '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd",'
+                       '"logical_block_size":4096,"physical_block_size":4096')
+            else:
+                dev = '"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0",' \
+                      '"channel":0,"scsi-id":0,"lun":0,"id":"hpsd"'
             qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"scsi-hd","drive":"hpscsi","bus":"hps.0","channel":0,"scsi-id":0,"lun":0,"id":"hpsd"}}')
-            print(f"[harness] hotplugged virtio-scsi + disk after {args.hotplug_delay}s")
+                    '{"execute":"device_add","arguments":{%s}}' % dev)
+            print(f"[harness] hotplugged virtio-scsi + {args.hotplug_scsi} "
+                  f"after {args.hotplug_delay}s")
         except Exception as e:
             print("[harness] scsi hotplug failed:", e)
     if args.hotplug_blk:

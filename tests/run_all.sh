@@ -99,6 +99,75 @@ t_scsi() {
     expect scsi "VSCSI: virtio scsi driver" "free 3569 clusters" "SCSI" "E2E-DONE"
 }
 
+t_disk4k() {
+    # the same block driver against a device whose *logical block length* is
+    # 4096 (a "4Kn" disk): the driver reads the length out of READ CAPACITY
+    # and counts in it, and the volume's own BPB says 4096 bytes per sector,
+    # which is the only way DOS can mount it at all.  A driver that assumed
+    # 512 would ask for n blocks and get the first eighth of each, so what
+    # DOS reads back is the proof.
+    printf 'hello from a 4Kn disk\r\n' > "$BUILD/HELLO4K.TXT"
+    # hot-plugged: attached at start-up the firmware would drive it, and a
+    # driver that then resets the device kills the firmware's own queue (see
+    # vblk_drv.c)
+    run disk4k --hotplug-scsi 4k \
+        --disk-copy "$BUILD/HELLO4K.TXT:HELLO4K.TXT" \
+        --file "$BUILD/vscsi.sys" --file "$BUILD/vdir.exe" \
+        --file "$BUILD/serout.exe" \
+        --device "vscsi.sys DEBUG" --autoexec "@$ROOT/tests/e2e_4k.txt"
+    # the evidence: the driver noticed the device's 4096 byte blocks, handed
+    # DOS a 512 byte sector view (which is what DOS and the BIOS count in),
+    # and DOS's own FAT driver mounted the volume and read a file off it
+    expect disk4k "VSCSI: virtio scsi driver" \
+                  "scsi 0:0 2048 blocks of 4096" \
+                  "16384 sectors of 512, device blocks of 4096" \
+                  "bpb 512B/sect cluster 4" \
+                  "C: cluster 4 bytes/sector 512 total 4081 free 4080 clusters" \
+                  "HELLO4K" " 23  " "E2E-DONE"
+}
+
+t_cdrom() {
+    # a virtio-scsi CD-ROM.  MSCDEX.EXE is not on a FreeDOS boot floppy, so
+    # CDTEST.EXE plays its part through the same interfaces the MSCDEX driver
+    # specification defines (open the device, IOCTL 4402h for the header
+    # address, then the IOCTL group and READ LONG straight at the driver) and
+    # reads the ISO-9660 volume descriptor the rig built into the image.
+    run cdrom --hotplug-scsi cd \
+        --file "$BUILD/vcdrom.sys" --file "$BUILD/cdtest.exe" \
+        --file "$BUILD/serout.exe" \
+        --device "vcdrom.sys DEBUG DEBUG2" --autoexec "@$ROOT/tests/e2e_cdrom.txt"
+    expect cdrom "VCDROM: virtio-scsi CD-ROM driver for DOS" \
+                 "VCDROM: 1 CD-ROM drive(s)" \
+                 "CDTEST: device header" \
+                 "CDTEST: ioctl 6 status" \
+                 "CDTEST: sector 16 type 1 magic CD001" \
+                 "volume id \"VIRTIO9X-CD\"" \
+                 "CDRESULT found=1 header=1 status=1 secsize=2048 volsize=24 " \
+                 "pvd=1 pvdblocks=24 lblk=2048 term=1 mediach=0 match=1" \
+                 "CDTEST: done" "E2E-DONE"
+}
+
+t_aspi() {
+    # the ASPI manager: a client opens "SCSIMGR$", IOCTL-reads the entry point
+    # the documented way, and drives the SRB interface - HA_INQUIRY (twice,
+    # once with each word order of the far pointer, which is what the entry
+    # point's tolerance is for), GET_DEV_TYPE, an INQUIRY through
+    # SC_EXEC_SCSI_CMD, and an out of range host adapter.
+    run aspi --hotplug-scsi \
+        --file "$BUILD/vaspi.sys" --file "$BUILD/aspitest.exe" \
+        --file "$BUILD/serout.exe" \
+        --device "vaspi.sys DEBUG" --autoexec "@$ROOT/tests/e2e_aspi.txt"
+    expect aspi "VASPI: ASPI manager for virtio-scsi" \
+                "VASPI: 1 host adapter(s)" \
+                "ASPITEST: HA_INQUIRY (stack, segment first) status 01" \
+                "ASPITEST: HA_INQUIRY (stack, offset first) status 01" \
+                "manager \"virtio9x VASPI\"" \
+                "ASPITEST: EXEC_SCSI INQUIRY status 01" \
+                "ASPIRESULT entry=1 inquiry=1 order2=1 adapters=1 devtype=1 " \
+                "exec=1 targettype=0 badha=1" \
+                "ASPITEST: done" "E2E-DONE"
+}
+
 t_rng() {
     run rng --role rng \
         --file "$BUILD/vrng.sys" --file "$BUILD/rngtest.exe" --file "$BUILD/serout.exe" \
@@ -356,7 +425,7 @@ grep -E "image .* = " "$BUILD/ci-build.log" | sed 's/^/  /'
 
 # serial is not in the default list yet: the driver comes up and
 # writes, but nothing is verified end to end (STATUS.md)
-wanted="${*:-probe blk scsi rng i13 vnet pkt v9p flat vfat 9pfat input mouse e820 gpu gpu_sync}"
+wanted="${*:-probe blk scsi disk4k cdrom aspi rng i13 vnet pkt v9p flat vfat 9pfat input mouse e820 gpu gpu_sync}"
 for t in $wanted; do
     echo "--- $t ---"
     "t_$t"

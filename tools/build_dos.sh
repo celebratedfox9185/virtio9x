@@ -75,16 +75,23 @@ build_resident_objs() {
 build_driver() {
     local name="$1"; shift
     local extra="$*"
-    local arena=${VQ_ARENA_BYTES:-33280}
 
     echo "  CC   dos/blk/vblk_drv.c -> $name.sys"
-    $CC $CFLAGS_DRV -DVQ_ARENA_BYTES=$arena $extra \
+    $CC $CFLAGS_DRV $extra \
         -fo="$BUILD/d_vblk_drv.obj" "$ROOT/dos/blk/vblk_drv.c"
     echo "  ASM  dos/common/drvhdr.asm"
     nasm -f obj -o "$BUILD/d_drvhdr.obj" "$ROOT/dos/common/drvhdr.asm"
     echo "  LINK $name.sys"
+    # The queue arena is NOT in the image: the driver reserves memory past its
+    # own end at INIT and hands that to vq_set_arena(), so vq.c is built with
+    # no static arena.  It used to be the other way round, and at 65 487 of
+    # 65 536 bytes the image had no room left for the block-size work (a DOS
+    # .SYS is one 64K segment and DOS truncates anything larger without a
+    # word).  The resident footprint is the same; the code segment is what
+    # gained the room.
     local objs=""
     for f in $sources_common; do
+        [ "$f" = "vq" ] && continue
         [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
     done
     wlink format raw bin \
@@ -94,6 +101,7 @@ build_driver() {
         file "$BUILD/d_drvhdr.obj" \
         file "$BUILD/d_asm16.obj" \
         $objs \
+        file "$BUILD/d_vq_noarena.obj" \
         file "$BUILD/d_vblk_drv.obj" \
         > "$BUILD/$name.link.log" 2>&1 || { cat "$BUILD/$name.link.log"; return 1; }
     check_image_size "$BUILD/$name.sys"
@@ -235,6 +243,100 @@ build_vnet() {
         > "$BUILD/vnet.link.log" 2>&1 || { cat "$BUILD/vnet.link.log"; return 1; }
     check_image_size "$BUILD/vnet.sys"
     ls -l "$BUILD/vnet.sys"
+}
+
+# VCDROM.SYS - a virtio-scsi CD-ROM as a DOS CD-ROM device driver: the
+# MSCDEX character device interface (dos/scsi/vcdrom_drv.c) over the
+# virtio-scsi front end (dos/common/vscsi.c) over the legacy transport.  Its
+# request queue ring does not fit the 64K segment next to the code, so the
+# driver reserves resident memory for it (vq.c is built with no static arena)
+# and hands it to the allocator at INIT - the VIRTCON.SYS arrangement.
+build_vcdrom() {
+    echo "  CC   dos/scsi/vcdrom_drv.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vcdrom_drv.obj" "$ROOT/dos/scsi/vcdrom_drv.c"
+    echo "  ASM  dos/scsi/vcdrom_hdr.asm"
+    nasm -f obj -o "$BUILD/d_vcdrom_hdr.obj" "$ROOT/dos/scsi/vcdrom_hdr.asm"
+    echo "  LINK vcdrom.sys"
+    local objs=""
+    for f in $sources_common; do
+        [ "$f" = "vq" ] && continue
+        [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
+    done
+    wlink format raw bin \
+        order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
+        name "$BUILD/vcdrom.sys" \
+        option map="$BUILD/vcdrom.map", nodefaultlibs \
+        file "$BUILD/d_vcdrom_hdr.obj" \
+        file "$BUILD/d_asm16.obj" \
+        $objs \
+        file "$BUILD/d_vq_noarena.obj" \
+        file "$BUILD/d_vcdrom_drv.obj" \
+        > "$BUILD/vcdrom.link.log" 2>&1 || { cat "$BUILD/vcdrom.link.log"; return 1; }
+    check_image_size "$BUILD/vcdrom.sys"
+    ls -l "$BUILD/vcdrom.sys"
+}
+
+# VASPI.SYS - the ASPI manager: a character device ("SCSIMGR$") whose
+# IOCTL-read hands a client the address of the SRB entry point, and the SRB
+# commands themselves over the same virtio-scsi front end.  Same arena
+# arrangement as VCDROM.SYS.
+build_vaspi() {
+    echo "  CC   dos/scsi/vaspi_drv.c"
+    $CC $CFLAGS_DRV -fo="$BUILD/d_vaspi_drv.obj" "$ROOT/dos/scsi/vaspi_drv.c"
+    echo "  ASM  dos/scsi/vaspi_hdr.asm"
+    nasm -f obj -o "$BUILD/d_vaspi_hdr.obj" "$ROOT/dos/scsi/vaspi_hdr.asm"
+    echo "  LINK vaspi.sys"
+    local objs=""
+    for f in $sources_common; do
+        [ "$f" = "vq" ] && continue
+        [ -f "$BUILD/d_$f.obj" ] && objs="$objs file $BUILD/d_$f.obj"
+    done
+    wlink format raw bin \
+        order clname HEADER clname DATA clname BSS clname CODE clname ZZZ \
+        name "$BUILD/vaspi.sys" \
+        option map="$BUILD/vaspi.map", nodefaultlibs \
+        file "$BUILD/d_vaspi_hdr.obj" \
+        file "$BUILD/d_asm16.obj" \
+        $objs \
+        file "$BUILD/d_vq_noarena.obj" \
+        file "$BUILD/d_vaspi_drv.obj" \
+        > "$BUILD/vaspi.link.log" 2>&1 || { cat "$BUILD/vaspi.link.log"; return 1; }
+    check_image_size "$BUILD/vaspi.sys"
+    ls -l "$BUILD/vaspi.sys"
+}
+
+# CDTEST.EXE - the MSCDEX client side of the CD-ROM test: it finds the
+# driver's device header (Microsoft's documented path: open the device, IOCTL
+# 4402h), asks the driver for the header address and drives it exactly the way
+# MSCDEX does (the IOCTL group and READ LONG), then reads the ISO-9660 primary
+# volume descriptor off the disc through it
+build_cdtest() {
+    echo "  CC   dos/tools/cdtest.c"
+    $CC $CFLAGS -fo="$BUILD/cdtest.obj" "$ROOT/dos/tools/cdtest.c"
+    echo "  ASM  dos/tools/drvcall.asm"
+    nasm -f obj -o "$BUILD/drvcall.obj" "$ROOT/dos/tools/drvcall.asm"
+    echo "  LINK cdtest.exe"
+    wlink system dos name "$BUILD/cdtest.exe" option map="$BUILD/cdtest.map" \
+        file "$BUILD/cdtest.obj" file "$BUILD/drvcall.obj" \
+        file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/cdtest.link.log" 2>&1 || { cat "$BUILD/cdtest.link.log"; return 1; }
+    ls -l "$BUILD/cdtest.exe"
+}
+
+# ASPITEST.EXE - the ASPI client side: get the entry point the documented way
+# (open "SCSIMGR$", IOCTL-read the address), then HA_INQUIRY, GET_DEV_TYPE and
+# EXECUTE_SCSI commands against the SRB interface
+build_aspitest() {
+    echo "  CC   dos/tools/aspitest.c"
+    $CC $CFLAGS -fo="$BUILD/aspitest.obj" "$ROOT/dos/tools/aspitest.c"
+    echo "  ASM  dos/tools/drvcall.asm"
+    nasm -f obj -o "$BUILD/drvcall.obj" "$ROOT/dos/tools/drvcall.asm"
+    echo "  LINK aspitest.exe"
+    wlink system dos name "$BUILD/aspitest.exe" option map="$BUILD/aspitest.map" \
+        file "$BUILD/aspitest.obj" file "$BUILD/drvcall.obj" \
+        file "$BUILD/util.obj" file "$BUILD/asm16.obj" \
+        > "$BUILD/aspitest.link.log" 2>&1 || { cat "$BUILD/aspitest.link.log"; return 1; }
+    ls -l "$BUILD/aspitest.exe"
 }
 
 # the packet driver client test (talks to VNET.SYS through INT 0x60)
@@ -572,6 +674,17 @@ i13test)
     build_resident_objs
     build_i13test
     ;;
+vcdrom)
+    build_resident_objs
+    build_vcdrom
+    build_cdtest
+    ;;
+vaspi)
+    build_resident_objs
+    build_vaspi
+    build_common
+    build_aspitest
+    ;;
 nettest)
     build_common
     build_nettest
@@ -639,8 +752,12 @@ all)
     build_vnet
     build_pkttest
     build_v9pfat
+    build_vcdrom
+    build_cdtest
+    build_vaspi
+    build_aspitest
     ;;
 *)
-    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|vrng|vserial|vnet|i13test|nettest|v9p|vfat|v9pfat|flattest|e820|vgpu|input|vmouse]"; exit 2;;
+    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|vrng|vserial|vnet|vcdrom|vaspi|i13test|nettest|v9p|vfat|v9pfat|flattest|e820|vgpu|input|vmouse]"; exit 2;;
 esac
 echo "=== done ==="

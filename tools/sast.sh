@@ -1,11 +1,16 @@
 #!/bin/bash
-# sast.sh - static checks: generic analysers plus the project's own rules.
+# sast.sh - static checks: generic analysers plus the project's own checks.
 #
 #   tools/sast.sh          # everything that is installed
-#   tools/sast.sh --quick  # only the cheap checks (python syntax + pitfalls)
+#   tools/sast.sh --quick  # only the cheap ones (python syntax, the pitfall
+#                          # rules, the docs, the images, the test wiring)
 #
 # Tools that are not installed are skipped with a note, so this runs on a bare
-# box as well as in CI.
+# box as well as in CI.  The three checks that need nothing but python3 -
+# tools/check_pitfalls.py (the rules that each came out of a real bug),
+# tools/check_images.py (what a loader will see in what the build produced)
+# and tools/check_tests.py (the suite's own wiring) - always run, because a
+# clean checkout is exactly where they are worth the most.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,20 +20,20 @@ quick=0
 [ "${1:-}" = "--quick" ] && quick=1
 
 note() { printf '  %-22s %s\n' "$1" "$2"; }
+failed() { note "$1" "FAILED"; rc=1; }
 
 echo "=== static checks ==="
 
 # 1. our own pitfall rules (always)
 python3 tools/check_pitfalls.py || rc=1
 
-# 2. python syntax of the test rigs
+# 2. python syntax of the test rigs and the tools
 if command -v python3 > /dev/null; then
     if python3 -m py_compile tests/*.py tools/*.py 2> /tmp/pyc.err; then
         note "python -m py_compile" "ok"
     else
-        note "python -m py_compile" "FAILED"
         cat /tmp/pyc.err
-        rc=1
+        failed "python -m py_compile"
     fi
 fi
 
@@ -37,8 +42,30 @@ if python3 tools/check_docs.py --strict > /tmp/docs.txt 2>&1; then
     note "docs check" "ok"
 else
     cat /tmp/docs.txt
-    note "docs check" "FAILED (see above)"
-    rc=1
+    failed "docs check"
+fi
+
+# 2c. what a *loader* sees in what the build produced: a .SYS is a device
+#     header at offset 0, an image ends where its _resident_end says, a .MPD
+#     is a PE and a .VXD is an LE
+if python3 tools/check_images.py > /tmp/images.txt 2>&1; then
+    note "image check" "$(tail -1 /tmp/images.txt)"
+else
+    cat /tmp/images.txt
+    failed "image check"
+fi
+
+# 2d. the suite's own wiring: a test that is never called cannot fail
+if python3 tools/check_tests.py > /tmp/tests.txt 2>&1; then
+    note "test wiring" "$(tail -1 /tmp/tests.txt)"
+else
+    cat /tmp/tests.txt
+    failed "test wiring"
+fi
+
+if [ "$quick" = 1 ]; then
+    echo "=== static checks: $([ $rc = 0 ] && echo PASS || echo FAIL) (quick) ==="
+    exit $rc
 fi
 
 # 3. shell scripts
@@ -52,43 +79,78 @@ else
     note "shellcheck" "not installed (skipped)"
 fi
 
-# 4. C: cppcheck over both guest implementations
+# 4. C: cppcheck over every C file in the tree.  It is the only analyser that
+#    reads the 16-bit Watcom code at all, and --force makes it look at all
+#    configurations, which is what catches the arena macro variants.  The list
+#    of *directories* is discovered rather than written out, so a new one
+#    cannot end up unlinted (win9x/gpu, win9x/9p and win9x/test were, until
+#    this list stopped being hand written).
 if command -v cppcheck > /dev/null; then
-    # 16-bit Watcom code has no other analyser; --force makes cppcheck look at
-    # all configurations, which is what catches the arena macro variants
+    dirs=$(git ls-files '*.c' 2>/dev/null | xargs -r -n1 dirname | sort -u | tr '\n' ' ')
+    if [ -z "$dirs" ]; then
+        dirs="dos win9x"
+    fi
     out=$(cppcheck --quiet --force --enable=warning,portability \
         --inline-suppr --error-exitcode=0 \
         -I dos/inc -I win9x/inc \
         --suppress=missingIncludeSystem \
         --suppress=unusedFunction \
-        dos/common dos/blk dos/net dos/tools win9x/common win9x/scsi 2>&1)
+        $dirs 2>&1)
     if printf '%s' "$out" | grep -qE "error|warning"; then
         printf '%s\n' "$out" | head -40
-        rc=1
-        note "cppcheck" "issues (see above)"
+        failed "cppcheck"
     else
-        note "cppcheck" "ok"
+        note "cppcheck" "ok ($(printf '%s' "$dirs" | wc -w) source dir(s))"
     fi
 else
     note "cppcheck" "not installed (skipped)"
 fi
 
-# 5. 32-bit code also has to survive gcc's warnings (a second opinion that is
-#    stricter about the C itself, even though it cannot build the DOS images)
-if command -v gcc > /dev/null && [ "$quick" = 0 ]; then
-    if gcc -fsyntax-only -std=gnu99 -Wall -Wextra -Wno-unused-parameter \
-           -Wno-sign-compare -I win9x/inc win9x/common/virtio32.c 2> /tmp/gcc.err
-    then
-        note "gcc -fsyntax-only" "ok (virtio32.c)"
-    else
-        # the 32-bit core uses __cdecl and Watcom-isms; only report hard errors
-        if grep -q "error:" /tmp/gcc.err; then
-            head -20 /tmp/gcc.err
-            note "gcc -fsyntax-only" "errors (see above)"
-            rc=1
-        else
-            note "gcc -fsyntax-only" "warnings only (ok)"
+# 5. gcc as a second, stricter opinion on the C itself.  It cannot *build*
+#    this code (it does not have Watcom's __cdecl, its `pragma aux`, or a
+#    16-bit int), so the Watcom keywords are defined away and this is a syntax
+#    and warning pass with path analysis added (-fanalyzer), over the files it
+#    can parse.  The files that need the closed DDK or a Watcom header are
+#    counted as skipped: a pass that silently analyses nothing would be worse
+#    than one that says so.
+if command -v gcc > /dev/null; then
+    checked=0
+    skipped=0
+    watcom=0
+    bad=0
+    for f in $(git ls-files '*.c' 2>/dev/null); do
+        case "$f" in dos/*|win9x/*) ;; *) continue ;; esac
+        out=$(gcc -fsyntax-only -fanalyzer -std=gnu99 \
+              -D__cdecl= -D__far= -D__int64="long long" \
+              -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+              -Wno-unknown-pragmas -Wno-unused-but-set-variable \
+              -I dos/inc -I win9x/inc "$f" 2>&1)
+        if printf '%s' "$out" | grep -q "fatal error"; then
+            skipped=$((skipped + 1))
+            continue
         fi
+        checked=$((checked + 1))
+        # The one thing gcc calls an error here that is a Watcom *extension*
+        # and not a bug: a VxD's DDB carries `(u32)Vxd_Control_Entry` in a
+        # static initializer, i.e. a function address cast to an integer,
+        # which gcc does not accept and Watcom does.  Everything else is
+        # reported.
+        errs=$(printf '%s\n' "$out" | grep -E "error:|\[-Wanalyzer" | \
+               grep -v "initializer element is not constant")
+        if printf '%s' "$out" | grep -q "initializer element is not constant"; then
+            watcom=$((watcom + 1))
+        fi
+        if [ -n "$errs" ]; then
+            printf '  %s\n' "$f"
+            printf '%s\n' "$errs" | head -6
+            bad=$((bad + 1))
+        fi
+    done
+    if [ "$bad" = 0 ]; then
+        note "gcc -fanalyzer" \
+             "ok ($checked file(s); $skipped need the DDK or a Watcom header, $watcom use a Watcom-only initializer)"
+    else
+        failed "gcc -fanalyzer ($bad file(s), see above)"
     fi
 fi
 

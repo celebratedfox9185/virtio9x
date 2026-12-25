@@ -1,8 +1,12 @@
 # virtio9x roadmap - where the pack is, and what is worth building next
 
-Status date: 2026-12-25 (previous revision 2026-12-22; the deltas since then are
-marked *new* / *done* below, so the reasoning of the older revision stays
-readable).  This is the planning document for the driver pack: what exists,
+Status date: 2026-12-25 round 6 (previous revision 2026-12-25 round 5; the
+deltas since then are marked *new* / *done* below, so the reasoning of the older
+revision stays readable).  Round 6 closed the three things round 5 named as
+missing above `VSCSI.SYS` - the ASPI manager, the CD-ROM/`MSCDEX` layer and
+devices whose logical blocks are not 512 - and added the static checks that go
+with them (`tools/check_images.py`, `tools/check_tests.py`, three new pitfall
+rules, cppcheck and `gcc -fanalyzer` over the whole tree, `make check`).  This is the planning document for the driver pack: what exists,
 what the constraints are, and in which order the remaining virtio devices are
 worth doing for **DOS** (FreeDOS / MS-DOS, 16-bit real mode) and **Windows
 95/98/Me** (32-bit VxD / `.MPD`).
@@ -20,7 +24,7 @@ everything (tools, media, the installed 98 SE image, the QMP tricks, the traps):
 |---|---|---|
 | virtio transport | **done**, verified: legacy 0.9.5 PCI (`dos/common/vq.c`) *and* virtio 1.0 (`dos/common/virtio1.c`) with the unreal-mode window above 1 MB (`dos/common/flat16.asm`) | **done**, verified on the machine: the same two transports in `win9x/common/virtio32.c` (capability walk, MMIO, VERSION_1/FEATURES_OK, per-queue addresses), MMIO mapped with `_MapPhysToLinear` |
 | virtio-blk | **done** (`VBLK.SYS`: drive letter, MBR + extended partitions, BPB; INT 13h hook opt-in) | **builds** — `vblk9x.mpd` links as a SCSIPORT miniport that translates CDBs; not loaded, because the *whole* IOS path is blocked (next row) |
-| virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7) | **builds, installed, not loaded** — the .MPD and its `.INF` are in place and the registry node survives a boot; IOS never calls the entry point, and the reason is now known: this 98 SE install **enumerates no PCI function at all** (`STATUS.md`, `docs/win9x-plan.md`) |
+| virtio-scsi | **done** (`VSCSI.SYS`, targets 0-7, disks of 512/2048/4096 byte blocks) **and the two drivers above it** (2026-12-25, round 6): `VCDROM.SYS` (a CD-ROM for `MSCDEX`) and `VASPI.SYS` (an ASPI manager, i.e. pass-through) — `dos/scsi/README.md`, `STATUS.md` round 6 | **builds, installed, not loaded** — the .MPD and its `.INF` are in place and the registry node survives a boot; IOS never calls the entry point, and the reason is now known: this 98 SE install **enumerates no PCI function at all** (`STATUS.md`, `docs/win9x-plan.md`) |
 | virtio-rng | **done** (`VRNG.SYS`, `VRNG$` character device) | **builds** — `vrng9x.vxd`, no imports (VMM services only); the loader question that blocked every VxD was answered 2026-12-23 (`DDB_Prev`), so it is expected to run, but it has not been re-run since |
 | virtio-net | **done** (`VNET.SYS`, Crynwr packet driver on INT 60h, ARP round trip verified) | **loads on the machine** — `vnet9x.sys`, an NDIS 4.0 miniport (PE32, generated import library); `tests/win9x_net.sh` PASSes at the `DriverEntry`/`NdisMRegisterMiniport` line.  Adapter bring-up (PCI function, MAC, poll timer) and any packet traffic are the next observation |
 | virtio-serial / console | **one direction** — `VIRTCON.SYS` comes up, both queues, and its write reaches the host (`--serial-file` receives `VIRTCON: driver ready`); host -> guest and the boot's trip to AUTOEXEC are still open | **builds** — `vscon9x.vxd` (greeting + PING/PONG from a VMM time-out); not re-run since the loader was fixed |
@@ -93,6 +97,8 @@ last round exposed:
 | **the 9x GPU re-present from the VMM time-out** | it starts failing after the first present (`control queue failed (2)` on `SET_SCANOUT`) while the picture stays up.  The test rides on the first present; the real driver will present from `EndAccess`, so this has to be steady before the DDI sits on it (`docs/virtio-gpu.md` §5.4) | S |
 | **re-run the three 9x VxDs the loader bug hid** (`vrng9x.vxd`, `vscon9x.vxd`, and `vinput9x.vxd`'s event path) | the loader was fixed on 2026-12-23 and the GPU/9P VxDs have run since; the other three have not been re-run, so their rows still say "builds" | S each |
 | **virtio-rng's intermittent failure on DOS** | it is the pack's only *verified* driver that is not reliable: about one boot in three returns a short read (`RNGDATA` 5 or 11 bytes, `RNGRESULT ok=0`) or never completes.  It is also now the suite's only flaky test, so it will be visible on every CI run (see `STATUS.md` round 3 for the two bugs already fixed on the way and the DEBUG run that separates the remaining two causes) | S |
+| **a disk and a CD-ROM on one virtio-scsi controller** (2026-12-25) | `VSCSI.SYS` and `VCDROM.SYS` each program the request queue of the controller they find, and bringing a device up *resets* it, which invalidates every queue on that device - so today one controller serves one of them.  A disk and a CD-ROM on one controller is the common real layout, and the shape of the fix is known and cheap: one driver image with **two device headers** (a block device and the MSCDEX character device), which is what the MSCDEX specification itself describes for a driver that supports several drives.  A virtio-scsi device also has several request queues, but a reset clears all of them, so two *images* cannot share one controller - one image, two headers, is the answer | M |
+| **the 9x half of the 4Kn work** (2026-12-25) | `win9x/scsi/vscsi9x.c` now reads the device's block length once and refuses a request whose CDB would move more than the SRB's buffer holds (memory corruption is a worse answer than an error), but the *positive* half - the 512-to-4096 translation through a bounce block, which `dos/blk/vblk_drv.c` does - is not written.  It needs the miniport to load first (`HKLM\Enum`, the item above), because a translation nobody can run is a guess | M |
 
 ### Tier 1 - highest value per effort
 
@@ -204,6 +210,22 @@ says so.
 
 ## 5. Infrastructure to build along the way
 
+* ~~**the static checks**~~ **done 2026-12-25 (round 6)**: `tools/sast.sh`
+  (which CI's `sast` job runs) now runs three project tools plus two generic
+  analysers, and `make lint` / `make check` / `tools/install_hooks.sh` are the
+  ways in.  The three project tools: `tools/check_pitfalls.py` (the rules that
+  each came out of a real bug - the round-6 addition is ASM-SEGMENT, the
+  `push cs` return frame that a missing `segment` directive breaks),
+  `tools/check_images.py` (what a *loader* sees in what the build produced:
+  the device header at offset 0, the image ending where `_resident_end` says,
+  `.MPD` = PE and `.VXD` = LE) and `tools/check_tests.py` (the suite's own
+  wiring: a name in the default list with no function behind it fails
+  silently, an artefact no build function in the `all` case produces does not
+  exist, an `e2e_*.txt` nobody uses is a deleted test's data).  The generic
+  ones now cover the whole tree rather than a hand-written list of
+  directories - cppcheck over every C file, and `gcc -fsyntax-only -fanalyzer`
+  over the ones gcc can parse (53 of them; the 4 that need the closed DDK and
+  the 6 that use a Watcom-only initializer are counted, not silently skipped).
 * ~~**q35 / PCIe test matrix**~~ **started 2026-12-25**: `tests/run_all.sh`
   takes `MACHINE=q35` and CI runs the DOS suite on both machine types.  This is
   the evidence the whole q35 section above needs, and it is one environment

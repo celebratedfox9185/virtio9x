@@ -3,9 +3,11 @@
 # Three things run on every push and pull request:
 #
 #   dos-tests   build the DOS drivers and tools, then boot FreeDOS in QEMU and
-#               check what the drivers really did: probe, blk, scsi, rng, i13,
-#               vnet, pkt, v9p, flat, vfat, 9pfat, input, mouse, e820, gpu,
-#               gpu_sync (input needs only QEMU's own virtio-input device, with
+#               check what the drivers really did: probe, blk, scsi, disk4k,
+#               cdrom, aspi, rng, i13, vnet, pkt, v9p, flat, vfat, 9pfat,
+#               input, mouse, e820, gpu, gpu_sync (disk4k is a device whose
+#               logical blocks are 4096 and cdrom/aspi are the CD-ROM driver
+#               and the ASPI manager; input needs only QEMU's own virtio-input device, with
 #               the events coming from the host over QMP; the two gpu tests
 #               take a screendump and compare it with the colour bars the guest
 #               says it drew, which needs no display and no extra package -
@@ -16,9 +18,16 @@
 #               go through a pcie-root-port that exists before the firmware
 #               runs (tests/dos_harness.py), because `device_add` onto `pcie.0`
 #               is refused and used to fail as "the driver found no device".
-#   sast        static analysis: project pitfall rules, the documentation check
-#               (a page that names a file the tree does not have, or a page no
-#               page links to), cppcheck, shellcheck, python syntax, secret scan
+#   sast        static analysis: the project's own pitfall rules (tools/
+#               check_pitfalls.py - every rule is a bug that happened), the
+#               documentation check (a page that names a file the tree does
+#               not have, or a page no page links to), the image check
+#               (a .SYS *is* a device header at offset 0, an image ends where
+#               its _resident_end says, a .MPD is a PE and a .VXD is an LE),
+#               the test wiring (a name in the suite's default list with no
+#               function behind it fails silently), cppcheck over every C file
+#               in the tree, gcc -fanalyzer over the ones gcc can parse,
+#               shellcheck, python syntax, a secret scan
 #   win9x-build compile-and-check for the 32-bit side: the import library
 #               generator's output is compared against the DDK's own
 #               scsiport.lib where a DDK is present, and the five VxDs that
@@ -82,6 +91,15 @@ jobs:
           echo "$HOME/tools/ow/binl" >> "$GITHUB_PATH"
       - name: build
         run: bash tools/build_dos.sh all
+      - name: check the images the build produced
+        env:
+          # reads the device header of every .SYS and the _resident_end in the
+          # .map beside it: a driver that claims memory past its own end has to
+          # agree with what the linker built
+          PYTHONPATH: .
+        run: |
+          python3 tools/check_images.py
+          python3 tools/check_tests.py
       - name: run the DOS test suite (${{ matrix.machine }})
         env:
           FD_BOOT: /root/dl/fd/144m/x86BOOT.img
@@ -138,6 +156,8 @@ jobs:
           # and still checks that wlink produced a PE a 9x loader can take
           DDKROOT: /nonexistent
         run: bash tests/win9x_check.sh
+      - name: check the 9x images (PE miniports, LE VxDs)
+        run: python3 tools/check_images.py
       - name: python test-rig syntax
         run: python3 -m py_compile tests/*.py
       - name: upload the miniport

@@ -318,6 +318,10 @@ int  scsi_inquiry(vdev_t *v, u8 target, u16 lun, u8 *out36);
 int  scsi_read_capacity(vdev_t *v, u8 target, u16 lun, u32 *last_lba, u32 *blklen);
 int  scsi_rw10(vdev_t *v, u8 target, u16 lun, int write, u32 lba, u16 blocks,
                rmaddr buf, scsi_result *res);
+int  scsi_rw_blocks(vdev_t *v, u8 target, u16 lun, int write, u32 lba,
+                    u16 blocks, u16 blklen, rmaddr buf, scsi_result *res);
+int  scsi_passthru(vdev_t *v, u8 target, u16 lun, u8 *cdb, u8 cdblen,
+                   rmaddr buf, u32 len, u8 dir, scsi_result *res);
 int  scsi_test_unit_ready(vdev_t *v, u8 target, u16 lun, scsi_result *res);
 int  scsi_sync_cache(vdev_t *v, u8 target, u16 lun);
 

@@ -198,6 +198,23 @@ u32 rm_phys(u16 seg, u16 off)
     return phys_of(seg, off);
 }
 
+/* Advance a segment:offset pointer by a byte count.
+ *
+ * The linear address is what the caller - and the device, which is handed a
+ * physical address and a length - actually means, so the pointer is kept
+ * normalised (the offset never grows past 15) and adding bytes can never wrap
+ * a 64K boundary.  Callers that instead do `off += bytes` inside one segment
+ * have to test for the wrap themselves, and one of them got it wrong (the
+ * block driver's disk_io returns -2 rather than reading past the end of the
+ * caller's segment); this is the primitive that has no such case. */
+void rm_add(rmaddr *a, u32 bytes)
+{
+    u32 lin = phys_of(a->seg, a->off) + bytes;
+
+    a->seg = (u16)(lin >> 4);
+    a->off = (u16)(lin & 0x0F);
+}
+
 /* How many bytes of a transfer buffer at seg:off can go into one virtio
  * request?  Limited by (a) the 64K segment wrap, (b) the 1M line (memory
  * above it is not ours to hand to a device while DOS has paging set up),

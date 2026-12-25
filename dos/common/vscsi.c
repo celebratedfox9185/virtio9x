@@ -232,9 +232,17 @@ int scsi_read_capacity(vdev_t *v, u8 target, u16 lun, u32 *last_lba, u32 *blklen
     return 0;
 }
 
-/* READ(10)/WRITE(10) with an arbitrary physical data buffer */
-int scsi_rw10(vdev_t *v, u8 target, u16 lun, int write, u32 lba,
-              u16 blocks, rmaddr buf, scsi_result *res)
+/* READ(10)/WRITE(10) in the device's own block length.
+ *
+ * The block length comes from READ CAPACITY and is part of the answer: a
+ * 512-byte assumption gives the wrong *amount* of data on any other device -
+ * a CD-ROM's 2048 byte blocks or a 4Kn disk's 4096 would have a quarter (or
+ * an eighth) of every block delivered into a buffer sized for 512 byte
+ * sectors, and the device would report a residual rather than an error.  So
+ * the length is a parameter and every front end passes the one the device
+ * reported; the transfer length of the request is blocks * blklen. */
+int scsi_rw_blocks(vdev_t *v, u8 target, u16 lun, int write, u32 lba,
+                   u16 blocks, u16 blklen, rmaddr buf, scsi_result *res)
 {
     u8 cdb[10];
 
@@ -246,8 +254,31 @@ int scsi_rw10(vdev_t *v, u8 target, u16 lun, int write, u32 lba,
     cdb[5] = (u8)lba;
     cdb[7] = (u8)(blocks >> 8);
     cdb[8] = (u8)blocks;
-    return scsi_cmd(v, target, lun, cdb, 10, buf, (u32)blocks * 512UL,
+    return scsi_cmd(v, target, lun, cdb, 10, buf, (u32)blocks * (u32)blklen,
                     write ? SCSI_DIR_OUT : SCSI_DIR_IN, res);
+}
+
+/* the 512 byte special case the block/INT 13h paths have always used */
+int scsi_rw10(vdev_t *v, u8 target, u16 lun, int write, u32 lba,
+              u16 blocks, rmaddr buf, scsi_result *res)
+{
+    return scsi_rw_blocks(v, target, lun, write, lba, blocks, 512, buf, res);
+}
+
+/* The pass-through layer, and the only one there is.
+ *
+ * A caller hands over a CDB it built itself (a scanner's SET WINDOW, a tape's
+ * READ, a CD writer's commands), the direction and the buffer; what comes
+ * back is the SCSI status and the sense bytes.  This deliberately goes
+ * through the very same path every read and write above uses - one chain
+ * built response-first, one poll, one sense/unit-attention retry - so
+ * "pass-through" cannot become a second, quietly different implementation of
+ * the transport.  ASPI's SC_EXEC_SCSI_CMD is this function; so is a block
+ * driver's IOCTL pass-through. */
+int scsi_passthru(vdev_t *v, u8 target, u16 lun, u8 *cdb, u8 cdblen,
+                  rmaddr buf, u32 len, u8 dir, scsi_result *res)
+{
+    return scsi_cmd(v, target, lun, cdb, cdblen, buf, len, dir, res);
 }
 
 int scsi_test_unit_ready(vdev_t *v, u8 target, u16 lun, scsi_result *res)

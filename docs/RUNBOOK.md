@@ -55,10 +55,14 @@ MACHINE=q35 tests/run_all.sh      # the same suite on the modern chipset
   and runs it headless; the COM1 log lands in `build/ci-<test>.log`, the console
   output in `build/ci-<test>.out`.
 * The harness (`tests/dos_harness.py`) takes
-  `--role blk|scsi|rng|net|serial|9p|9p1|gpu|input|virtiofs`,
+  `--role blk|scsi|scsi-cd|scsi4k|rng|net|serial|9p|9p1|gpu|input|virtiofs`,
   `--file build/x:NAME`, `--device "vblk.sys DEBUG"` (a CONFIG.SYS line),
   `--autoexec @tests/e2e_blk.txt`, `--disk-copy host:NAME`, `--hotplug-blk`,
-  `--hotplug-scsi`, `--hotplug-net`, `--serial FILE`, `--timeout N`, `--qmp PATH`.
+  `--hotplug-scsi [hd|cd|4k]`, `--hotplug-net`, `--serial FILE`, `--timeout N`,
+  `--qmp PATH`.  `hd` (the default) hot-plugs a 512 byte block disk, `cd` a
+  CD-ROM with an ISO the harness builds itself, `4k` a disk whose logical
+  blocks are 4096 - which is how the `cdrom`, `aspi` and `disk4k` tests get
+  their device.
   `--run` is for the tests with no AUTOEXEC of their own and may hold several
   commands, one per line (`--run $'VPROBE.EXE\nSEROUT.EXE E2E-DONE'`): a run
   ends when a `DONE` line appears on COM1, so ending with `SEROUT.EXE E2E-DONE`
@@ -282,6 +286,37 @@ safe).
 The complete 9x bundle — the one that *has* `VSCSI9X.MPD` and `VBLK9X.MPD` in
 it — is packed by `.forgejo/workflows/win9x-rig.yml`, whose runner is the
 machine that has the DDK: dispatch it with the `pack` input set.
+
+## The SCSI layer's three faces (2026-12-25)
+
+Three tests boot FreeDOS with one virtio-scsi device, all hot-plugged so the
+firmware never claims it (a device the BIOS is driving is one whose virtqueue a
+driver reset kills - see `dos/blk/vblk_drv.c`, and the first version of these
+tests hung before AUTOEXEC for exactly that reason):
+
+| Test | Device | Driver | Tool | What it proves |
+|---|---|---|---|---|
+| `scsi` | `--hotplug-scsi` (512 byte blocks, a FAT partition) | `VSCSI.SYS` | `VDIR.EXE` | DOS's own FAT driver mounts it: `free 3569 clusters` |
+| `disk4k` | `--hotplug-scsi 4k` (4096 byte blocks) | `VSCSI.SYS` | `VDIR.EXE` | the same, through the block translation: `bytes/sector 512 total 4081 free 4080 clusters` and `HELLO4K..TXT 23` |
+| `cdrom` | `--hotplug-scsi cd` (a `scsi-cd` with an ISO the harness builds) | `VCDROM.SYS` | `CDTEST.EXE` | the MSCDEX interface: the IOCTL group answers 2048, READ LONG returns the ISO-9660 volume descriptor (`CD001`, volume `VIRTIO9X-CD`, 24 blocks) and the driver's volume size matches the file system's |
+| `aspi` | `--hotplug-scsi` | `VASPI.SYS` | `ASPITEST.EXE` | the ASPI entry point (found by opening `SCSIMGR$` and IOCTL-reading it), HA_INQUIRY in both word orders, GET_DEV_TYPE, and an INQUIRY through `SC_EXEC_SCSI_CMD` |
+
+The device names matter: `VCDROM.SYS` copies its name from the `/D:` argument
+(default `VCDROM1 `) and `CDTEST.EXE` opens that name, exactly as MSCDEX does
+with its own `/D:`.  `CDTEST.EXE NAME=xxxx` overrides it on the tool's command
+line if a CONFIG.SYS line gives the driver a different one.
+
+```sh
+tests/run_all.sh cdrom aspi disk4k          # the three
+tests/dos_harness.py --hotplug-scsi cd --file build/vcdrom.sys --file build/cdtest.exe \
+    --device "vcdrom.sys DEBUG2" --autoexec @tests/e2e_cdrom.txt --timeout 120
+```
+
+`DEBUG2` on the device line makes the driver log every request it is given
+(`req cmd 3 unit 0`, `ioctl in fn 7 count 4`), which is what says whether a
+request that "did nothing" ever arrived - it is how the `drvcall.asm` segment
+bug above was found: the driver logged the commands DOS sent and *not* the ones
+the tool sent, because the tool died on the way back.
 
 ## The display tests (2026-12-25)
 

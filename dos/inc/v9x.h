@@ -122,6 +122,7 @@ void  ms_sleep(u16 ms);
 /* far memory, described by segment:offset */
 rmaddr rm_mk(u16 seg, u16 off);
 u32   rm_phys(u16 seg, u16 off);
+void  rm_add(rmaddr *a, u32 bytes);
 u32   xfer_chunk(u16 seg, u16 off, u32 want);
 u32   xfer_room(u16 seg, u16 off, u32 want);   /* like xfer_chunk, byte-granular */
 void  rmcpy(rmaddr dst, rmaddr src, u32 len);

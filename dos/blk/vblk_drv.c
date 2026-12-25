@@ -69,22 +69,38 @@ static void i13_install(void);
 #define BPB_AT          0x0B    /* where a boot sector keeps its BPB */
 #define MAX_DISKS       8
 #define MAX_VOLUMES     8
-#define SECTOR          512
+#define SECTOR          512     /* what virtio-blk always counts in */
+#define MAX_BLK         4096    /* the largest logical block we drive */
+#define DISK_XFER_MAX   0x8000UL /* bytes per virtio request (32K) */
 
+/* The unit of everything below is the *device's own logical block length*.
+ *
+ * It used to be 512 everywhere, and that is right for a virtio-blk device
+ * (whose capacity is always counted in 512 byte sectors) - but a virtio-scsi
+ * device states its own length in READ CAPACITY, and 2048 (a CD-ROM's) or
+ * 4096 (a 4Kn disk's) are just as real.  A driver that assumes 512 there
+ * asks for n blocks and offers a buffer sized for n*512: the device returns
+ * the first quarter (or eighth) of every block, reports a residual, and the
+ * drive's contents are silently wrong.  So a disk carries its block length, a
+ * volume carries the byte range it occupies in blocks, and a volume whose own
+ * BPB claims a *different* sector size is refused with a log line rather than
+ * exposed - DOS would ask for requests in a unit this driver could not
+ * translate. */
 typedef struct {
     u8  used;
     u8  kind;                   /* 0 = virtio-blk, 1 = virtio-scsi */
     u8  devidx;
     u8  target;
     u16 lun;
-    u32 nsectors;
+    u16 blklen;                 /* the device's logical block length */
+    u32 nsectors;               /* capacity, in 512 byte sectors */
 } disk_t;
 
 typedef struct {
     u8  used;
     u8  disk;                   /* index into disks[] */
-    u32 start_lba;
-    u32 nsectors;
+    u32 start_lba;              /* first 512 byte sector of the volume */
+    u32 nsectors;               /* its length, in 512 byte sectors */
     u8  bpb[BPB_LEN];
     u8  media;
 } vol_t;
@@ -94,7 +110,7 @@ static u16 n_disks;
 static vol_t  vols[MAX_VOLUMES];
 static u16 n_vols;
 static dosptr  bpb_list[MAX_VOLUMES];
-static u8      secbuf[SECTOR];
+static u8      secbuf[MAX_BLK];
 /* (two debug knobs used to sit here - "answer INT 13h AH=0 ourselves" and
  * "hook INT 13h even with no disks" - and nothing had read them for a long
  * time; the compiler's "defined but not referenced" warning was the only sign.
@@ -128,9 +144,9 @@ static u8  bios_ndrives;
 static u8  i13_extra;               /* disks with no BIOS equivalent */
 static u8  i13_drive_disk[16];      /* drive 0x80+n -> disk index, 0xFF none */
 
-static u8      readbuf[SECTOR];     /* sector scratch for the disk scan */
-static u8      bootbuf[SECTOR];
-static u8      ebrbuf[SECTOR];
+static u8      readbuf[MAX_BLK];    /* block scratch for the disk scan */
+static u8      bootbuf[MAX_BLK];
+static u8      ebrbuf[MAX_BLK];
 
 /* ------------------------------------------------------------------ *
  * small helpers
@@ -143,14 +159,6 @@ static u16 rd16(const u8 *p)
 static u32 rd32(const u8 *p)
 {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
-
-static void wr32be(u8 *p, u32 v)
-{
-    p[0] = (u8)(v >> 24);
-    p[1] = (u8)(v >> 16);
-    p[2] = (u8)(v >> 8);
-    p[3] = (u8)v;
 }
 
 static void wr32(u8 *p, u32 v)
@@ -207,56 +215,107 @@ static void dbg_scsi_err(u8 target, u16 lun, int rc, scsi_result *res,
 /* ------------------------------------------------------------------ *
  * disk I/O
  * ------------------------------------------------------------------ */
-static int disk_io(disk_t *d, int write, u32 lba, rmaddr buf, u16 count)
+/* One request to the device, in the device's own blocks. */
+static int disk_request(disk_t *d, int write, u32 blk, rmaddr buf, u16 nblk)
 {
     vdev_t *v = vdev_get(d->devidx);
-    u32 done = 0;
 
     if (!v)
         return -1;
-    while (done < count) {
-        u16 n = (u16)(count - done);
-        u32 bytes;
-        int rc;
+    if (d->kind == 0) {
+        /* virtio-blk's capacity and its requests are counted in 512 byte
+         * sectors whatever the device's "optimal I/O" size is, and its
+         * logical block length is 512 by definition */
+        return blk_rw(v, write, blk, 0, buf, nblk);
+    } else {
+        scsi_result res;
+        int rc = scsi_rw_blocks(v, d->target, d->lun, write, blk, nblk,
+                                d->blklen, buf, &res);
 
-        if (n > 64)                     /* keep a single request modest */
-            n = 64;
-        bytes = (u32)n * SECTOR;
-        if (d->kind == 0) {
-            rc = blk_rw(v, write, lba + done, 0, buf, n);
-        } else {
-            scsi_result res;
-            u8 cdb[10];
-
-            zero_bytes(cdb, sizeof(cdb));
-            cdb[0] = write ? 0x2A : 0x28;
-            /* the CDB's LBA field is big-endian (the wire format of the
-             * request header is little-endian - do not mix the two up) */
-            wr32be(&cdb[2], lba + done);
-            cdb[7] = (u8)(n >> 8);
-            cdb[8] = (u8)n;
-            rc = scsi_cmd(v, d->target, d->lun, cdb, 10, buf, bytes,
-                          write ? SCSI_DIR_OUT : SCSI_DIR_IN, &res);
-            if (rc == 0 && res.status != 0)
-                rc = 0x400 | res.status;
-            if (rc && dbg_level)
-                dbg_scsi_err(d->target, d->lun, rc, &res, lba, n);
-        }
-        if (rc)
-            return rc;
-        done += n;
-        if ((u32)buf.off + bytes > 0xFFFFUL)
-            return -2;                  /* would wrap its segment */
-        buf.off = (u16)(buf.off + bytes);
+        if (rc == 0 && res.status != 0)
+            rc = 0x400 | res.status;
+        if (rc && dbg_level)
+            dbg_scsi_err(d->target, d->lun, rc, &res, blk, nblk);
+        return rc;
     }
+}
+
+/* The block a 512 byte sector lives in, cached.
+ *
+ * DOS counts in 512 byte sectors and the BIOS counts in 512 byte sectors; a
+ * 4Kn device does not, so a sector is a *slice of a block* and one cached
+ * block turns eight consecutive sectors into one device request.  The block
+ * length of a device this driver drives is at most 4096 (it says so at scan
+ * time), which is what makes one staging buffer enough. */
+static u8  blk_stage[MAX_BLK];
+static u32 blk_stage_blk = 0xFFFFFFFFUL;
+
+static int stage_block(disk_t *d, u32 blk)
+{
+    if (blk_stage_blk == blk)
+        return 0;
+    if (disk_request(d, 0, blk, RMK(my_ds, (u16)(u32)blk_stage), 1))
+        return -1;
+    blk_stage_blk = blk;
     return 0;
 }
 
-static int disk_read_sector(disk_t *d, u32 lba, u8 *dst)
+/* One disk request in *512 byte sectors*, which is what DOS and the INT 13h
+ * hook have.
+ *
+ * The caller's buffer may be anywhere in the caller's segment, so it is moved
+ * with rm_add() rather than by adding to the offset: the linear address is
+ * what the device is given, and a buffer that reaches the end of its segment
+ * is a normal thing (the old `buf.off += bytes` refused that case with a -2,
+ * and a 64K buffer at offset 0xFFF0 does not actually wrap anything). */
+static int disk_io(disk_t *d, int write, u32 lba, rmaddr buf, u16 count)
 {
-    if (disk_io(d, 0, lba, RMK(my_ds, (u16)(u32)secbuf), 1))
+    u16 per = (u16)(d->blklen ? d->blklen / SECTOR : 1);
+
+    if (!vdev_get(d->devidx))
         return -1;
-    copy_bytes(dst, secbuf, SECTOR);
+
+    if (per <= 1) {
+        u32 done = 0;
+
+        while (done < count) {
+            u16 n = (u16)(count - done);
+            int rc;
+
+            if ((u32)n * SECTOR > DISK_XFER_MAX)
+                n = (u16)(DISK_XFER_MAX / SECTOR);   /* one request, modest */
+            rc = disk_request(d, write, lba + done, buf, n);
+            if (rc)
+                return rc;
+            done += n;
+            rm_add(&buf, (u32)n * SECTOR);
+        }
+        return 0;
+    }
+
+    /* the device's blocks are larger than a sector: translate, and write
+     * through a read-modify-write because a sector is part of a block */
+    {
+        u16 i;
+
+        for (i = 0; i < count; i++) {
+            u32 blk = lba / per;
+            u16 off = (u16)((lba % per) * SECTOR);
+
+            if (stage_block(d, blk))
+                return -1;
+            if (write) {
+                rmcpy(RMK(my_ds, (u16)(u32)blk_stage + off), buf, SECTOR);
+                if (disk_request(d, 1, blk, RMK(my_ds, (u16)(u32)blk_stage), 1))
+                    return -1;
+                blk_stage_blk = 0xFFFFFFFFUL;   /* the cache is now stale */
+            } else {
+                rmcpy(buf, RMK(my_ds, (u16)(u32)blk_stage + off), SECTOR);
+            }
+            rm_add(&buf, SECTOR);
+            lba++;
+        }
+    }
     return 0;
 }
 
@@ -298,7 +357,9 @@ static void default_bpb(u8 *bpb, u32 start, u32 nsec)
 static void add_volume(u8 diskidx, u32 start, u32 nsec)
 {
     vol_t *u;
+    disk_t *d = &disks[diskidx];
     u8 *boot = bootbuf;
+    u16 bps;
 
     dbg_puts("    add_volume lba ");
     dbg_dec(start);
@@ -315,9 +376,29 @@ static void add_volume(u8 diskidx, u32 start, u32 nsec)
     u->nsectors = nsec;
     u->media = 0xF8;
 
-    if (disk_read_sector(&disks[diskidx], start, boot) == 0 &&
-        boot[510] == 0x55 && boot[511] == 0xAA &&
-        rd16(&boot[BPB_AT + BPB_BYTES_PER_SECTOR]) >= 512) {
+    bps = 0;
+    if (disk_io(d, 0, start, RMK(my_ds, (u16)(u32)boot), 1) == 0 &&
+        boot[510] == 0x55 && boot[511] == 0xAA)
+        bps = rd16(&boot[BPB_AT + BPB_BYTES_PER_SECTOR]);
+
+    if (bps > SECTOR && bps <= MAX_BLK) {
+        /* The volume's own BPB says its sectors are larger than the 512 byte
+         * sectors DOS counts in.  A FAT volume like that is *legal*, and a
+         * real 4Kn disk ships one - but this DOS cannot mount it: measured,
+         * a 4096 byte sector FAT12 volume hangs the FreeDOS kernel at device
+         * init (STATUS.md), so a driver that exposed one would take the
+         * machine down rather than give it a drive.  It is refused with a log
+         * line, and the volume at 512 byte sectors above is what DOS can
+         * really use. */
+        dbg_puts("    volume at lba ");
+        dbg_dec(start);
+        dbg_puts(": sectors of ");
+        dbg_dec(bps);
+        dbg_puts(" bytes; this DOS mounts only 512 (see STATUS.md): skipped\n");
+        return;
+    }
+
+    if (bps == SECTOR) {
         copy_bytes(u->bpb, &boot[BPB_AT], BPB_LEN);
         u->media = boot[BPB_AT + BPB_MEDIA_DESC];
         if (u->media < 0xF0)
@@ -362,14 +443,17 @@ static void add_volume(u8 diskidx, u32 start, u32 nsec)
 
 /* one disk: partition table (with extended partitions followed) or the
  * whole thing */
-/* does this sector start with a plausible BPB (a formatted volume)? */
+/* does this sector start with a plausible BPB (a formatted volume) in the
+ * unit DOS will ask in?  MBR partition LBAs are 512 byte units however the
+ * device counts, and this driver translates to the device's blocks itself, so
+ * a volume whose own BPB says "512 bytes per sector" is one DOS can mount. */
 static int has_bpb(const u8 *sec)
 {
     u16 bps = rd16(&sec[BPB_AT + BPB_BYTES_PER_SECTOR]);
     u8  spc = sec[BPB_AT + BPB_SECTORS_PER_CLUSTER];
     u8  nfat = sec[BPB_AT + BPB_NUM_FATS];
 
-    if (bps < 512 || bps > 4096)
+    if (bps != SECTOR)
         return 0;
     if (!spc || (spc & (spc - 1)) || spc > 128)
         return 0;
@@ -391,8 +475,10 @@ static void scan_disk(u8 diskidx)
     dbg_dec(diskidx);
     dbg_puts(" (");
     dbg_dec(d->nsectors);
-    dbg_puts(" sectors)\n");
-    if (disk_read_sector(d, 0, mbr)) {
+    dbg_puts(" sectors of 512, device blocks of ");
+    dbg_dec(d->blklen);
+    dbg_puts(")\n");
+    if (disk_io(d, 0, 0, RMK(my_ds, (u16)(u32)mbr), 1)) {
         dbg_puts("  disk read failed\n");
         return;
     }
@@ -437,7 +523,7 @@ static void scan_disk(u8 diskidx)
     for (i = 0; i < 4; i++) {
         u8 *e = &mbr[0x1BE + i * 16];
         u8 type = e[4];
-        u32 start = rd32(&e[8]);
+        u32 start = rd32(&e[8]);           /* 512 byte sectors, always */
         u32 count = rd32(&e[12]);
 
         if (!count || !start)
@@ -449,7 +535,7 @@ static void scan_disk(u8 diskidx)
             for (n = 0; n < 4 && base; n++) {
                 u8 *ebr = ebrbuf;
 
-                if (disk_read_sector(d, base, ebr))
+                if (disk_io(d, 0, base, RMK(my_ds, (u16)(u32)ebr), 1))
                     break;
                 if (ebr[510] != 0x55 || ebr[511] != 0xAA)
                     break;
@@ -479,7 +565,7 @@ static void scan_disk(u8 diskidx)
         {
             u8 *probe = ebrbuf;
 
-            if (disk_read_sector(d, start, probe) == 0 &&
+            if (disk_io(d, 0, start, RMK(my_ds, (u16)(u32)probe), 1) == 0 &&
                 has_bpb(probe) && probe[510] == 0x55 && probe[511] == 0xAA)
                 add_volume(diskidx, start, count);
             else if (dbg_level) {
@@ -543,6 +629,8 @@ static void drv_init(rmaddr h)
     u16 ver;
     u16 cfgseg = rh16(h, RH_BPBLIST + 2);
     u16 cfgoff = rh16(h, RH_BPBLIST);
+    u16 img_paras, arena_paras, arena_seg;
+    u32 arena_bytes;
 
     my_ds = seg_cs();
     dbg_port = 0;
@@ -553,6 +641,32 @@ static void drv_init(rmaddr h)
         if (config_has(cfgseg, cfgoff, "DEBUG2"))
             dbg_level = 2;
     }
+
+    /* The queue ring does not live in the image: this driver reserves the
+     * memory after its own end at INIT (the INIT reply's end address is what
+     * keeps it) and hands it to the virtqueue allocator.  The ring used to be
+     * a static array in DGROUP and the image had 49 bytes of the 64K segment
+     * left - no room for a request path that knows the device's block length,
+     * which is what this driver now needs.  The resident footprint is the
+     * same; the code is what gained the room. */
+    {
+        u32 num = 1024UL;
+        u32 used_off = (18UL * num + 6UL + 4095UL) & ~4095UL;
+        u32 region = used_off + 4UL + 8UL * num;
+
+        arena_bytes = region + 0x3000UL;        /* + page align slack */
+    }
+    img_paras = (u16)(((u16)(u32)&resident_end + 15) / 16);
+    arena_paras = (u16)((arena_bytes + 15UL) / 16UL);
+    arena_seg = (u16)(my_ds + img_paras);
+    vq_set_arena(arena_seg, arena_bytes);
+    dbg_puts(V9X_TAG "arena ");
+    dbg_hex16(arena_seg);
+    dbg_puts(" ");
+    dbg_dec((u16)(arena_bytes >> 10));
+    dbg_puts("K, image ");
+    dbg_dec((u16)((u16)(u32)&resident_end));
+    dbg_puts(" bytes\n");
 
     ver = dos_version();
     dbg_puts("\n" V9X_TAG "virtio " V9X_WHAT " driver for DOS\n" V9X_TAG "dos ");
@@ -600,6 +714,7 @@ static void drv_init(rmaddr h)
             d->used = 1;
             d->kind = 0;
             d->devidx = (u8)i;
+            d->blklen = SECTOR;      /* virtio-blk counts in 512s, always */
             d->nsectors = v->capacity_lo;
             n_disks++;
             dbg_puts(V9X_TAG "virtio-blk ");
@@ -609,7 +724,7 @@ static void drv_init(rmaddr h)
             dbg_hex16(v->iobase);
             dbg_puts(" ");
             dbg_dec(v->capacity_lo);
-            dbg_puts(" sectors\n");
+            dbg_puts(" sectors of 512\n");
             scan_disk((u8)(n_disks - 1));
         } else if (WANT_SCSI(v->type)) {
             u8 target;
@@ -637,20 +752,19 @@ static void drv_init(rmaddr h)
                 if (scsi_read_capacity(v, target, 0, &last, &blklen) || !last)
                     continue;
                 /* The device's own logical block length is part of the
-                 * answer, and this driver is a 512 byte sector block device
-                 * from top to bottom: DOS's block device interface and the
-                 * INT 13h hook both count 512 byte sectors, and the BPB it
-                 * hands out says so.  A device with another block length - a
-                 * CD-ROM's 2048, a 4Kn disk's 4096 - therefore cannot be
-                 * presented correctly: a READ(10) of n blocks returns
-                 * n*blklen bytes into a buffer this side sized for n*512, so
-                 * every sector would be a fraction of the one asked for.
-                 * Refuse it and say why, rather than expose a drive whose
-                 * contents are silently wrong. */
-                if (blklen != SECTOR) {
+                 * answer.  512 is the classic disk, 2048 is a CD-ROM and
+                 * 4096 is a 4Kn disk; all three can be driven, because the
+                 * whole request path below counts in the device's own blocks
+                 * and the BPB the volume's boot sector carries has to agree
+                 * with that (add_volume refuses one that does not).  A device
+                 * whose length is none of those is skipped rather than
+                 * driven with a length this driver has no buffer for. */
+                if (blklen != SECTOR && blklen != 2048 && blklen != MAX_BLK) {
                     dbg_puts(V9X_TAG "scsi ");
                     dbg_dec(target);
-                    dbg_puts(":0: not 512 byte blocks\n");
+                    dbg_puts(":0: block length ");
+                    dbg_dec(blklen);
+                    dbg_puts(" is not 512, 2048 or 4096: skipped\n");
                     continue;
                 }
                 d = &disks[n_disks];
@@ -660,13 +774,24 @@ static void drv_init(rmaddr h)
                 d->devidx = (u8)i;
                 d->target = target;
                 d->lun = 0;
-                d->nsectors = last + 1;
+                d->blklen = (u16)blklen;
+                /* the device counts in its own blocks; DOS counts in 512 byte
+                 * sectors, and one device request is one block */
+                if (last + 1 > 0x7FFFFFFFUL / (u32)(blklen / SECTOR)) {
+                    dbg_puts(V9X_TAG "scsi ");
+                    dbg_dec(target);
+                    dbg_puts(":0 is larger than the 32 bit sector count this driver has: skipped\n");
+                    continue;
+                }
+                d->nsectors = (last + 1) * (u32)(blklen / SECTOR);
                 n_disks++;
                 dbg_puts("  scsi ");
                 dbg_dec(target);
                 dbg_puts(":0 ");
                 dbg_dec(last + 1);
-                dbg_puts(" sectors\n");
+                dbg_puts(" blocks of ");
+                dbg_dec(blklen);
+                dbg_nl();
                 scan_disk((u8)(n_disks - 1));
             }
         }
@@ -691,7 +816,7 @@ static void drv_init(rmaddr h)
     }
 
     rh_set8(h, RH_NUNITS, (u8)n_vols);
-    rh_setptr(h, RH_ENDADDR, my_ds, (u16)(u32)&resident_end);
+    rh_setptr(h, RH_ENDADDR, (u16)(my_ds + img_paras + arena_paras), 0);
     rh_setptr(h, RH_BPBLIST, my_ds, (u16)(u32)&bpb_list[0]);
     rh_done(h, ST_DONE);
 
