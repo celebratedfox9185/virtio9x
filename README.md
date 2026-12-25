@@ -66,6 +66,9 @@ driver deploy, both over QMP, both headless), and the 9x driver tests:
 directory), `tests/win9x_input.sh`, `tests/win9x_console.sh`,
 `tests/win9x_net.sh`, `tests/win9x_miniport.sh` - with `tests/win9x_run.sh` as
 the wrapper that makes sure only one 9x VM holds the disk image at a time.
+`tests/media_check.sh` boots the release's **DOS floppy and DOS CD** (the only
+test of a boot image that measures anything, and the one that catches an El
+Torito catalog that every ISO reader accepts and no BIOS does).
 
 Known limits and open items are listed in `STATUS.md` (driver by driver) and
 `docs/ROADMAP.md` (what is worth building next, with effort estimates).
@@ -100,8 +103,10 @@ tests/win9x_install.py --restore-base  # images/win98se-base.img.xz (git-lfs)
 tests/win9x_deploy.py --install build/vscsi9x.mpd
 tests/win9x_deploy.py --start --hotplug-scsi build/scsi9x.img
 
-# the download bundles: tar.zst + zip per guest, with a MANIFEST.txt and the
-# documentation in each (CI makes the same four files after both builds pass)
+# the download bundles: tar.zst + zip per guest, plus installable media -
+# a 1.44 MB floppy image and an ISO - with a MANIFEST.txt and the docs in
+# each.  The DOS floppy and the DOS CD boot; the 9x ones carry the files.
+# (CI makes the same eight files after both builds pass.)
 tools/make_release.sh                  # -> build/release/ + SHA256SUMS
 ```
 
@@ -163,9 +168,12 @@ fails when a document names a file the tree does not have), `win9x-build` (the
 against `tests/win9x_scsiport_stubs.asm` because public CI cannot have the
 closed DDK, and still fails if the miniport is linked in the wrong format or
 its entry point loses its name) and `release`, which packs the **download
-bundles** — a `tar.zst` and a `zip` per guest, `tools/make_release.sh`, with a
-`MANIFEST.txt` and the documentation inside each — and uploads them; on a tag
-it attaches them to the release too (`docs/RUNBOOK.md` §7).
+bundles** — a `tar.zst` and a `zip` per guest, plus a **floppy image** and an
+**ISO** per guest so the drivers can be installed on a machine that has neither
+tar nor zstd (the DOS floppy and the DOS CD boot), packed by
+`tools/make_release.sh` from the same staged tree, with a `MANIFEST.txt` and the
+documentation inside each — and uploads them; on a tag it attaches them to the
+release too (`docs/RUNBOOK.md` §7).
 `tools/check_pitfalls.py` is where every rule that came out of a real bug
 lives, each with the reason it exists; `tools/check_images.py` reads back what
 the build produced (a `.SYS` *is* a device header at offset 0, an image ends

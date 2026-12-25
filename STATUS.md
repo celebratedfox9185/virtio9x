@@ -8,6 +8,91 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 8): the release gets media (a bootable floppy and CD)
+
+A `tar.zst` and a `zip` are a *release* but not an *install*: a DOS machine has
+no tar, no zip and no zstd, a 9x machine has no unzip before Windows is up, and
+neither can `git checkout` anything.  What they can be given is a floppy and a
+CD.  This round adds both to every release, from the same staged tree the
+archives are packed from.
+
+### What was added
+
+| Piece | Where | Verified by |
+|---|---|---|
+| `tools/mkmedia.py` - `floppy`: a 1.44 MB FAT12 image via mtools.  The DOS one carries the FreeDOS kernel and shell out of `$FD_BOOT` plus the drivers and a `FDCONFIG.SYS`; the 9x one is a data floppy | `tools/` | booted in QEMU (DOS) / `mdir` (both) |
+| `tools/mkmedia.py` - `iso`: a real ISO-9660 (level 2, `DOCS/`), written by hand - no genisoimage/xorriso anywhere here - and, for DOS, an **El Torito boot catalog** whose boot image is that floppy | `tools/` | `pycdlib` reads it back; QEMU boots the CD |
+| `tools/make_release.sh` builds both per side and fails the run if they cannot be built; `SHA256SUMS` and the Forgejo upload cover them; CI uploads `*.img` and `*.iso` | `tools/`, `.forgejo/workflows/ci.yml` | `tools/make_release.sh all` -> 8 files |
+| `tools/check_images.py` reads the media back the way a **BIOS** does: the floppy's boot record and BPB, and the ISO's El Torito chain end to end | `tools/` | `tools/sast.sh` (PASS) |
+
+The DOS floppy **boots a machine with the drivers already loaded**.  Its
+`AUTOEXEC.BAT` writes `V9X-MEDIA-BOOT-OK` to COM1, which is how the claim is
+measured rather than asserted: `tests/media_check.sh` boots the floppy with
+`-fda` and the CD with `-cdrom` (headless QEMU, COM1 to a file) and fails if
+that line does not turn up.  It runs in CI's `release` job, after the packing.
+The DOS CD carries the same files plus `DOCS/` and boots from the same floppy
+as its El Torito image.
+
+### What the measurements found
+
+**1. `VIRTCON.SYS` with no virtio-serial device does not return from INIT.**
+A floppy whose `FDCONFIG.SYS` loaded all eight drivers stopped dead at that
+line; booting each driver on its own in turn showed it was the only one (the
+other seven drop out cleanly and AUTOEXEC runs).  With a `virtio-serial-pci`
+device attached the same floppy boots.  This is the open item `README.md`
+already names for that driver (its host->guest direction), now with a boot
+that hangs on it as the symptom.  The shipped `FDCONFIG.SYS` therefore leaves
+the line **commented out**, with the reason written beside it, and the file is
+still on the disk.
+
+**2. Three off-by-ones in the El Torito boot record, each silent.**
+ECMA-119 puts the boot record descriptor's fields at `BP1` type, `BP2-6`
+`"CD001"`, `BP7` version, `BP8-39` boot system identifier - so in 0-based
+offsets the identifier is **7..38**, not 8..39 - and SeaBIOS looks for exactly
+`"CD001\x01EL TORITO SPECIFICATION"` with `strcmp`.  The catalog pointer is at
+offset **71** (`*(u32*)&buffer[0x47]`), not 72.  And the initial entry's *load
+RBA is the boot image's CD block number*, not a count of 512-byte units: it is
+what `genisoimage` writes (`get_733(de->isorec.extent)`) and what SeaBIOS reads
+(`dop.lba = lba`, with the floppy emulation adding `op->lba / 4`).  With all
+three wrong the ISO was valid ISO-9660, `pycdlib` listed its files happily, and
+SeaBIOS printed `Booting from DVD/CD...` and jumped into whatever was four
+times too far into the disc (`handle_05` in a loop in the debug log).  Each is
+now checked by `tools/check_images.py`.
+
+**3. A slice assignment to a `bytearray` that is a different length *resizes*
+it.**  `val[4:4+23] = b"virtio9x boot catalog"` (21 bytes) took two bytes off
+the 32-byte validation entry - and then `val[30]` raised `IndexError`.  The
+same shape in the boot record descriptor (`br[8:8+23] = b"EL TORITO
+SPECIFICATION"`, a 22-byte string into a 23-byte slice) removed one byte from
+the 2048-byte descriptor, which then shifted everything in the image.  Both are
+exact-length assignments now, and the function asserts the image's length
+before writing it, because the failure is otherwise invisible.
+
+**4. The ISO-9660 directory records, read back by an independent parser.**
+The first image had the '.' entry named after the directory itself (`DOCS`
+inside `DOCS`), which `pycdlib` reported as *"Failed adding duplicate name to
+parent"* - the reader was right and the image was wrong.  The first two records
+of a directory are '.' and '..', with identifiers `0x00` and `0x01`; neither is
+the directory's own name, and '..' is not `0x00`.  That is also what the level-2
+naming (`86BOX-VIRTIO-BUGS.MD`, upper-cased and truncated to 31 characters)
+is verified against, file by file.
+
+### The release
+
+`tools/make_release.sh` now produces, per guest: `tar.zst`, `zip`,
+`-floppy.img` and `.iso` - eight files and `SHA256SUMS`.  The media are built
+from the staged tree the archives are packed from, so they cannot drift from
+it, and a media build that fails now fails the run (python3 and mtools are the
+dependencies; the DOS side also needs `FD_BOOT`).
+
+They are **reproducible** like the archives, and getting there was one more
+measurement: `SOURCE_DATE_EPOCH` (set by `make_release.sh` from the commit)
+dates every ISO field, but `mformat` does *not* honour it for the FAT volume
+serial number - `mformat` derives that from the clock, so two builds in the
+same second matched and two a second apart differed by exactly four bytes
+(`cmp -l` on two 1 474 560 byte images).  `mkmedia.py` therefore passes `-N`,
+and the media are byte-identical across runs.
+
 ## 2026-12-25 (round 7): the Python gets a linter, and the linter earns its place
 
 Round 6 gave the C side a gate (cppcheck, `gcc -fanalyzer`, the project's own

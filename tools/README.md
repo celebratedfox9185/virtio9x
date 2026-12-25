@@ -25,12 +25,18 @@ miniports and the VxDs).
 | `mpdpost.py` | fixes the import module name of a linked image | wlink writes `SCSIPORT.dll`/`NDIS.dll` (to a PE writer an import always comes from a DLL); the 9x loaders resolve `SCSIPORT.SYS`/`NDIS.SYS`, so the name is rewritten in place and the image is checked as a 9x driver image |
 | `mbr.asm` | the boot code of a partitioned test disk | a partition table alone is not a bootable disk, which is what the 9x install rig found out the hard way |
 
+## Making the install media
+
+| Tool | What it makes |
+|---|---|
+| `mkmedia.py` | the floppy and CD images the release also ships.  `floppy` builds a 1.44 MB FAT12 image with mtools - the DOS one boots, carrying the FreeDOS kernel and shell out of `$FD_BOOT` and a `FDCONFIG.SYS` that loads the drivers; the 9x one is a data floppy.  `iso` writes a real ISO-9660 (level 2, with `DOCS/`) by hand - no genisoimage/xorriso, which this machine does not have and CI should not need - and, for DOS, an El Torito boot catalog whose boot image is that floppy, so the CD boots.  `make_release.sh` runs both from the tree it just packed |
+
 ## Checking the tree itself
 
 | Tool | What it does |
 |---|---|
 | `check_pitfalls.py` | the linter of this project's own rules - every rule came out of a real bug (an image that is not in lfs, a DOS driver over 64K, a decorated entry point, an assembly file with no `segment` directive, ...) |
-| `check_images.py` | reads back what the *build* produced, the way a loader reads it: a `.SYS` is a device header at offset 0 (the attribute word, the strategy and interrupt offsets inside the image, the device name), the image has to end exactly where the linker's `_resident_end` label says (a driver that reserves memory past its own end hands DOS that address), a `.MPD` is a PE32 and a `.VXD` is an LE - the two formats are not interchangeable, and one of them was linked as the other once |
+| `check_images.py` | reads back what the *build* produced, the way a loader reads it: a `.SYS` is a device header at offset 0 (the attribute word, the strategy and interrupt offsets inside the image, the device name), the image has to end exactly where the linker's `_resident_end` label says (a driver that reserves memory past its own end hands DOS that address), a `.MPD` is a PE32 and a `.VXD` is an LE - the two formats are not interchangeable, and one of them was linked as the other once.  It also reads the release's media: the floppy's boot record and BPB, and the ISO's El Torito chain (the boot record descriptor at sector 17, the catalog it points to, the entry's load block) - the three off-by-ones that made the first bootable CD silently unbootable |
 | `check_tests.py` | the suite's own wiring: every name in `tests/run_all.sh`'s default list has a function (a misspelled one fails *silently* - `t_v9pfat: command not found`), every function is in the list or says why not, no `expect` pattern is empty, every artefact a test loads is built by `build_dos.sh` (and a `.SYS` by a function the `all` case really calls), and no `tests/e2e_*.txt` is orphaned |
 | `check_docs.py` | the documents name files constantly (`dos/common/vfat.c`, `docs/dos-9p.md` §8), so a page can describe a tree that no longer exists: this checks that every `docs/`/`dos/`/`win9x/`/`tests/`/`tools/` path a page names is there, and that no page in `docs/` has fallen out of the README's Docs table.  `--strict` makes it a gate |
 | `check_linters.py` | proves the python linter is looking at something: it writes four short files (an undefined name, a closure over a loop variable, an unused import, and one clean file) and fails if ruff does not report the three and only the three.  A linter that runs over nothing passes, which is the one way a gate becomes a decoration |

@@ -20,12 +20,18 @@ the way DOS and the 9x loader do:
     is an LE (the format 9x's VxD loader takes).  The two are not
     interchangeable: linking a miniport as a VxD is a mistake this pack made,
     and it fails at link time with a message about import records - but only
-    if someone builds the miniport that day.
+    if someone builds the miniport that day;
+  * the media the release ships (build/release/*.img, *.iso) are read the way
+    a BIOS reads them: a floppy's boot record and BPB, and an El Torito chain
+    dereferenced end to end.  Every mistake available there is silent - the
+    first bootable CD this tree made had the boot system identifier one byte
+    early, the catalog pointer one byte late and the boot image's load block
+    four times too far into the disc - so they are checked and not assumed.
 
 Exit code 1 if any check fails.  Images that are not built are skipped, so this
 runs on a bare checkout.
 
-    tools/check_images.py            # everything in build/
+    tools/check_images.py            # everything in build/ (+ release media)
 """
 import glob
 import os
@@ -152,6 +158,105 @@ def check_le(name, path, what):
                     len(d) // 4096))
 
 
+def check_floppy(name, path):
+    """A floppy image is read by a *BIOS*, and the first 512 bytes are what
+    it reads: a jump into the boot code (or a FAT boot record without one),
+    the BPB, and the 0x55AA the BIOS insists on.  This is also where a size
+    that is not a 1.44 MB floppy is caught (the archive says it is one)."""
+    global n_checked
+
+    n_checked += 1
+    d = read(path)
+    if len(d) % 512:
+        fail("%s: %d bytes is not a whole number of 512 byte sectors"
+             % (name, len(d)))
+        return
+    if len(d) != 1474560:
+        fail("%s: %d bytes - not a 1.44 MB floppy (1474560)" % (name, len(d)))
+    if d[0x1FE:0x200] != b"\x55\xAA":
+        fail("%s: no 0x55AA at 0x1FE: a BIOS will refuse this as a boot "
+             "device" % name)
+    bps = struct.unpack("<H", d[11:13])[0]
+    if bps != 512:
+        fail("%s: BPB says %d bytes per sector" % (name, bps))
+    total = struct.unpack("<H", d[19:21])[0]
+    if total * bps != len(d) and struct.unpack("<I", d[32:36])[0] * bps != len(d):
+        fail("%s: the BPB's sector count does not add up to the file size"
+             % name)
+    if d[0] not in (0xEB, 0xE9):
+        notes.append("%s: no boot jump at offset 0 (not bootable)" % name)
+    else:
+        # a jump at 0 says the boot record *could* be booted; whether the
+        # image is really a boot floppy is what booting it measures
+        notes.append("%s: FAT boot record (jump at 0), %d sectors, OEM %r"
+                     % (name, total or struct.unpack("<I", d[32:36])[0],
+                        d[3:11]))
+
+
+def check_iso(name, path):
+    """An ISO-9660 image, read the way a BIOS reads it: the primary volume
+    descriptor at sector 16, and - if the boot record descriptor is at 17 -
+    the El Torito catalog.  The two ways to get an El Torito image wrong are
+    both silent: the boot system identifier lives at offset 7 of the boot
+    record descriptor (not 8) and the catalog pointer at offset 71 (not 72),
+    and the catalog's load RBA is the image's *CD block number*.  Each of
+    those produces an image that every tool reads happily and no machine
+    boots, so they are checked here."""
+    global n_checked
+
+    n_checked += 1
+    d = read(path)
+    BLK = 2048
+    if len(d) % BLK or len(d) < 18 * BLK:
+        fail("%s: %d bytes is not a whole number of 2048 byte blocks"
+             % (name, len(d)))
+        return
+    pvd = d[16 * BLK:17 * BLK]
+    if pvd[0] != 1 or pvd[1:6] != b"CD001":
+        fail("%s: no primary volume descriptor at sector 16" % name)
+        return
+    vol = pvd[40:72].decode("ascii", "replace").strip()
+    if struct.unpack("<H", pvd[128:130])[0] != BLK:
+        fail("%s: the volume's logical block size is not 2048" % name)
+    brvd = d[17 * BLK:18 * BLK]
+    if brvd[0] != 0 or brvd[1:6] != b"CD001" or \
+            brvd[7:39] != b"EL TORITO SPECIFICATION".ljust(32, b"\x00"):
+        notes.append("%s: volume %r, a data CD (no El Torito boot record)"
+                     % (name, vol))
+        return
+    cat_lba = struct.unpack("<I", brvd[71:75])[0]
+    if not (16 < cat_lba < len(d) // BLK):
+        fail("%s: the boot catalog pointer %d is outside the image"
+             % (name, cat_lba))
+        return
+    cat = d[cat_lba * BLK:(cat_lba + 1) * BLK]
+    if cat[0] != 1 or cat[1] != 0 or cat[0x1E] != 0x55 or cat[0x1F] != 0xAA:
+        fail("%s: the boot catalog's validation entry is not one" % name)
+        return
+    de = cat[0x20:0x40]
+    if de[0] != 0x88:
+        fail("%s: the boot catalog's first entry is not bootable (0x%02x)"
+             % (name, de[0]))
+        return
+    boot_lba = struct.unpack("<I", de[8:12])[0]
+    media = de[1]
+    if media in (1, 2, 3):
+        # floppy emulation: the image is a floppy, so the load RBA is its
+        # block in the ISO and the entry loads one sector (the boot sector)
+        if not (16 < boot_lba < len(d) // BLK):
+            fail("%s: the boot image LBA %d is outside the image (media %d)"
+                 % (name, boot_lba, media))
+            return
+        if struct.unpack("<H", de[6:8])[0] < 1:
+            fail("%s: a floppy emulation entry with no sectors to load" % name)
+        notes.append("%s: volume %r, El Torito, floppy emulation (media %d), "
+                     "boot image at block %d, catalog at %d"
+                     % (name, vol, media, boot_lba, cat_lba))
+    else:
+        notes.append("%s: volume %r, El Torito, media type %d, boot image at "
+                     "block %d" % (name, vol, media, boot_lba))
+
+
 def main():
     verbose = any(a in ("-v", "--verbose") for a in sys.argv[1:])
     if not os.path.isdir(BUILD):
@@ -170,6 +275,15 @@ def main():
         check_pe(os.path.basename(path), path, "9x storage miniport")
     for path in sorted(glob.glob(os.path.join(BUILD, "*.vxd"))):
         check_le(os.path.basename(path), path, "VxD")
+    # The media the release packs (tools/make_release.sh -> tools/mkmedia.py).
+    # Nothing else in build/ ends in .iso; a stray .img there is a test image
+    # (a 4Kn disk, a FAT volume) and not a floppy, so only the release ones
+    # are read.
+    rel = os.path.join(BUILD, "release")
+    for path in sorted(glob.glob(os.path.join(rel, "*.img"))):
+        check_floppy(os.path.basename(path), path)
+    for path in sorted(glob.glob(os.path.join(rel, "*.iso"))):
+        check_iso(os.path.basename(path), path)
     # build/ also holds images from earlier experiments (the VxD probes of a
     # bring-up session, say); they are checked and their notes are what -v is
     # for.  The errors are always printed.

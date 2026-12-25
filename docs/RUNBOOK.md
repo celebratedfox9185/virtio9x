@@ -231,7 +231,7 @@ occasionally needs a second try: take a screenshot before the final `Enter`.
 * Static checks without a checkout of media: `bash tools/sast.sh` (pitfall
   linter + the compiler syntax checks + a secret scan).
 
-## 7. Release bundles (the two archives a user downloads)
+## 7. Release bundles (the archives and the media a user downloads)
 
 ```sh
 tools/build_dos.sh all            # what the DOS archive is packed from
@@ -242,12 +242,33 @@ tools/make_release.sh dos         # just the 16-bit one
 tools/make_release.sh upload      # attach them to a Forgejo release (see below)
 ```
 
-Four files come out, plus the checksums:
+Eight files come out, plus the checksums:
 
-    build/release/virtio9x-dos-<version>.tar.zst    build/release/SHA256SUMS
+    build/release/virtio9x-dos-<version>.tar.zst     build/release/SHA256SUMS
     build/release/virtio9x-dos-<version>.zip
+    build/release/virtio9x-dos-<version>-floppy.img
+    build/release/virtio9x-dos-<version>.iso
     build/release/virtio9x-win9x-<version>.tar.zst
     build/release/virtio9x-win9x-<version>.zip
+    build/release/virtio9x-win9x-<version>-floppy.img
+    build/release/virtio9x-win9x-<version>.iso
+
+The four **media** files are built from the same staged tree the archives are
+packed from (`tools/mkmedia.py`), so they cannot drift from it:
+
+* a 1.44 MB **floppy image**.  The DOS one *boots* — FreeDOS plus the drivers,
+  with a `FDCONFIG.SYS` that loads them (all except `VIRTCON.SYS`; that driver
+  hangs a boot in a machine with no virtio-serial device, so it is on the disk
+  with the line commented out and the reason written beside it).  Give it to a
+  VM with `qemu -fda`, or write it to a real floppy.  The 9x one is a data
+  floppy: 98 cannot boot from a floppy, so it only carries the files;
+* an **ISO-9660 CD image**.  The DOS one is bootable too (El Torito: the floppy
+  above *is* its boot image), and both carry the documentation in `DOCS/`.
+
+A media build that fails **fails the run** (python3 and mtools are needed, and
+for the DOS side the FreeDOS boot image `FD_BOOT`) — a machine that has neither
+`tar` nor `zstd` has no other way to get the drivers, so these are part of the
+release rather than a bonus.
 
 Each archive holds one top-level directory (`virtio9x-dos-a1fa707/`), so
 unpacking one into a scratch directory does not scatter files into it.  Inside:
@@ -268,16 +289,30 @@ the closed 98/ME DDK cannot link the two SCSIPORT miniports and `MANIFEST.txt`
 says so rather than shipping a bundle that quietly lacks them.  The archives are
 reproducible: fixed timestamps, sorted names, no uid/gid, and the manifest's
 build time comes from the commit (or `SOURCE_DATE_EPOCH`), so the same commit
-packed twice gives byte-identical files.
+packed twice gives byte-identical files.  The media are reproducible for the
+same reason and by the same variable: `make_release.sh` exports
+`SOURCE_DATE_EPOCH` from the commit, `mkmedia.py` dates every ISO field from
+it, and it hands `mformat` the volume serial number - `mformat` makes one up
+from the *clock*, two runs in the same second matching and a second apart not,
+which is a difference of four bytes and enough to make `sha256sum` a coin
+flip.
 
 The version string is `git describe --tags --always --dirty`, so a release is
 made by tagging and running the script on that tag.
+
+The media are checked, not assumed: `tools/check_images.py` reads the floppy's
+boot record and BPB and dereferences the ISO's El Torito chain (the boot record
+descriptor at sector 17, the catalog it points at, the entry's load block).
+That is not ceremony — the first version of `tools/mkmedia.py` had the boot
+system identifier one byte early, the catalog pointer one byte late and the
+boot image's load RBA four times too far into the disc, all of which produce an
+image every tool reads happily and no machine boots.
 
 ### The CI job
 
 `.forgejo/workflows/ci.yml`'s `release` job runs after `dos-tests` and
 `win9x-build` (a broken build must not produce a release), builds both sides,
-packs them and uploads the four archives as one artifact.  On a **tag** it also
+packs them and uploads the eight files as one artifact.  On a **tag** it also
 attaches them to the release on the Forgejo instance the checkout came from
 (`tools/make_release.sh upload`, using `FORGEJO_API` / `FORGEJO_TOKEN` /
 `FORGEJO_TAG`; an asset of the same name is replaced, so re-running a tag is

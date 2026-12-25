@@ -40,6 +40,15 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUILD="$ROOT/build"
 OUT=${OUT:-$BUILD/release}
+
+# Everything dated (the media's entries, the manifest's "built" line) is dated
+# from the commit rather than from the clock, so two builds of one commit give
+# byte-identical files.  SOURCE_DATE_EPOCH is the reproducible-builds name for
+# it and mtools honours it too, so the floppy is as reproducible as the tar.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ] && command -v git > /dev/null; then
+    SOURCE_DATE_EPOCH=$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || true)
+fi
+export SOURCE_DATE_EPOCH
 STAGE="$OUT/.stage"
 ALLOW_PARTIAL=${ALLOW_PARTIAL:-0}
 # 2000-01-01 00:00:00 UTC: any fixed date works, it only has to be one
@@ -64,6 +73,7 @@ version() {
 #   Prints a line for the manifest and counts what is missing.
 copied=""
 missing=""
+rc_media=0
 copy_one() {
     local src="$1" dir="$2" name="$3" req="$4"
 
@@ -190,6 +200,27 @@ manifest() {
         ( cd "$d" && find . -type f ! -name MANIFEST.txt ! -name SHA256SUMS \
               | sort | xargs sha256sum )
         echo
+        echo "media beside this archive (not inside it)"
+        echo "---------------------------------------"
+        echo "  $(basename "$d")-floppy.img    a 1.44 MB floppy image"
+        echo "      attach it to a VM (qemu -fda) or write it to a real floppy."
+        if [ "$side" = dos ]; then
+            echo "      It BOOTS: FreeDOS plus the drivers on one floppy - the"
+            echo "      FDCONFIG.SYS on it loads them all except VIRTCON.SYS"
+            echo "      (see the note in that file)."
+        else
+            echo "      9x cannot boot from a floppy, so this one only carries"
+            echo "      the files - copy them out of the guest."
+        fi
+        echo "  $(basename "$d").iso           an ISO-9660 CD image"
+        if [ "$side" = dos ]; then
+            echo "      Also BOOTS (El Torito: the floppy above is the boot"
+            echo "      image).  Has everything the floppy has, plus docs/."
+        else
+            echo "      Everything the floppy has, plus docs/ (unpacked from"
+            echo "      the tar/zip and burned, or just attached as a CD-ROM)."
+        fi
+        echo
         case "$side" in
         dos)
             cat <<'EOF'
@@ -309,6 +340,22 @@ make_archive() {
 
     echo "  $side: $OUT/$name.tar.zst ($(stat -c%s "$OUT/$name.tar.zst") bytes)"
     echo "  $side: $OUT/$name.zip ($(stat -c%s "$OUT/$name.zip") bytes)"
+
+    # The media, built from the same staged tree the archives were packed
+    # from (`$d`, still here), so a floppy and a CD cannot drift from the
+    # archive: a machine that has neither tar nor zstd needs one of these to
+    # get the drivers at all.  tools/mkmedia.py does the work; the DOS floppy
+    # is bootable and the DOS CD uses it as its El Torito boot image.
+    media_img="$OUT/$name-floppy.img"
+    media_iso="$OUT/$name.iso"
+    rm -f "$media_img" "$media_iso"
+    mkmedia floppy "$side" "$d" "$media_img" "$ver" || rc_media=1
+    if [ "$side" = dos ]; then
+        mkmedia iso "$side" "$d" "$media_iso" "$ver" "$media_img" || rc_media=1
+    else
+        mkmedia iso "$side" "$d" "$media_iso" "$ver" "" || rc_media=1
+    fi
+
     if [ -n "$missing" ]; then
         echo "  $side: NOT IN THE ARCHIVE:$missing"
     fi
@@ -374,7 +421,8 @@ except Exception:
     fi
 
     local f
-    for f in "$OUT"/*.tar.zst "$OUT"/*.zip "$OUT"/SHA256SUMS; do
+    for f in "$OUT"/*.tar.zst "$OUT"/*.zip "$OUT"/*.img "$OUT"/*.iso \
+             "$OUT"/SHA256SUMS; do
         [ -f "$f" ] || continue
         # An asset of the same name is replaced, so re-running a tag is safe.
         # The list endpoint is not trusted to filter by name: the assets are
@@ -411,6 +459,25 @@ else:
     return 0
 }
 
+# mkmedia <kind> <side> <stage> <out> <version> [<boot-floppy>]
+#   The floppy and CD images come from tools/mkmedia.py, which is Python and
+#   needs nothing but the standard library and mtools (both are already
+#   required to build and test this tree).  A failure here is reported but not
+#   fatal: the tar.zst and the zip are still a complete release, and a runner
+#   without mtools (or without the FreeDOS boot image the DOS floppy needs)
+#   must still be able to package them.
+mkmedia() {
+    local kind="$1" side="$2" stage="$3" out="$4" ver="$5" boot="${6:-}"
+    local args=( "$ROOT/tools/mkmedia.py" "$kind" --side "$side"
+                 --stage "$stage" --out "$out" --version "$ver" )
+    [ -n "$boot" ] && args+=( --boot-floppy "$boot" )
+    if python3 "${args[@]}"; then
+        return 0
+    fi
+    echo "  ! $side $kind image not built (see above)"
+    return 1
+}
+
 # -------------------------------------------------------------------- main ---
 ver=$(version)
 
@@ -439,9 +506,22 @@ esac
 # SHA256SUMS covers the archives themselves, which is what a download page and
 # a `sha256sum -c` want
 if have sha256sum; then
-    ( cd "$OUT" && find . -maxdepth 1 -type f \( -name '*.tar.zst' -o -name '*.zip' \) \
+    ( cd "$OUT" && find . -maxdepth 1 -type f \
+          \( -name '*.tar.zst' -o -name '*.zip' \
+             -o -name '*.img' -o -name '*.iso' \) \
           | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS )
     echo "  checksums: $OUT/SHA256SUMS"
     sed 's/^/    /' "$OUT/SHA256SUMS"
+fi
+
+# The media are part of the release, not a bonus: a machine that has neither
+# tar nor zstd (which is every DOS and every 9x machine) cannot unpack the
+# archive at all.  So a media build that failed is reported and fails the run -
+# the archives are still there, but the thing is not a release.
+if [ "$rc_media" != 0 ]; then
+    echo "  ! the floppy/CD images could not be built: see the errors above"
+    echo "    (they need python3 and mtools; the DOS ones also need the"
+    echo "     FreeDOS boot image, FD_BOOT - see tools/ci_deps.sh)"
+    exit 1
 fi
 echo "=== done ==="

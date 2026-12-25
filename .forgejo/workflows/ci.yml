@@ -38,8 +38,11 @@
 #               virtio-9p) are built and their DDB checked (the .MPD link needs
 #               the closed 98/ME DDK, so it is not part of public CI)
 #   release     the download artifacts, after both builds are green: one
-#               `tar.zst` and one `zip` per guest, packed by
-#               tools/make_release.sh from an explicit file list (never a
+#               `tar.zst` and one `zip` per guest - and, from the same staged
+#               tree, a 1.44 MB **floppy image** and an **ISO-9660 CD image**
+#               per guest (tools/mkmedia.py), because a DOS or 9x machine has
+#               neither tar nor zstd and needs media it can be given.  Packed
+#               by tools/make_release.sh from an explicit file list (never a
 #               `build/*` glob - that directory also holds the 700 MB test
 #               image).  Each archive carries a MANIFEST.txt with the file
 #               list, the checksums and the CONFIG.SYS / SYSTEM.INI lines,
@@ -220,6 +223,11 @@ jobs:
           # MANIFEST.txt names the two files that are not in it
           ALLOW_PARTIAL: "1"
         run: bash tools/make_release.sh all
+      - name: the media boot (the DOS floppy and the DOS CD)
+        # the only test of a boot image that means anything: `-fda` and
+        # `-cdrom` in QEMU, COM1 to a file, and the marker the floppy's
+        # AUTOEXEC.BAT writes after FDCONFIG.SYS has loaded the drivers
+        run: bash tests/media_check.sh
       - name: what was packed
         run: |
           ls -l build/release
@@ -235,6 +243,8 @@ jobs:
           path: |
             build/release/*.tar.zst
             build/release/*.zip
+            build/release/*.img
+            build/release/*.iso
             build/release/SHA256SUMS
           if-no-files-found: error
       - name: attach them to the release (tags only)
