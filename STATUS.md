@@ -126,8 +126,20 @@ injected event** (`input events ['rel:x=5', 'rel:y=5'] -> {"return": {}}`).  So
 the event leaves the host, is accepted, and never reaches the virtqueue: the
 next thing to look at is QEMU's own input routing (which `QemuInputHandlerState`
 is active/bound for a `input-send-event` with no `device`), not the driver and
-not the transport - `x-query-virtio` / `x-query-virtio-queue-status` on a live
-VM is the tool waiting for it.
+not the transport.
+
+The tool that decides it is QEMU's own view of the device - `x-query-virtio`
+(to find the QOM path) then `x-query-virtio-queue-status` with `queue: 0`, which
+reports `vring-desc`/`vring-avail`/`vring-used`, `last-avail-idx` and
+`used-idx`, and so separates "the guest never posted a buffer" from "the buffer
+is posted and no event was delivered into it".  A first attempt at that probe
+came back with the device untouched (`started: false`, every index 0) - and that
+was the probe's fault, not the driver's: booting the machine by hand *after* a
+test leaves Windows 98 at a **ScanDisk** prompt ("ScanDisk cannot read from the
+last cluster on drive C ... LBA"), because the rig shuts the guest down with
+keystrokes rather than a clean power-off.  A manual probe has to
+`--restore-base`, deploy, and take the same two boots the test takes (or answer
+that prompt); the test itself restores the image every run and is immune.
 
 One thing that run also exposed is that the rig was hiding the question:
 `win9x_input.sh` sent the events with `> /dev/null`, so QEMU's reply - the only

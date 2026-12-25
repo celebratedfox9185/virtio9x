@@ -164,6 +164,22 @@ COM1 (`build/win9x-serial.log`), and `--shot` takes a screendump of the
 console.  `--geometry`/`--fix-geometry` check and repair the one thing that
 makes the disk unbootable; see below.
 
+* **A hand-started VM after a test boots into ScanDisk, not Windows.**  The
+  tests shut the guest down with keystrokes (`stop_guest()` in
+  `tests/win9x_*.sh`), so the disk is left unclean; the next machine to boot it
+  - your own `--start` - stops at "ScanDisk cannot read from the last cluster on
+  drive C ... LBA", waiting for a click, and COM1 stays empty.  That reads
+  exactly like a driver that did not load (it cost an hour of probing the
+  virtio-input queue).  The tests themselves are immune: every one of them
+  starts with `tests/win9x_install.py --restore-base`.  A manual probe has to
+  do the same (restore, deploy, boot twice) or `--shot` and click Continue.
+* **Ask QEMU what the device thinks**, not just the guest: `x-query-virtio`
+  lists the devices and their QOM paths, and
+  `x-query-virtio-queue-status {"path": ..., "queue": 0}` gives
+  `vring-desc`/`avail`/`used`, `last-avail-idx` and `used-idx` - which is what
+  separates "the guest never posted a buffer" from "the buffer is posted and
+  the event never arrived" (both are invisible on COM1).
+
 ---
 
 ## 4. Driving the guest over QMP
