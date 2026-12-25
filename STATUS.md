@@ -8,6 +8,182 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 4): the flaky test was DOS, and the five q35 tests come back
+
+Round 3 ended with a list, and this round is that list - the rng flake, the 9x
+double init, and q35 hot-plug.  Two of the three were not where the list said
+they were, which is the part worth keeping.  Three rig bugs came out of it,
+all of the same shape: a test that could not have reported the thing it was
+being read for.
+
+### virtio-rng's flake was not the driver: DOS reads a character device cooked
+
+Round 3 narrowed the flake to `vq_submit()` and asked a `DEBUG` boot to choose
+between "the device never completed the request" and "the completion was read
+from the wrong place".  The boot printed **neither** - and the answer is in the
+three lines it did print:
+
+    VRNG: req cmd 7          C_IFLUSH
+    VRNG: req cmd 5          C_NDREAD
+    VRNG: req cmd 8          C_OUTPUT   -> our driver: E_CMD (0x03)
+
+    (the screen: "Error reading from device VRNG$: unknown command given to
+     driver" and FreeDOS's "(A)bort, (I)gnore, (R)etry, (F)ail?"; the CPU,
+sampled twice, in `INT 16h`)
+
+That sequence is FreeDOS's `handle_break()` (`kernel/break.c`), reached from
+`read_char_sft_dev()` (`kernel/chario.c`) when the byte it has just read from
+the device is 0x03 (`^C`): `con_flush()` is cmd 7, `cooked_write()`'s
+`check_handle_break()` is cmd 5, and the `"^C\r\n"` it echoes goes *to the
+input device* (`sft_out == -1`), which an entropy source rightly refuses.  The
+other half of the same fact: `cooked_read()` stops at 0x1A (`^Z`), so a read
+of 32 bytes came back with 5, or 11, or 25 of them.
+
+Neither byte has anything to do with virtio.  A character device read through
+`INT 21h` is *cooked* by default: DOS reads it one byte at a time and
+interprets what comes back, and this stream is random - so one boot in three
+one of the two landed inside 32 bytes.  The device had completed every request
+it was given, every time.
+
+The fix is in the test tool, where the mistake was: `RNGTEST` puts the handle
+into binary (raw) mode first (`INT 21h AH=44h AL=1`, bit 5 = `SFT_FBINARY`),
+so DOS issues one `C_INPUT` for the whole request and copies the bytes out
+unexamined.  **10 boots out of 10 pass** (3 of 6 before), and a read is now one
+device round trip instead of 32 - the "one round trip per byte" note this file
+used to carry as if it were a property of the device is gone for a second
+reason.  The two real defects round 3 fixed on the way (`xfer_room()`, and the
+64K segment wrap) stay fixed, and the `DEBUG2` traces stay in the driver.
+
+### q35: the five hot-plugged tests are back in the matrix
+
+Round 3 wrote down "the device is there, the guest cannot reach it yet" and
+blamed a secondary bus the firmware never programmed.  There were two
+blockers, and that was the second one:
+
+1. **A function behind a PCIe port is modern-only by default.**  QEMU defaults
+   `disable-legacy` to `auto`, and for a device behind a PCIe root port that
+   means *no* legacy 0.9.5 interface at all: `info pci` shows `1af4:1042`
+   (virtio-blk, modern) where the DOS drivers know `1af4:1001`.  The rig now
+   asks for the function the driver implements (`"disable-legacy":"off"` on
+   every hot-plug `device_add`) - exactly as the 9p rig already has to ask for
+   `virtio-9p-pci-non-transitional` the other way round.
+
+2. **The port's I/O window is empty.**  Measured with `info pci` ten seconds
+   into a *boot* (not at machine reset, which is what round 3 read): SeaBIOS
+   **does** give an empty root port a bus number - `secondary bus 1`,
+   `subordinate bus 1` for the first port, `2`/`2` for the second - so round
+   3's "leaves an empty root port's secondary bus unprogrammed" is wrong.  What
+   it leaves at zero is the **I/O window**, because nothing was behind the port
+   when it ran, and a legacy virtio function is an *I/O BAR* device: every
+   access reads 0xFFFF (the first symptom is the driver's own
+   `virtio: queue 0 too large (65535)`).
+
+   The DOS scan programs that window itself now - the "firmware didn't, so we
+   do" half, applied to the bridge instead of to a BAR:
+   `pci_program_bridges()` in `dos/common/pci16.c`, called from `vdev_scan()`
+   before the bus sweep.  It sweeps the machine for bridges, gives a bus number
+   to any whose secondary is still 0 (nothing the firmware already programmed is
+   touched), and opens the I/O window of a port that cannot already reach where
+   `pci_assign_io_bar()` is about to put the BAR.  The base is derived from the
+   *bus number* (`pci_bus_io_base()`: bus 1 -> 0x2000, bus 2 -> 0x3000,
+   ...), because two ports that both opened a window at 0x2000 would shadow each
+   other in the one flat I/O space, and an address derived from the bus can be
+   computed again by the caller without remembering anything - which is exactly
+   what `vdev_scan()` does when it places an unassigned BAR.
+
+    MACHINE=q35 ALLOW_HOTPLUG=1 tests/run_all.sh  ->  18 passed, 0 failed
+    tests/run_all.sh                              ->  18 passed, 0 failed
+
+   ...and the skip list is gone from `tests/run_all.sh`.  The alternative (a
+   rig that asks QEMU for the window instead: `pcie-root-port,...,io-reserve=`)
+   is written down in `docs/RUNBOOK.md` §2 for a guest that should not program
+   it.
+
+The cost is real and belongs here: **VBLK.SYS is now 65421 bytes of its 65536**,
+so this feature and the next one cannot both fit.  The first version of the
+bridge pass was 1.3 KB and pushed VBLK through the ceiling; the second is 724
+bytes (a 32-byte bus bitmap instead of 256, dword writes for the register pairs,
+no per-bridge log line).  `tools/check_pitfalls.py` gates the 64K line, and the
+DOS driver segment is now the binding constraint on this pack's TODO list.
+
+### 9x: the double `SYS_DEVICE_INIT` was the rig - but not the cause of the events
+
+`tests/win9x_input.sh mouse` with **one** registration (`--vxd-deploy` no
+longer also writes the `[386Enh]` line; `--vxd-deploy-ini` puts it back for the
+load experiments) gives exactly one `SYS_DEVICE_INIT`, one arena, one posted
+buffer and one poll time-out - so round 3's reading was right: 98 loads a VxD
+named in both places **twice**.  (The drivers already refuse a second init -
+all five have `if (started) return 0` - but that flag is per *instance*, so it
+cannot help when the loader really does load the file twice; removing the
+second registration is the fix.)
+
+The events still do not arrive (`used_idx 0000` on every poll), so the double
+init was not the cause of "no events arrived" either.  What the re-run did
+establish is where the problem is *not*: the VxD comes up cleanly (one init,
+`arena 00FC0000`, the modern capability windows, `device name "QEMU Virtio
+Mouse"`, `event buffer posted`, `result ok=1`), and QEMU **accepts every
+injected event** (`input events ['rel:x=5', 'rel:y=5'] -> {"return": {}}`).  So
+the event leaves the host, is accepted, and never reaches the virtqueue: the
+next thing to look at is QEMU's own input routing (which `QemuInputHandlerState`
+is active/bound for a `input-send-event` with no `device`), not the driver and
+not the transport - `x-query-virtio` / `x-query-virtio-queue-status` on a live
+VM is the tool waiting for it.
+
+One thing that run also exposed is that the rig was hiding the question:
+`win9x_input.sh` sent the events with `> /dev/null`, so QEMU's reply - the only
+thing that says whether an event left the host at all - was discarded.  That is
+the same class of bug as the DOS harness's swallowed `device_add` error, and it
+is fixed the same way: `input_event()` reads the reply and prints
+`INPUT EVENT REJECTED`, and the test's verdict separates a rig failure from a
+driver one.
+
+### The rig bugs: three tests that could not report what they were read for
+
+* **`tools/build_dos.sh all` never built `VNET.SYS`, `PKTTEST.EXE` or
+  `V9PFAT.SYS`.**  `tests/run_all.sh` builds with `all`, so the `pkt` test ran a
+  `VNET.SYS` from three days earlier - and a change to the net driver could not
+  have shown up in it.  It did not, on q35: the stale image placed its BAR at
+  0x2000 (outside the port's new window at 0x3000) and `pkt` failed for a
+  reason that no longer existed.  All three are in `all` now, and the subcommand
+  list is the check - a test whose artefact is missing from `all` is a test that
+  cannot say anything.
+* **the swallowed input-event reply** (above).
+* **the VxD registered twice** (above).
+
+### What was fixed in the tree this round
+
+* `dos/tools/rngtest.c`: binary (raw) mode before the read, with the reason.
+* `dos/common/pci16.c`: `pci_program_bridges()`, `pci_bus_io_base()`,
+  `br_io_window()` - bus numbers and I/O windows for a bridge the firmware left.
+* `dos/common/vdev.c`: the scan calls it first and places an unassigned BAR
+  inside the window of the bus the device is on.
+* `tests/dos_harness.py`: `"disable-legacy":"off"` on every hot-plug
+  `device_add` (blk, scsi, net), with the reason next to the root ports.
+* `tests/run_all.sh`: the q35 skip list is gone - the matrix runs the whole
+  suite on both machines.
+* `tools/build_dos.sh`: `all` builds VNET.SYS, PKTTEST.EXE and V9PFAT.SYS.
+* `tests/win9x_deploy.py`: `--vxd-deploy` is registry-only (`--vxd-deploy-ini`
+  for the other path), and `--input-event` reads QEMU's reply.
+* `tests/win9x_input.sh`: the injection is not thrown away, and the verdict
+  distinguishes a rig failure from a driver one.
+
+### Open, in the order they are worth doing
+
+1. **9x virtio-input's events** - now known to leave the host and be accepted by
+   QEMU, so it is input routing rather than the driver
+   (`x-query-virtio-queue-status` on a live VM); `tests/win9x_console.sh` has
+   the same shape to re-run;
+2. **virtio-serial / virtio-console on DOS** - one transport direction is
+   verified (guest -> host); host -> guest is not, and the boot does not reach
+   AUTOEXEC after the driver's init;
+3. **98's PCI enumeration** (`HKLM\Enum` has no PCI branch) - the wall under
+   the storage miniports, the net adapter bring-up and the 9x drive letter;
+4. **virtio-net's 9x adapter bring-up** after `NdisMRegisterMiniport`;
+5. the GPU's re-present from the VMM time-out and then the DDI
+   (`docs/virtio-gpu.md` §5.4, §5.5);
+6. **the DOS driver segment** - `VBLK.SYS` has 115 bytes of headroom, so the
+   next DOS-side feature needs something removed or a 64K plan.
+
 ## 2026-12-25 (round 3): an audit - two chipsets for DOS, two 9x re-runs, and a rig bug that hid behind a silent success
 
 A round of *checking* rather than building: the tree re-measured against its

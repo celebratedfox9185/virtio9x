@@ -197,6 +197,149 @@ u32 pci_assign_mem_bar(u8 bus, u8 dev, u8 fn, u8 bar, u32 want)
     return 0;
 }
 
+/* ------------------------------------------------------------------ *
+ * PCI-to-PCI bridges: the bus numbers and the windows the firmware left
+ * ------------------------------------------------------------------ *
+ * A PCIe topology puts a function behind a bridge (a root port, a switch),
+ * and a bridge forwards a configuration cycle only if the bus number in the
+ * cycle falls inside its secondary..subordinate window, and its BARs only if
+ * the BAR address is inside its I/O and memory windows.  SeaBIOS programs
+ * both for the bridges it finds *with something behind them*; a q35
+ * `pcie-root-port` that was empty at boot keeps its empty window, and a
+ * device hot-plugged behind it afterwards is then doubly unreachable (that
+ * is `0 virtio function(s)` on q35: STATUS.md round 3 and 4).
+ *
+ * This is the pack's philosophy for the rest of the machine - "the firmware
+ * did not, so we do" - applied to the bridge instead of to a BAR:
+ *
+ *   * a bridge whose secondary bus is still 0 gets a bus number nothing else
+ *     is using (so the configuration cycles arrive at all);
+ *   * a bridge whose I/O window does not contain where pci_assign_io_bar()
+ *     is about to put the device's BAR gets that window (so the BAR is
+ *     reachable).  The base is derived from the *bus number* - bus 1 gets
+ *     0x2000, bus 2 gets 0x3000 and so on - because two ports that both
+ *     opened a window at 0x2000 would shadow each other in the flat I/O
+ *     space, and the address is one the caller can compute again (see
+ *     pci_bus_io_base) without remembering anything.
+ *
+ * Nothing the firmware already covers is touched, and a machine with no such
+ * bridge does configuration reads only.
+ *
+ * The sweep is deliberately the flat one: probing an unreachable bus costs
+ * one configuration read that answers 0xFFFF, so there is no need to know
+ * which buses exist before looking at them - pass 0 collects the numbers the
+ * firmware did program, and each later pass assigns the ones it did not
+ * (a second pass, because a bus number just assigned can reveal a switch
+ * behind the port it named).
+ * ------------------------------------------------------------------ */
+
+#define BR_PRIMARY      0x18
+#define BR_SECONDARY    0x19
+#define BR_SUBORD       0x1A
+#define BR_SEC_LATENCY  0x1B
+#define BR_IO_BASE      0x1C
+#define BR_IO_LIMIT     0x1D
+
+/* one bit per bus number: 256 numbers is 32 bytes, and every DOS driver in
+ * this pack is within a few KB of its 64K segment ceiling (VBLK.SYS in
+ * particular), so the 256-byte form of this did not fit */
+static u8 br_bus[32];
+#define BR_SET(n)   (br_bus[(n) >> 3] |=  (u8)(1u << ((n) & 7)))
+#define BR_GET(n)   (br_bus[(n) >> 3] &   (u8)(1u << ((n) & 7)))
+
+u16 pci_bus_io_base(u8 bus)
+{
+    if (bus < 1 || bus > 0x0E)
+        return 0x2000;                  /* the root bus: as it always was */
+    return (u16)(0x2000 + ((u16)(bus - 1) << 12));
+}
+
+/* Does the bridge's I/O window contain `want`?  Base and limit are 8-bit
+ * registers in 4K units, and base > limit means "no window" (which is what
+ * the firmware leaves behind an empty port). */
+static void br_io_window(u8 bus, u8 dev, u8 fn, u8 sec)
+{
+    u8 rb = pci_cfg_read8(bus, dev, fn, BR_IO_BASE);
+    u8 rl = pci_cfg_read8(bus, dev, fn, BR_IO_LIMIT);
+    u8 want = (u8)(pci_bus_io_base(sec) >> 8);
+
+    if ((u8)(rb & 0xF0) <= want && want <= (u8)(rl & 0xF0))
+        return;                         /* already covers it */
+    pci_cfg_write8(bus, dev, fn, BR_IO_BASE, want);
+    pci_cfg_write8(bus, dev, fn, BR_IO_LIMIT, (u8)(want | 0x0F));
+    pci_enable(bus, dev, fn);
+}
+
+/* Walk every bridge in the machine.  `pass` 0 remembers the buses the
+ * firmware programmed; later passes program the ones it did not, and the
+ * caller stops when a pass found nothing. */
+static u8 br_walk(u8 pass, u8 *count)
+{
+    u8 bus, dev, fn, hdr, sec, did = 0;
+
+    for (bus = 0; bus < 0xFF; bus++) {
+        for (dev = 0; dev < 32; dev++) {
+            hdr = pci_header_type(bus, dev, 0);
+            if (hdr == 0xFF)
+                continue;                       /* nothing on this bus */
+            for (fn = 0; fn < 8; fn++) {
+                if (fn && !(hdr & 0x80))
+                    break;                      /* single function */
+                if ((pci_header_type(bus, dev, fn) & 0x7F) != 0x01)
+                    continue;                   /* not a bridge */
+                if (pci_cfg_read16(bus, dev, fn, 0x00) == 0xFFFF)
+                    continue;
+                sec = pci_cfg_read8(bus, dev, fn, BR_SECONDARY);
+                if (!sec) {
+                    u8 n;
+
+                    if (pass == 0) {
+                        continue;   /* let pass 0 finish the marking */
+                    }
+                    for (n = 1; n < 0xFF && BR_GET(n); n++)
+                        ;
+                    if (n == 0xFF)
+                        continue;               /* no free bus number */
+                    pci_cfg_write8(bus, dev, fn, BR_PRIMARY, bus);
+                    pci_cfg_write8(bus, dev, fn, BR_SECONDARY, n);
+                    pci_cfg_write8(bus, dev, fn, BR_SUBORD, n);
+                    pci_cfg_write8(bus, dev, fn, BR_SEC_LATENCY, 0x20);
+                    BR_SET(n);
+                    sec = n;
+                    (*count)++;
+                    did = 1;
+                } else if (pass == 0) {
+                    u8 sub = pci_cfg_read8(bus, dev, fn, BR_SUBORD);
+
+                    if (sub < sec)
+                        sub = sec;
+                    for (; sec <= sub; sec++)
+                        BR_SET(sec);
+                    continue;
+                }
+                br_io_window(bus, dev, fn, sec);
+            }
+        }
+    }
+    return did;
+}
+
+u8 pci_program_bridges(void)
+{
+    u8 pass, count = 0;
+
+    zero_bytes(br_bus, (u16)sizeof(br_bus));
+    BR_SET(0);
+
+    for (pass = 0; pass < 4; pass++) {
+        u8 did = br_walk(pass, &count);
+
+        if (pass && !did)
+            break;
+    }
+    return count;
+}
+
 /* Enable memory and I/O space decoding plus bus mastering */
 void pci_enable(u8 bus, u8 dev, u8 fn)
 {

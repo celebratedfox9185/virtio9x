@@ -131,8 +131,11 @@ static int pool_fill(void)
 {
     if (pool_len)
         return 0;
-    if (rng_read(rngv, RMK(my_ds, (u16)(u32)pool), POOL_SIZE))
+    if (rng_read(rngv, RMK(my_ds, (u16)(u32)pool), POOL_SIZE)) {
+        if (dbg_level >= 2)
+            dbg_puts(V9X_TAG "pool fill FAILED\n");
         return -1;
+    }
     pool_len = POOL_SIZE;
     pool_pos = 0;
     return 0;
@@ -156,6 +159,13 @@ static void do_read(rmaddr h)
     }
     if (count > 256)                            /* keep one wait short */
         count = 256;
+    if (dbg_level >= 2) {
+        dbg_puts(V9X_TAG "read req count=");
+        dbg_dec(count);
+        dbg_puts(" pool=");
+        dbg_dec(pool_len);
+        dbg_nl();
+    }
 
     while (done < count) {
         if (!pool_len && pool_fill()) {
@@ -169,10 +179,18 @@ static void do_read(rmaddr h)
     }
 
     rh_set16(h, RH_COUNT, done);
+    if (dbg_level >= 2) {
+        dbg_puts(V9X_TAG "read gave ");
+        dbg_dec(done);
+        dbg_nl();
+    }
     if (done)
         rh_done(h, ST_DONE);
-    else
+    else {
+        if (dbg_level >= 2)
+            dbg_puts(V9X_TAG "read FAIL, status error\n");
         rh_fail(h, E_READ);
+    }
 }
 
 void __cdecl rng_dos_request(void)

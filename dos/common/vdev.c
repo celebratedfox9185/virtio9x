@@ -96,9 +96,25 @@ void vdev_scan(void)
     u16 vendor, device, subsys;
     u16 bar0;
     u8  hdr;
+    u8  bridges;
 
     g_ndevs = 0;
     zero_bytes(g_devs, (u16)sizeof(g_devs));
+
+    /* A function hot-plugged behind a PCIe root port sits at a bus number the
+     * firmware never programmed into that port (the port was empty when the
+     * firmware ran), so the sweep below cannot reach it and the driver
+     * honestly reports "0 virtio function(s)".  Program the bridges first -
+     * the same "the firmware did not, so we do" this pack already applies to
+     * an unplaced BAR - and then the bus walk finds the device.  On a machine
+     * with no such bridge (or with all of them programmed) this is reads
+     * only, so it costs one probe and nothing else. */
+    bridges = pci_program_bridges();
+    if (bridges && dbg_level) {
+        dbg_puts("virtio: programmed ");
+        dbg_dec(bridges);
+        dbg_puts(" PCI bridge(s) the firmware left unprogrammed\n");
+    }
 
     /* every bus: q35/PCIe topologies put functions behind root ports, which
      * can be on any bus number.  A bus with nothing at device 0 is empty (and
@@ -173,8 +189,14 @@ void vdev_scan(void)
                     v->irq_pin = pci_cfg_read8(bus, dev, fn, 0x3D);
                     bar0 = (u16)(pci_cfg_read32(bus, dev, fn, 0x10) & 0xFFFC);
                     if (!bar0) {
-                        /* the firmware did not place BAR0: do it ourselves */
-                        u32 a = pci_assign_io_bar(bus, dev, fn, 0x10, 0x2000);
+                        /* The firmware did not place BAR0: do it ourselves,
+                         * inside the window of whatever bridge is in front
+                         * of this bus (pci_program_bridges() has just made
+                         * sure there is one - see pci16.c and STATUS.md
+                         * round 4).  On the root bus that base is the
+                         * 0x2000 it has always been. */
+                        u32 a = pci_assign_io_bar(bus, dev, fn, 0x10,
+                                                  pci_bus_io_base(bus));
                         if (!a)
                             continue;
                         bar0 = (u16)(a & 0xFFFC);

@@ -318,12 +318,19 @@ def vxd_registry(specs, legacy_ini=()):
 
 
 def vxd_deploy(args):
-    """Everything a static VxD needs, in one step: the file, the registry key
-    and - belt and braces - the classic [386Enh] device= line.
+    """Everything a static VxD needs, in one step: the file and the registry
+    key 98 actually loads it from.
 
-    The registry is the working path on 98 (see the note in services_vxd), but
-    a VxD that is named in both places cannot be missed by either loader, and
-    finding out which one mattered costs a boot per experiment.
+    It used to write the classic [386Enh] `device=` line as well, "so that
+    neither loader can miss it" - and on 98 *both* loaders are live, so the
+    VxD was loaded **twice per boot**: two `SYS_DEVICE_INIT`s, two
+    _PageAllocate blocks, two posted buffers and two poll time-outs, with the
+    second instance taking the device away from the first.  That is what
+    tests/win9x_input.sh and tests/win9x_console.sh were reporting as "the
+    device came up, no events arrived" / "PING never answered".  The registry
+    is the working path on 98 (see the note in services_vxd), so it is now the
+    only one this rig writes; `--vxd-deploy-ini` puts the [386Enh] line back
+    for the load experiments in docs/win9x-vxd-load.md.
 
     `--vxd-file LOCAL:DEST` copies a file without registering it, which is how
     one run can lay down a control and several variants and then register them
@@ -340,7 +347,10 @@ def vxd_deploy(args):
             raise SystemExit("--vxd-deploy needs --vxd-deploy-file")
         copy_to(args.vxd_deploy_file, f"{NETDIR}/{fname}")
         specs.append("%s:%s" % (name, fname))
-        ini.append(fname)
+        # Belt-and-braces is opt-in now: see the note above (and the two 9x
+        # tests that were PARTIAL until the second registration went away).
+        if args.vxd_deploy_ini:
+            ini.append(fname)
         print("[win9x_deploy] %s -> ::/%s/%s"
               % (args.vxd_deploy_file, NETDIR, fname))
     for spec in args.vxd_file or []:
@@ -461,6 +471,15 @@ def input_event(args):
             raise SystemExit("input-event: cannot read %r" % spec)
     out = qmp('{"execute":"input-send-event","arguments":{"events":[%s]}}'
               % ",".join(evs))
+    # One reply to read, and it has to be read: QEMU answers a rejected command
+    # with an {"error": ...} *object* and does not raise - the same trap the DOS
+    # harness's hot-plug had.  An event that was not delivered looks exactly
+    # like a driver that did not see it, so a failure here is a rig failure and
+    # has to say so in those words.
+    if '"error"' in out:
+        print("[win9x_deploy] INPUT EVENT REJECTED: %s -> %s"
+              % (args.input_event, out))
+        return 1
     print("[win9x_deploy] input events %s -> %s" % (args.input_event, out))
     return 0
 
@@ -1020,6 +1039,12 @@ def main():
                          " (may be repeated)")
     ap.add_argument("--vxd-deploy-file", metavar="SYS",
                     help="the .VXD to copy for --vxd-deploy")
+    ap.add_argument("--vxd-deploy-ini", action="store_true",
+                    help="with --vxd-deploy: also write the classic [386Enh] "
+                         "device= line.  Off by default: 98 loads a VxD "
+                         "named in both places *twice*, which is what made "
+                         "the input and console tests report no events / no "
+                         "PING answer")
     ap.add_argument("--vxd-file", action="append", metavar="LOCAL:DEST",
                     help="copy a file (a .VXD, typically) without registering "
                          "it; pair with --services-vxd")

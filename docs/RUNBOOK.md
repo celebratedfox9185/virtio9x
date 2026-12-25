@@ -78,6 +78,20 @@ MACHINE=q35 tests/run_all.sh      # the same suite on the modern chipset
   adds two of them when the machine is q35, and checks every `device_add`
   reply - a hotplug that did not happen now says `HOTPLUG FAILED` instead of
   "hotplugged", which is how a q35 run used to look like a driver bug.
+* **A device behind a PCIe port is modern-only unless the rig says otherwise.**
+  QEMU defaults `disable-legacy` to `auto`, and for a function behind a PCIe
+  root port that means no legacy 0.9.5 interface at all: `info pci` shows
+  `1af4:1042` where the DOS drivers know `1af4:1001`.  Every hot-plug
+  `device_add` in the harness therefore carries `"disable-legacy":"off"` -
+  the rig asking for the function the driver implements, the same way the 9p
+  rig asks for `virtio-9p-pci-non-transitional`.
+* **The port's I/O window is the guest's job.**  SeaBIOS gives an empty root
+  port a bus number but no I/O window (nothing was behind it when it ran), so a
+  legacy I/O-BAR device behind it reads 0xFFFF from every register.  The DOS
+  scan programs the window itself (`pci_program_bridges()` in
+  `dos/common/pci16.c`, `STATUS.md` round 4).  A guest that should *not*
+  program it can ask QEMU to reserve one instead:
+  `-device pcie-root-port,...,io-reserve=0x1000`.
 
 ## 3. Windows 9x side (32-bit)
 

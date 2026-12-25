@@ -24,6 +24,20 @@ void __cdecl dos_int21(dregs *frame);
 u16 my_ds;
 static char name[] = "VRNG$";
 
+/* The same trace on the screen as on COM1.  A headless run can only read
+ * COM1, but a run that *stops* can only be looked at with a screendump - and
+ * this is the trace that showed where the flake below stopped: at FreeDOS's
+ * "(A)bort, (I)gnore, (R)etry, (F)ail?" prompt, waiting for a key. */
+static void scr(const char *s)
+{
+    dregs r;
+
+    zero_bytes(&r, (u16)sizeof(dregs));
+    r.ax = 0x0900;
+    r.dx = (u16)(u32)s;
+    dos_int21(&r);
+}
+
 static int dos_open_read(dregs *r)
 {
     zero_bytes(r, (u16)sizeof(dregs));
@@ -72,6 +86,7 @@ int main(void)
     }
 
     dbg_puts("\nRNGTEST: opening VRNG$\n");
+    scr("\r\nRNGTEST: opening VRNG$\r\n$");
     handle = dos_open_read(&r);
     if (handle < 0) {
         dbg_puts("RNGTEST: cannot open VRNG$ (is VRNG.SYS loaded?)\n");
@@ -82,6 +97,56 @@ int main(void)
     dbg_puts("RNGTEST: open ok, handle ");
     dbg_dec((u16)handle);
     dbg_nl();
+
+    /* Put the handle into binary (raw) mode before reading it.
+     *
+     * This is the whole of the flake this test used to have, and it was not
+     * the driver's: a character device read through INT 21h is *cooked* by
+     * default, which means DOS reads it one byte at a time through
+     * C_NDREAD/C_INPUT and interprets what comes back.  In FreeDOS
+     * (kernel/chario.c, kernel/break.c) two of those interpretations are
+     * fatal for an entropy source:
+     *
+     *   0x1A  CTL_Z - cooked_read() stops and returns a *short* read, so
+     *                 RNGDATA came out with 5 or 11 or 25 bytes and
+     *                 RNGRESULT ok=0 while the device had completed every
+     *                 request;
+     *   0x03  CTL_C - read_char_sft_dev() calls handle_break(), which flushes
+     *                 the device (cmd 7), writes "^C\r\n" *to the device*
+     *                 (cmd 8, through cooked_write's check_handle_break),
+     *                 and raises INT 23h - and our driver refuses a write to
+     *                 an entropy source (E_CMD, "unknown command given to
+     *                 driver"), so DOS raises a critical error and the guest
+     *                 sits at the (A)bort/(R)etry prompt, waiting for a key
+     *                 that a headless run never sends.  That is the shape
+     *                 with no output after "open ok": the CPU state in the
+     *                 harness's screendump is an INT 16h wait in the BIOS.
+     *
+     * With random bytes on both sides of a 32-byte read, one or the other hit
+     * roughly one boot in three - which is what a test that is only ever run
+     * once per round could not say.  The DEBUG run of vrng.sys was expected to
+     * choose between a device time-out and a mis-read completion; it printed
+     * neither, and the three commands in the log are the three above.
+     *
+     * IOCTL 4401h with bit 5 (SFT_FBINARY) set is how a program says "raw
+     * stream".  DOS then issues one C_INPUT for the whole request and copies
+     * the bytes out unexamined - so this also turns the read into one device
+     * round trip instead of one per byte. */
+    zero_bytes(&r, (u16)sizeof(dregs));
+    r.ax = 0x4400;                         /* get device information */
+    r.bx = (u16)handle;
+    dos_int21(&r);
+    if (!(r.flags & 1)) {
+        u16 info = r.dx;
+
+        zero_bytes(&r, (u16)sizeof(dregs));
+        r.ax = 0x4401;                     /* set device information */
+        r.bx = (u16)handle;
+        r.dx = (u16)((info & 0x00FF) | 0x0020);   /* bit 5 = binary/raw */
+        dos_int21(&r);
+        dbg_puts("RNGTEST: handle set to binary (raw) mode\n");
+    }
+    scr("RNGTEST: open ok, reading\r\n$");
 
     zero_bytes(&r, (u16)sizeof(dregs));
     r.ax = 0x3F00;                         /* read */
@@ -96,6 +161,7 @@ int main(void)
     }
     got = r.ax;
     dbg_puts("RNGTEST: read returned\n");
+    scr("RNGTEST: read returned\r\n$");
 
     zero_bytes(&r, (u16)sizeof(dregs));
     r.ax = 0x3E00;                         /* close */

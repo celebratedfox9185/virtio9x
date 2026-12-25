@@ -628,8 +628,19 @@ all)
     build_driver vscsi -DVSCSI_ONLY
     build_vrng
     build_vserial
+    # VNET.SYS, PKTTEST.EXE and V9PFAT.SYS were missing from this list until
+    # 2026-12-25, and `tests/run_all.sh` builds with `all`: the pkt test ran a
+    # VNET.SYS from three days earlier, so a change to the net driver could not
+    # have shown up in it (it did not, on q35, where the stale image placed its
+    # BAR at 0x2000 outside the port's window and the test failed for a reason
+    # that no longer existed).  Everything the suite boots is built here now -
+    # the usage line below is the check: a test whose artefact is missing from
+    # `all` is a test that cannot say anything.
+    build_vnet
+    build_pkttest
+    build_v9pfat
     ;;
 *)
-    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|i13test|nettest|vgpu]"; exit 2;;
+    echo "usage: $0 [all|probe|tools|drv|vblk|vscsi|vrng|vserial|vnet|i13test|nettest|v9p|vfat|v9pfat|flattest|e820|vgpu|input|vmouse]"; exit 2;;
 esac
 echo "=== done ==="

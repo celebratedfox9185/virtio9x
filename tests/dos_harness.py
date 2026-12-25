@@ -765,7 +765,7 @@ def main():
         time.sleep(args.hotplug_delay)
         try:
             out = qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"virtio-net-pci","netdev":"n0","id":"hn0","bus":"%s"}}'
+                    '{"execute":"device_add","arguments":{"driver":"virtio-net-pci","netdev":"n0","id":"hn0","bus":"%s","disable-legacy":"off"}}'
                     % (args.hp_net_bus or "pci.0"))
             hotplugged("virtio-net", out)
         except Exception as e:
@@ -774,7 +774,7 @@ def main():
         time.sleep(args.hotplug_delay)
         try:
             out = qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"virtio-scsi-pci","id":"hps","bus":"%s"}}'
+                    '{"execute":"device_add","arguments":{"driver":"virtio-scsi-pci","id":"hps","bus":"%s","disable-legacy":"off"}}'
                     % (args.hp_bus or "pci.0"))
             hotplugged("virtio-scsi", out)
             time.sleep(0.3)
@@ -787,7 +787,7 @@ def main():
         time.sleep(args.hotplug_delay)
         try:
             out = qmp_cmd(args.qmp or "/tmp/qmp.sock",
-                    '{"execute":"device_add","arguments":{"driver":"virtio-blk-pci","drive":"hp0","id":"hp0","bus":"%s"}}'
+                    '{"execute":"device_add","arguments":{"driver":"virtio-blk-pci","drive":"hp0","id":"hp0","bus":"%s","disable-legacy":"off"}}'
                     % (args.hp_bus or "pci.0"))
             hotplugged("virtio-blk", out)
         except Exception as e:

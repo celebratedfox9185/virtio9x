@@ -247,6 +247,8 @@ u32  pci_io_bar_size(u8 bus, u8 dev, u8 fn, u8 bar);
 u32  pci_assign_io_bar(u8 bus, u8 dev, u8 fn, u8 bar, u16 want);
 void pci_enable(u8 bus, u8 dev, u8 fn);
 void pci_disable_irq(u8 bus, u8 dev, u8 fn);
+u8   pci_program_bridges(void);
+u16  pci_bus_io_base(u8 bus);
 
 /* ------------------------------------------------------------------ *
  * device discovery / setup

@@ -78,27 +78,33 @@ echo "--- the driver's bring-up:"
 tr -d '\r' < "$BUILD/win9x-serial.log" | grep -a "VINPUT9X" | head -12
 
 echo "--- injecting input events"
+# The deploy prints QEMU's reply to every injection, and the reply is the only
+# thing that says whether an event left the host at all: QMP reports a rejected
+# command as an {"error": ...} object and does not raise, so a swallowed reply
+# turns "the rig never sent it" into "the driver never saw it" - which is what
+# the two runs of 2026-12-25 read as before this was printed.
+inject_ok=1
 case "$WHAT" in
 mouse)
     # virtio-mouse is a *relative* pointer (virtio-tablet is the absolute
     # one): EV_REL motion and the buttons, which is what the device delivers
     for x in 5 -3 8; do
-        $DEPLOY --input-event "rel:x=$x" --input-event "rel:y=$x" > /dev/null
+        $DEPLOY --input-event "rel:x=$x" --input-event "rel:y=$x" || inject_ok=0
         sleep 1
     done
-    $DEPLOY --input-event "btn:left=1" > /dev/null
+    $DEPLOY --input-event "btn:left=1" || inject_ok=0
     sleep 1
-    $DEPLOY --input-event "btn:left=0" > /dev/null
+    $DEPLOY --input-event "btn:left=0" || inject_ok=0
     ;;
 tablet)
-    $DEPLOY --input-event "abs:x=800" --input-event "abs:y=600" > /dev/null
+    $DEPLOY --input-event "abs:x=800" --input-event "abs:y=600" || inject_ok=0
     sleep 1
-    $DEPLOY --input-event "btn:left=1" > /dev/null
+    $DEPLOY --input-event "btn:left=1" || inject_ok=0
     ;;
 keyboard)
-    $DEPLOY --input-event "key:a=1" > /dev/null
+    $DEPLOY --input-event "key:a=1" || inject_ok=0
     sleep 1
-    $DEPLOY --input-event "key:a=0" > /dev/null
+    $DEPLOY --input-event "key:a=0" || inject_ok=0
     ;;
 esac
 sleep "$WAIT_EVENTS"
@@ -115,6 +121,10 @@ echo
 if [ "$ok" = 1 ]; then
     echo "=== PASS ==="
     exit 0
+fi
+if [ "$inject_ok" = 0 ]; then
+    echo "=== RIG FAILURE: QEMU rejected the injected events (see above) ==="
+    exit 1
 fi
 echo "=== PARTIAL: the device came up, no events arrived ==="
 exit 1
