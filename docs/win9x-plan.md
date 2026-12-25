@@ -26,6 +26,64 @@
   it runs in CI without the closed DDK (stub link), see
   `tests/win9x_scsiport_stubs.asm`.
 
+## The SRB's data buffer is not one run (2026-12-25)
+
+The two storage miniports used to translate the SRB's data buffer with one
+call and hand the device the whole transfer length from it:
+
+    phys = ScsiPortGetPhysicalAddress(DeviceExtension, Srb,
+                                      Srb->DataBuffer, &len).LowPart;
+    v32_scsi_cmd(v, target, 0, cdb, cdblen, phys, Srb->DataTransferLength, ...);
+
+`len` - the number of bytes that are *contiguous with the returned address*,
+which is what the DDK's OUT parameter is for - was thrown away.  An SRB's data
+buffer is not promised to be contiguous for `DataTransferLength` (the port
+driver hands over whatever the I/O system's buffer looks like), so whenever it
+is not, the device was told to write past the end of the run it was given, into
+whatever physical memory follows.  Silent corruption, invisible to a polled
+miniport that registers no interrupt.
+
+The fix uses the shape virtio already has: the buffer is walked run by run and
+the device gets **one descriptor per run in one chain** - no bounce buffer, no
+copy, and the device's own scatter/gather does the rest:
+
+    win9x/common/srb32.c   srb32_runs()             the walk (and the only
+                                                     caller of ScsiPortGet-
+                                                     PhysicalAddress() left -
+                                                     the linter enforces it)
+                           srb32_uncached_phys()    the same check for the
+                                                     uncached extension, whose
+                                                     page-alignment arithmetic
+                                                     only works if the whole
+                                                     block is one run
+    win9x/common/virtio32.c v32_scsi_cmd_sg()        request, data-out,
+                            v32_blk_rw_sg()          response, data-in - one
+                                                     descriptor per run
+
+The chain limit is `V32_MAX_CHAIN` (40) rather than the hard 8 it used to be:
+a 64 KB transfer whose 4 KB pages are all separate is 17 runs, plus the request
+and the response.  A buffer needing more runs than `SRB32_MAX_RUNS` (34) is
+refused with a log line rather than sent as a chain that does not cover it -
+and it cannot be split around the problem, because a run boundary is not sector
+aligned and a read's CDB has to stay sector aligned.  `vblk9x.c` walks each
+64 KB chunk of its transfer separately for the same reason (a chunk boundary
+*is* sector aligned).
+
+The same review found the 32-bit virtio-scsi chain had the data *before* the
+response in both directions, which is wrong for a read - spec 5.6.6.1 and
+`dos/common/vscsi.c`'s own comment both say the response is the first
+device-writable buffer, and `tools/check_pitfalls.py` rule 2 exists because
+getting it wrong makes the device write the response into the data.  Rule 2
+only looked at the DOS file; rule 2b checks the 32-bit one now, and the chain
+order is the same in both.
+
+**Not verified on the machine**: the miniports do not load on this 98 install
+yet (the section below), so this is compile- and link-verified against the real
+DDK plus review.  What a machine run would show is the once-only log line
+`VSCSI9X: the SRB buffer is not one run, using a scatter list` - if it never
+appears, the fast path (one run, unchanged behaviour) is what every request
+took.
+
 ## A 9x storage driver is a PE image, not a VxD
 
 This is the finding that unblocked the link, and it is worth stating plainly

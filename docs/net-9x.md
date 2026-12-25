@@ -138,7 +138,22 @@ imports it on the next boot.  Everything the driver says comes back on COM1.
 * **The frame is copied before it is indicated** (into a single "current frame"
   buffer), because a protocol that asked for less lookahead than the frame is
   long calls `MiniportTransferData` afterwards for the rest - which is served
-  from that copy.
+  from that copy.  Every pointer the indication carries is the copy: this was
+  wrong until 2026-12-25, when `indicate_frame()` copied the frame and then
+  passed the *original* `frame` pointer (the device's receive buffer, which
+  `poll_receive()` releases the moment the call returns) as the address, the
+  header and the lookahead.  A protocol was therefore shown memory the device
+  owned again - and re-uses on the next frame of the same poll loop - while the
+  copy it had just made went unused.
+* **The single-packet send does not complete its own packet.**  `Vnet9xSend()`
+  returns a final status and leaves the completion to the protocol; the
+  packet-array path (`Vnet9xSendPackets`) calls `NdisMSendComplete` for every
+  packet, because a `SendPackets` handler returns no status at all.  That
+  asymmetry is correct for 9x and the evidence is Microsoft's own NDIS 3.1+
+  protocol sample, in the 98 DDK's `NET_DDK.CAB`
+  (`SRC/NET/NDIS3/PACKET/VXD/WRITE.C`): after `NdisSend` it calls *its own*
+  completion handler whenever the send did not pend, so a miniport that
+  completed the same packet would complete it twice.
 * 128K of page-locked memory (`NdisMAllocateSharedMemory`, uncached) carries
   the two 1024-descriptor rings, the staging areas and the buffers; the driver
   logs both addresses and whether they are identical (on 9x they are).

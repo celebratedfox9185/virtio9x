@@ -227,6 +227,62 @@ occasionally needs a second try: take a screenshot before the final `Enter`.
 * Static checks without a checkout of media: `bash tools/sast.sh` (pitfall
   linter + the compiler syntax checks + a secret scan).
 
+## 7. Release bundles (the two archives a user downloads)
+
+```sh
+tools/build_dos.sh all            # what the DOS archive is packed from
+tools/build_win9x.sh all          # ... and the 9x one (needs the DDK for the
+                                  #     two SCSIPORT miniports)
+tools/make_release.sh             # both sides -> build/release/
+tools/make_release.sh dos         # just the 16-bit one
+tools/make_release.sh upload      # attach them to a Forgejo release (see below)
+```
+
+Four files come out, plus the checksums:
+
+    build/release/virtio9x-dos-<version>.tar.zst    build/release/SHA256SUMS
+    build/release/virtio9x-dos-<version>.zip
+    build/release/virtio9x-win9x-<version>.tar.zst
+    build/release/virtio9x-win9x-<version>.zip
+
+Each archive holds one top-level directory (`virtio9x-dos-a1fa707/`), so
+unpacking one into a scratch directory does not scatter files into it.  Inside:
+
+* the drivers (`VBLK.SYS`, `VSCSI.SYS`, `VRNG.SYS`, `VIRTCON.SYS`, `VNET.SYS`,
+  `V9PFAT.SYS`, `VGPU.EXE`, `VMOUSE.EXE` and the tools on the DOS side; the five
+  VxDs, the two `.MPD`s, `VNET9X.SYS` and the `.INF`s on the 9x side),
+* `MANIFEST.txt` — what this is, the version and the commit, every file with its
+  size and hash, the `CONFIG.SYS` / `SYSTEM.INI` lines the drivers want, and a
+  list of anything that is *not* in the archive,
+* the documentation (`README.md`, `STATUS.md`, `docs/`).
+
+Two things it is deliberate about: the file list is explicit (a `build/*` glob
+would sweep up the 700 MB test image, the FreeDOS floppies and every object
+file of every run), and a **missing driver fails the run** — `ALLOW_PARTIAL=1`
+is the opt-out and it is what the public CI job uses, because a runner without
+the closed 98/ME DDK cannot link the two SCSIPORT miniports and `MANIFEST.txt`
+says so rather than shipping a bundle that quietly lacks them.  The archives are
+reproducible: fixed timestamps, sorted names, no uid/gid, and the manifest's
+build time comes from the commit (or `SOURCE_DATE_EPOCH`), so the same commit
+packed twice gives byte-identical files.
+
+The version string is `git describe --tags --always --dirty`, so a release is
+made by tagging and running the script on that tag.
+
+### The CI job
+
+`.forgejo/workflows/ci.yml`'s `release` job runs after `dos-tests` and
+`win9x-build` (a broken build must not produce a release), builds both sides,
+packs them and uploads the four archives as one artifact.  On a **tag** it also
+attaches them to the release on the Forgejo instance the checkout came from
+(`tools/make_release.sh upload`, using `FORGEJO_API` / `FORGEJO_TOKEN` /
+`FORGEJO_TAG`; an asset of the same name is replaced, so re-running a tag is
+safe).
+
+The complete 9x bundle — the one that *has* `VSCSI9X.MPD` and `VBLK9X.MPD` in
+it — is packed by `.forgejo/workflows/win9x-rig.yml`, whose runner is the
+machine that has the DDK: dispatch it with the `pack` input set.
+
 ## The display tests (2026-12-25)
 
 `virtio-gpu` is tested from both sides, because a headless guest cannot see its

@@ -6,6 +6,33 @@ the command that checks it.  The 2026-12-25 pass is at the top; the original
 2026-12-23 pass is kept below it unchanged, because the way things broke the
 first time is part of the record.
 
+## 2026-12-25 (round 5): the review pass - what the tree looked like before and after
+
+This pass was not "does it build" but "is what it says true": the SCSI question
+(no DOS driver?), the two places the code itself says careful, the display, the
+rest of the drivers, and the two CI gates that were red.  The findings are in
+`STATUS.md`'s round-5 section; this table is the audit result.
+
+| Check | Result |
+|---|---|
+| `bash tools/build_dos.sh all` | VBLK `65489` (47 headroom), VSCSI `65333` (203), VRNG `53387`, VSERIAL `54801`, VNET `29783`, V9PFAT `61937` - all under the 64K ceiling, and **VBLK.SYS is 47 bytes from it**: the block-size check that was added costs 74 bytes and the two dead debug knobs that were removed paid for part of it |
+| `tests/run_all.sh` on `-M pc` | **18 passed, 0 failed, 0 skipped** (after the four fixes) |
+| `tests/run_all.sh` on `-M q35` | **18 passed, 0 failed, 0 skipped** |
+| `tests/win9x_check.sh` (real DDK) | `win9x_check: ok` - the two `.MPD`s link and check out, and the generated import library still reproduces `scsiport.lib`'s imports |
+| `tests/win9x_check.sh` (no DDK, what CI runs) | `win9x_check: ok` - **it was failing before this pass**: the stub link had no `v9x_log`, which `win9x/common/virtio32.c` calls, so CI's `win9x-build` job was red for a reason unrelated to what it checks |
+| `tools/sast.sh` | `PASS` - **it was failing before this pass**: shellcheck 0.10.0 reports five warnings in `tests/win9x_*.sh` that older versions did not, and the job treats any output as failure |
+| `tests/win9x_run.sh gpu vga` | **PASS** - one `SYS_DEVICE_INIT`, the re-present loop clean, the host showing every bar (the open item of `docs/virtio-gpu.md` 5.4 was the rig's double load) |
+| `tools/make_release.sh` (new) | four archives + `SHA256SUMS`; run twice on one tree, byte-identical (the reproducibility claim is checked, not asserted) |
+| `python3 tools/check_pitfalls.py` | `0 error(s), 0 warning(s)` with **three rules added** (the 32-bit SCSI chain order, the SRB run length, and preprocessor directives inside an expression - each one a bug this pass found) |
+
+What it means in one paragraph: the DOS half was already finished and stays
+finished; the 9x half gained a *verified* display bring-up (its device half, not
+the DDI) and two storage-miniport bugs that no test could have caught while the
+miniport does not load - which is the honest state of "reviewed but not run" -
+plus one 9x receive-path bug that only a machine run will confirm.  The two red
+CI gates are worth more than any of it: a gate that fails on the tree it guards
+is a gate nobody reads.
+
 ## 2026-12-25: the tree as it stands
 
 | Check | Result |

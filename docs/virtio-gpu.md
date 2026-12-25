@@ -510,14 +510,31 @@ Every command in that list went through the same shared command layer the DOS
 driver uses, and the screenshot on the right is 640x480 - the mode the driver
 announced, which the checker checks rather than assumes.
 
-One thing in that run is *not* finished, and it is written down here rather than
-left as a surprise: after the first present, the re-present from the time-out
-begins to fail (`control queue failed (2)` on `SET_SCANOUT`) while the picture
-stays on the screen, so the loop is not yet the reliable "keep it on scanout 0"
-it is meant to be.  The first present is what the test depends on (the window is
-five minutes wide), and `EndAccess` - the real driver's present - will be called
-from a *thread*, not from a VMM time-out, so this is a property of the stand-in
-rather than of the path.  Worth one measurement when the DDI is written.
+One thing in that run was *not* finished, and it was written down here rather
+than left as a surprise: after the first present, the re-present from the
+time-out began to fail (`control queue failed (2)` on `SET_SCANOUT`) while the
+picture stayed on the screen.  **It was the rig, not the driver** - the same
+double load round 4 found for virtio-input and the console VxD, which the GPU
+test had simply not been re-run after.  The log of that run says it plainly:
+*two* `SYS_DEVICE_INIT` lines, *two* `_PageAllocate` blocks, *two* time-out
+handles, because `tests/win9x_deploy.py` registered the VxD under
+`Services\VxD` **and** in `SYSTEM.INI` `[386Enh]`.  Two instances of the driver
+share one virtio-gpu function and each sets up its own control queue, so one of
+them presents while the other's requests go to a ring the device is not looking
+at.  With one registration the loop is clean:
+
+```
+VGPU9X: SYS_DEVICE_INIT            (once, not twice)
+VGPU9X: re-presenting every 200 cs, time-out handle C1452130
+VGPU9X: present 10 (errors 0)
+VGPU9X: present 20 (errors 0)
+VGPU9X: present 30 (errors 0)
+```
+
+and no `control queue failed` line at all - `tests/win9x_gpu.sh vga` PASSes
+(2026-12-25, round 5) with the host showing every bar.  So the re-present from
+a VMM time-out is reliable, which is the first half of what the real driver
+will do at `EndAccess`.
 
 ### 5.5 What is left on 9x: the display driver proper
 
@@ -533,7 +550,18 @@ The DDI, and the machinery around it:
    them from the DDI;
 3. the install: a display driver's INF and 9x's own Add-New-Hardware path
    (the storage miniport's install is `docs/win9x-plan.md`'s story, and this one
-   has the same shape).
+   has the same shape).  One caveat from the same story, and it is the wall
+   every 9x driver in this pack hits on this machine: **this 98 install
+   enumerates no PCI function** (`HKLM\Enum` has no PCI branch), so
+   Add-New-Hardware finds nothing to attach a display node to.  A display
+   driver is reachable without it, though - 9x loads the *display* class from
+   the registry (`Services\Class\Display\0000` with `Driver=<the .DRV>` and
+   `DevLoader=*VDD`), which is a hand-written node of the same kind the NDIS
+   miniport already loads from (`docs/net-9x.md`) - so the cheapest route to a
+   9x desktop on virtio-gpu is: DDI + `BeginAccess`/`EndAccess`, a mode list,
+   and a registry node that names the driver.  That is the order the storage
+   stack's own story suggests (get the device half proven, then write the
+   node), and the device half is what just passed its test.
 
 The order matters and it is the DOS order backwards: on DOS the VBE provider
 came first and GDI's equivalent came second; here the device path is proved and

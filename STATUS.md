@@ -8,6 +8,229 @@ This file is the driver-by-driver detail (what is verified, and the bugs found
 on the way).  Start at `README.md` for the status table and a quick start, and
 `docs/RUNBOOK.md` for how to build, boot and debug each of the rigs.
 
+## 2026-12-25 (round 5): a review round - four bugs, and the bundles CI was missing
+
+Round 4 ended with the 9x list.  This round was a *review* round: virtio-scsi
+on DOS ("there does not seem to be a driver"), the two places where the code
+itself says "careful here" (`ScsiPortGetPhysicalAddress()`'s Length, and the
+receive indication that copies a frame and then passes the original), the 9x
+display question, the rest of the drivers in `dos/` and `win9x/`, and the two
+release bundles CI did not produce.  Four real bugs came out of it - one of
+them a compiler-dropped store that had been printing a warning for months -
+plus one documented "open bug" that was the rig, and one test that could not
+have failed.
+
+### The DOS virtio-scsi driver exists; the *directory* is what is empty
+
+`VSCSI.SYS` is real: it is built by `tools/build_dos.sh drv` from
+`dos/blk/vblk_drv.c` with `-DVSCSI_ONLY`, which is why `dos/scsi/` has no
+source of its own - and why the empty directory reads like a missing driver.
+Only the scan and the log tag differ between `VBLK.SYS` and `VSCSI.SYS`; the
+protocol halves are `dos/common/vblk.c` and `dos/common/vscsi.c`, and the
+suite covers the SCSI one end to end (`tests/run_all.sh scsi` reads a file off
+a hot-plugged virtio-scsi disk through DOS's FAT driver: `VSCSI: virtio scsi
+driver`, `free 3569 clusters`).  `dos/scsi/README.md` now says all of that, so
+the next reader does not have to re-derive it.
+
+What genuinely is missing on the SCSI side is the layer above: **no ASPI**
+(so no pass-through for a scanner, a tape or a CD writer) and **no CD-ROM**
+(`MSCDEX`, 2048 byte blocks, `IOCTL` audio).  And a review of the scan found
+that the block length from `READ CAPACITY(10)` was read into `blklen` and then
+**never used**: the driver is a 512 byte sector block device (DOS's block
+device interface, the INT 13h hook and the BPB it hands out all say so), so a
+device with another logical block length - a CD-ROM's 2048, a 4Kn disk's 4096
+- was asked for n blocks and given a buffer sized for n*512.  The device would
+have written the first quarter of each block and reported a residual, i.e. a
+drive whose contents are silently wrong.  It is refused now, with a log line
+(`VSCSI: scsi 0:0: not 512 byte blocks`), which costs 74 bytes of the 64K
+segment: `VBLK.SYS` is 65 489 of 65 536, so the two debug knobs that had sat
+unreferenced in the file for months (`i13_claim_reset`, `i13_force` - the
+compiler's "defined but not referenced" was the only sign) were deleted to pay
+for it, and three functions that were called without a prototype got one
+(`bios_probe`, `i13_claim_drive`, `i13_install`).
+
+### `ScsiPortGetPhysicalAddress()`: the Length is part of the answer
+
+Both 9x storage miniports did this:
+
+    phys = ScsiPortGetPhysicalAddress(DeviceExtension, Srb,
+                                      Srb->DataBuffer, &len).LowPart;
+    v32_scsi_cmd(v, target, 0, cdb, cdblen, phys, Srb->DataTransferLength, ...);
+
+`len` - how far the run that was just translated reaches - was passed in and
+thrown away, and the device was given the whole `DataTransferLength` from that
+one address.  The DDK does not promise an SRB's data buffer is contiguous for
+the whole transfer, so whenever it is not, the device writes (or reads) past
+the end of the run it was told about, into whatever physical memory follows.
+That is silent corruption, and a polled miniport with no completion interrupt
+cannot even watch it happen.
+
+The fix is the shape virtio wants anyway: the buffer is walked run by run and
+the device is handed **one descriptor per run**, in one chain - no bounce
+buffer, no copy.  `win9x/common/srb32.c` is the walk (the only place that may
+call `ScsiPortGetPhysicalAddress()` now, which is what the new
+`SRB-RUN-LENGTH` rule in `tools/check_pitfalls.py` enforces), and
+`v32_scsi_cmd_sg()` / `v32_blk_rw_sg()` in `win9x/common/virtio32.c` take the
+run list.  The chain limit went from a hard 8 to `V32_MAX_CHAIN` (40: a 64 KB
+transfer whose 4 KB pages are all separate is 17 runs, plus the request and the
+response).  A buffer that needs more runs than that is *refused* with a log
+line rather than sent as a chain that does not cover it - it cannot be split
+around, because a run boundary is not sector aligned and a read's CDB has to
+stay sector aligned.  The same call on the *uncached extension* is now
+`srb32_uncached_phys()`, which checks that the whole block is one run before
+the page-alignment arithmetic inside it is trusted, and the miniports log
+(once) when a buffer really is split, so a run on a machine says whether this
+path is ever taken.
+
+**Not verified on the machine**: the miniports still do not load on this 98
+install (`docs/win9x-plan.md`), so this is compile- and link-verified with the
+real DDK plus review; the DOS twin, which is what a 9x SRB is modelled on, is
+what the DOS suite exercises.
+
+### The 32-bit virtio-scsi chain had the response and the data the wrong way round
+
+`dos/common/vscsi.c` has carried this comment since the DOS driver was
+written, and `tools/check_pitfalls.py` rule 2 exists because of it:
+
+> The chain follows the layout of spec 5.6.6.1: request, data-out, response,
+> data-in.  The response is therefore the *first* device-writable buffer ...
+> Getting this wrong makes the device write the response into the data buffer
+> and the payload somewhere else.
+
+The 32-bit twin, `win9x/common/virtio32.c`, queued the data **before** the
+response in both directions.  For a write that is correct; for a *read* it is
+exactly the failure the comment warns about - the response would land in the
+first 108 bytes of the data buffer and the payload in the 108 byte response
+staging area, which is an overflow of the driver's own block.  Nothing had
+ever run it: the miniport does not load yet, so no test could have caught it,
+and the linter's rule only looked at the DOS file.  Both are fixed: the chain
+is request, data-out, response, data-in in both, and rule 2b checks the
+32-bit file the same way rule 2 checks the 16-bit one.
+
+### `dos/common/v9p.c`: the compiler dropped a store, and a length was uninitialised
+
+The 16-bit build printed one warning that had been read as noise:
+
+    dos/common/v9p.c(258): Warning! W302: Expression is only useful for its side effects
+
+It was not noise.  The statement was one assignment whose right-hand side
+began with `#ifdef WITH_MODERN` and ended with `#endif`:
+
+    len =
+    #ifdef WITH_MODERN
+        p9_modern ? vdev1_cfg_read16(v, 0) :
+    #endif
+        (u16)(io_inb(...) | (io_inb(...) << 8));
+
+and in the legacy build (no `WITH_MODERN`: `V9PTEST.EXE`, and any other legacy
+build of the client) OpenWatcom 2.0 at `-os` emitted the two `io_inb` calls
+and **no store into `len` at all**.  `wdis` on the object is the proof:
+
+    call _io_inb          ; config + 0x15
+    call _io_inb          ; config + 0x14
+    cmp  word ptr -2[bp],26H   ; <- the *uninitialised* local against 38
+
+What followed was `for (i = 0; i < len; i++) p9_mount[i] = ...` and
+`p9_mount[len] = 0` with `len` being whatever was on the stack - a 40 byte
+array indexed by up to 65535, i.e. a write anywhere in the driver's data
+segment.  The modern build (`WITH_MODERN`, which is what `V9PFAT.SYS` and the
+9x VxD use) *did* store it, which is why the tests passed: the bug only
+existed in the build the tools use, and the mount tag is informational (the
+protocol does not need it), so nothing checked the result.
+
+The source is now two plain statements the compiler cannot take apart, both
+builds' objects were disassembled again to see the store (`mov word ptr
+-2[bp],...`), and `tools/check_pitfalls.py` has a new `CPP-IN-EXPRESSION` rule:
+a preprocessor directive must not appear between an operator and its operand.
+(That rule found exactly one other candidate, a false positive that ended with
+`*/` - the check strips trailing comments now.)
+
+### virtio_net on 9x: the indication pointed at the device's buffer
+
+`indicate_frame()` copied the received frame into the adapter's own
+`cur_frame` - and then passed the *original* `frame` pointer to
+`EthFilterDprIndicateReceive()`, which `poll_receive()` releases the moment the
+call returns, handing the descriptor back to the device.  So the address, the
+header and the lookahead a protocol was shown all pointed at memory the device
+owned again (and re-uses on the next frame of the same poll loop), and the
+copy existed for nothing.  Every pointer in that call is now the copy, and the
+comment says why there are two reasons for the copy rather than one.
+
+The review also settled the question of the *other* send path, which looked
+wrong too: `Vnet9xSend()` returns a final status and does **not** call
+`NdisMSendComplete`, while the packet-array path completes every packet.  That
+is correct, and the evidence is Microsoft's own NDIS 3.1+ protocol sample in
+the 98 DDK's `NET_DDK.CAB` (`SRC/NET/NDIS3/PACKET/VXD/WRITE.C`): it calls
+`NdisSend` and then, for anything that did not pend, calls *its own* completion
+handler - so a miniport that completed the same packet would complete it
+twice.  The reason is in the code now, next to the function, because the next
+reader will ask the same question.
+
+### The 9x display: the re-present "bug" was the rig, again
+
+`docs/virtio-gpu.md` 5.4 has carried an open item since round 2: after the
+first present, the re-present from the VMM time-out fails
+(`control queue failed (2)` on `SET_SCANOUT`) while the picture stays on the
+screen.  The log from that run answers it: **two `SYS_DEVICE_INIT` lines, two
+`_PageAllocate` blocks, two time-out handles** - the VxD was loaded twice,
+because `tests/win9x_deploy.py` registered it under `Services\VxD` *and* in
+`SYSTEM.INI` `[386Enh]`.  Two instances of the driver share one virtio-gpu
+function, and each sets up its own control queue: one of them presents, the
+other's requests are posted to a ring the device is not looking at.  That is
+the same double load round 4 found for virtio-input and the console VxD and
+fixed in the deploy tool - but the GPU test was never re-run after the fix,
+which is how a rig bug stayed written down as a driver bug.
+
+Re-run with one registration (`tests/win9x_run.sh gpu vga`, 2026-12-25 round 5),
+and it is clean - one `SYS_DEVICE_INIT`, one arena, one time-out handle, and the
+re-present loop running without a single failure:
+
+    VGPU9X: re-presenting every 200 cs, time-out handle C1452130
+    VGPU9X: present 10 (errors 0)
+    VGPU9X: present 20 (errors 0)
+    VGPU9X: present 30 (errors 0)
+
+with **no** `control queue failed` line anywhere in the log, and
+`tests/win9x_gpu.sh vga` **PASS** (the host shows all eight bars: `gpu_pixels:
+the host shows every bar`).  The open item of `docs/virtio-gpu.md` 5.4 is
+closed: the re-present from a VMM time-out is reliable, so the stand-in for
+`EndAccess` is sound.  What is still open on the display is the thing the item
+was *not* about: there is no DDI, so 9x's GDI does not draw through this device
+yet (`docs/virtio-gpu.md` 5.5/5.6 is the design, and the device half it plugs
+into is what just passed).
+
+### CI now produces the download bundles
+
+`tools/make_release.sh` packs what a user actually downloads: a `tar.zst` and
+a `zip` for DOS, the same two for Windows 9x, into `build/release/`, with a
+`MANIFEST.txt` inside each (what it is, every file with its size and hash, the
+`CONFIG.SYS` / `SYSTEM.INI` lines for that guest) and the documentation.  Two
+things it is deliberate about: the file list is explicit (a `build/*` glob
+would sweep up the 700 MB test image and every object file of every run), and
+a missing driver fails the run instead of shipping a bundle that quietly lacks
+one.  The archives are reproducible - fixed timestamps, sorted names, no
+uid/gid - so building one commit twice gives byte-identical files.
+
+`.forgejo/workflows/ci.yml` grew a `release` job that runs after `dos-tests`
+and `win9x-build` (both green first: a broken build must not produce a
+"release"), packs both sides and uploads them; on a tag it also attaches them
+to the release through the Forgejo API.  A public runner has no closed DDK, so
+the two SCSIPORT miniports are absent from *that* archive and `MANIFEST.txt`
+says so - `win9x-rig.yml` (which runs on the machine that has the DDK) grew a
+`pack` input that builds the complete 9x bundle.  `docs/RUNBOOK.md` has the
+how-to.
+
+### And one test that could not fail
+
+The `sast` job was **red** on any push: `shellcheck 0.10.0` (what
+debian:trixie-slim has) reports five warnings in `tests/win9x_*.sh` that older
+versions did not - an unused loop variable in two `stop_guest()` functions, a
+bare redirection with no command, an unused `for i`, and, in
+`tests/win9x_check.sh`, a `dumple.py` dump that was assigned to `out` and never
+read (the per-VxD check below it re-runs the tool and uses *that* result).  All
+five are fixed; the dead assignment is gone.  A linter that fails on the tree
+it is meant to check gets ignored, and then it is not a gate at all.
+
 ## 2026-12-25 (round 4): the flaky test was DOS, and the five q35 tests come back
 
 Round 3 ended with a list, and this round is that list - the rng flake, the 9x
